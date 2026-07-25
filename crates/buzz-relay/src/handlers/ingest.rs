@@ -17,7 +17,7 @@ use buzz_core::kind::{
     KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
     KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET, KIND_FORUM_COMMENT,
     KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH,
-    KIND_HIGHLIGHT,
+    KIND_COMPONENT, KIND_FILE, KIND_HIGHLIGHT,
     KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE,
     KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN,
     KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES, KIND_HUDDLE_PARTICIPANT_JOINED,
@@ -245,7 +245,12 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_FORUM_VOTE
         | KIND_FORUM_COMMENT
         // NIP-84 highlights are ordinary member writes into a channel.
-        | KIND_HIGHLIGHT => Ok(Scope::MessagesWrite),
+        | KIND_HIGHLIGHT
+        // NIP-FC Files and Components. Deliberately NOT in the globally-stored
+        // list below: an `h` tag SHOULD channel-scope a File, so a File in a
+        // private channel inherits that channel's access enforcement.
+        | KIND_FILE
+        | KIND_COMPONENT => Ok(Scope::MessagesWrite),
         KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP => {
             Ok(Scope::AdminChannels)
         }

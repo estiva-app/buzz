@@ -71,6 +71,13 @@ pub const KIND_LONG_FORM: u32 = 30023;
 /// the relay (e.g. a call summary) land in a channel as first-class events. May
 /// carry NIP-32 `L`/`l` self-labels to categorise the highlight.
 pub const KIND_HIGHLIGHT: u32 = 9802;
+/// NIP-FC: File — a shared business object composed of addressable Components.
+/// Parameterized replaceable; `d` is the stable File id, `a` tags list its
+/// Components in document order. Channel-scoped when it carries an `h` tag.
+pub const KIND_FILE: u32 = 30840;
+/// NIP-FC: Component — an addressable, typed unit inside a File. `a` references
+/// the parent File; `type` is namespaced `<namespace>/<name>`.
+pub const KIND_COMPONENT: u32 = 30841;
 /// NIP-38: User status (general, music, or custom d-tag).
 /// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
 /// Stored globally (channel_id = NULL); user-owned personal data, not channel-scoped.
@@ -592,6 +599,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_FORUM_POST,
     KIND_FORUM_VOTE,
     KIND_HIGHLIGHT,
+    KIND_FILE,
+    KIND_COMPONENT,
     KIND_FORUM_COMMENT,
     KIND_WORKFLOW_TRIGGER,
     KIND_APPROVAL_GRANT,

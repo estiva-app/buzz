@@ -64,6 +64,13 @@ pub const KIND_FILE_METADATA: u32 = 1063;
 /// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
 /// Stored globally (channel_id = NULL); author-owned, not channel-scoped.
 pub const KIND_LONG_FORM: u32 = 30023;
+/// NIP-84: Highlight — content a user found valuable. `.content` is the
+/// highlighted excerpt; `e`/`a` tags point at the source event, `r` at a URL.
+///
+/// Added for the Nostr-for-Business demo scenarios: highlights captured outside
+/// the relay (e.g. a call summary) land in a channel as first-class events. May
+/// carry NIP-32 `L`/`l` self-labels to categorise the highlight.
+pub const KIND_HIGHLIGHT: u32 = 9802;
 /// NIP-38: User status (general, music, or custom d-tag).
 /// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
 /// Stored globally (channel_id = NULL); user-owned personal data, not channel-scoped.
@@ -584,6 +591,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_READ_STATE,
     KIND_FORUM_POST,
     KIND_FORUM_VOTE,
+    KIND_HIGHLIGHT,
     KIND_FORUM_COMMENT,
     KIND_WORKFLOW_TRIGGER,
     KIND_APPROVAL_GRANT,

@@ -96,6 +96,26 @@ pub const KIND_HANDLER_INFORMATION: u32 = 31990;
 /// for a given kind. `d` is the kind being recommended for; `a` addresses the
 /// `31990` it recommends. Parameterized replaceable, stored globally.
 pub const KIND_HANDLER_RECOMMENDATION: u32 = 31989;
+/// Linear-lite: Project — a container for Issues. Parameterized replaceable;
+/// `d` is the project id, `title` the display name, `h` the Folder. Editable in
+/// place by its author only; anything another person changes is a `1851`.
+///
+/// Provisional. 30850–30899 is unused in the NIP repository and in Buzz.
+pub const KIND_LL_PROJECT: u32 = 30850;
+/// Linear-lite: Issue — the *root* event, carrying only immutable facts: what
+/// the issue is and where it lives. Status and assignee are deliberately absent;
+/// they are folded from `1851` changes at read time.
+pub const KIND_LL_ISSUE: u32 = 30851;
+/// Linear-lite: Change — a regular, append-only event setting one field on one
+/// object. `a` addresses the object, `field`/`value` carry the assignment.
+///
+/// This is the kind that makes the model work with more than one person. NIP-33
+/// addresses are `(pubkey, kind, d_tag)`, so only an author can replace their
+/// own event — Ana creates an issue and Ravi closes it, and Ravi cannot rewrite
+/// Ana's event. A change event is authored by whoever acts, so nobody ever
+/// rewrites anyone else's. Same shape as NIP-34's git statuses (1630–1633) and
+/// Buzz's own kind:9000, which is an event rather than an edit to a channel.
+pub const KIND_LL_CHANGE: u32 = 1851;
 /// NIP-38: User status (general, music, or custom d-tag).
 /// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
 /// Stored globally (channel_id = NULL); user-owned personal data, not channel-scoped.
@@ -622,6 +642,9 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_COMMENT,
     KIND_HANDLER_INFORMATION,
     KIND_HANDLER_RECOMMENDATION,
+    KIND_LL_PROJECT,
+    KIND_LL_ISSUE,
+    KIND_LL_CHANGE,
     KIND_FORUM_COMMENT,
     KIND_WORKFLOW_TRIGGER,
     KIND_APPROVAL_GRANT,
@@ -757,6 +780,14 @@ const _: () = assert!(is_parameterized_replaceable(KIND_HANDLER_RECOMMENDATION))
 // that could be rewritten in place would silently rewrite history for every
 // other app reading the thread.
 const _: () = assert!(!is_replaceable(KIND_COMMENT) && !is_parameterized_replaceable(KIND_COMMENT));
+const _: () = assert!(is_parameterized_replaceable(KIND_LL_PROJECT)); // 30850 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_LL_ISSUE)); // 30851 ∈ 30000–39999
+// A Linear-lite change is append-only by definition — it is one entry in the
+// stream that gets folded into current state, and the same stream is the
+// activity feed. Replaceable would let a later change quietly erase an earlier
+// one and take that history with it.
+const _: () =
+    assert!(!is_replaceable(KIND_LL_CHANGE) && !is_parameterized_replaceable(KIND_LL_CHANGE));
 
 // Compile-time: NIP-34 parameterized replaceable kinds are in the correct range.
 const _: () = assert!(

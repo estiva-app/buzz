@@ -78,6 +78,24 @@ pub const KIND_FILE: u32 = 30840;
 /// NIP-FC: Component — an addressable, typed unit inside a File. `a` references
 /// the parent File; `type` is namespaced `<namespace>/<name>`.
 pub const KIND_COMPONENT: u32 = 30841;
+/// NIP-22: Comment — a threaded comment scoped to any event, address or external
+/// identifier. Uppercase `A`/`E`/`I`/`K`/`P` tags name the thread root,
+/// lowercase the immediate parent.
+///
+/// The point of NIP-22 over a bare kind:1 reply is that it can scope to an
+/// *addressable* event, which is what lets two different apps comment on the
+/// same object without either owning the comment kind. Channel-scoped when it
+/// carries an `h` tag, global otherwise — NIP-22 roots are not always channels.
+pub const KIND_COMMENT: u32 = 1111;
+/// NIP-89: Handler information — an app declaring which kinds it handles.
+/// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by
+/// `(pubkey, kind, d_tag)`. Stored globally (channel_id = NULL); the declaration
+/// is about the app, not about any one channel's contents.
+pub const KIND_HANDLER_INFORMATION: u32 = 31990;
+/// NIP-89: Handler recommendation — a user pointing at the handler they prefer
+/// for a given kind. `d` is the kind being recommended for; `a` addresses the
+/// `31990` it recommends. Parameterized replaceable, stored globally.
+pub const KIND_HANDLER_RECOMMENDATION: u32 = 31989;
 /// NIP-38: User status (general, music, or custom d-tag).
 /// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
 /// Stored globally (channel_id = NULL); user-owned personal data, not channel-scoped.
@@ -601,6 +619,9 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_HIGHLIGHT,
     KIND_FILE,
     KIND_COMPONENT,
+    KIND_COMMENT,
+    KIND_HANDLER_INFORMATION,
+    KIND_HANDLER_RECOMMENDATION,
     KIND_FORUM_COMMENT,
     KIND_WORKFLOW_TRIGGER,
     KIND_APPROVAL_GRANT,
@@ -730,6 +751,12 @@ const _: () = assert!(is_parameterized_replaceable(KIND_EVENT_REMINDER)); // 303
 const _: () = assert!(is_parameterized_replaceable(KIND_DM_VISIBILITY)); // 30622 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_THREAD_SUMMARY)); // 39005 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_WINDOW_BOUNDS)); // 39006 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_HANDLER_INFORMATION)); // 31990 ∈ 30000–39999
+const _: () = assert!(is_parameterized_replaceable(KIND_HANDLER_RECOMMENDATION)); // 31989 ∈ 30000–39999
+// NIP-22 comments are regular events: append-only, never replaced. A comment
+// that could be rewritten in place would silently rewrite history for every
+// other app reading the thread.
+const _: () = assert!(!is_replaceable(KIND_COMMENT) && !is_parameterized_replaceable(KIND_COMMENT));
 
 // Compile-time: NIP-34 parameterized replaceable kinds are in the correct range.
 const _: () = assert!(

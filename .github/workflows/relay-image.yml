@@ -1,0 +1,78 @@
+name: relay image
+
+# Builds the Estiva relay image from our `nfb-demo-kinds` branch and publishes
+# it to GHCR. The box pulls it on a timer (PEEK-62).
+#
+# Why this is a separate workflow rather than an edit to upstream's docker.yml:
+#
+#   * docker.yml triggers on `main` and `relay-v*` tags. Our branch is neither,
+#     and adding it there is a conflict on every upstream pull.
+#   * Its workflow_dispatch path runs `scripts/verify-release-ref.sh`, which
+#     requires a `relay-v` tag pointing at the checked-out commit. We have no
+#     such tag and do not want one.
+#   * It builds linux/amd64 *and* linux/arm64 on separate runners, then stitches
+#     a manifest. The box is a CX23 x86, so the arm64 half is pure cost.
+#
+# This workflow does not connect to the server and must never be given a key
+# that would let it — see PEEK-54.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [nfb-demo-kinds]
+
+# Never cancel a publish mid-flight; a half-pushed manifest is worse than a
+# duplicate build.
+concurrency:
+  group: relay-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # A cold Rust workspace build is 30–60 minutes. The default 360 is a very
+    # expensive way to discover a hang.
+    timeout-minutes: 90
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          # Load-bearing, and inherited from upstream's docker.yml rather than
+          # rediscovered: buildkit's default parallelism of 4 OOMs the 7 GB
+          # GitHub runner partway through the Rust compile (moby/buildkit#3969).
+          # Without this the build dies late and looks like a compiler crash.
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          # `nfb` is what the box tracks — deliberately not `main`, so an
+          # upstream sync that publishes `:main` can never be pulled by us.
+          # The sha tag is what makes a rollback possible without rebuilding.
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/buzz:nfb
+            ghcr.io/${{ github.repository_owner }}/buzz:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

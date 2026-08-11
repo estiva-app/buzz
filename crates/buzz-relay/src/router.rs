@@ -109,12 +109,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api::invites::accept_policy),
         )
         .route("/api/invites/claim", post(api::invites::claim_invite))
-        // Relay membership reads (NIP-98 auth + owner/admin gate, PEEK-94).
-        // Read-only on purpose: 9030/9031 already write this table through the
-        // bridge, and a second path with its own copy of the authorization
-        // rules is a consistency problem rather than a convenience.
-        .route("/api/members", get(api::members::list_members))
-        .route("/api/members/{pubkey}", get(api::members::get_member))
         // Moderation queue reads (NIP-98 auth + mod-authz gate, L6)
         .route("/moderation/reports", get(api::bridge::moderation_reports))
         .route("/moderation/audit", get(api::bridge::moderation_audit))

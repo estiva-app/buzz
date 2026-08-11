@@ -17,6 +17,8 @@ use buzz_core::kind::{
     KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
     KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET, KIND_FORUM_COMMENT,
     KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH,
+    KIND_COMMENT, KIND_COMPONENT, KIND_FILE, KIND_HANDLER_INFORMATION,
+    KIND_HANDLER_RECOMMENDATION, KIND_HIGHLIGHT, KIND_LL_CHANGE, KIND_LL_ISSUE, KIND_LL_PROJECT,
     KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE,
     KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN,
     KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES, KIND_HUDDLE_PARTICIPANT_JOINED,
@@ -227,7 +229,13 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // palette is the client-side union of every member's own set.
         | KIND_EMOJI_SET
         | KIND_EMOJI_LIST
-        | KIND_AGENT_PROFILE => Ok(Scope::UsersWrite),
+        | KIND_AGENT_PROFILE
+        // NIP-89 app handler declarations (31990) and recommendations (31989).
+        // Author-owned addressable state, same ownership shape as kind:0 — an
+        // app describes itself, a user recommends a handler. UsersWrite rather
+        // than MessagesWrite because neither is a write into a channel.
+        | KIND_HANDLER_INFORMATION
+        | KIND_HANDLER_RECOMMENDATION => Ok(Scope::UsersWrite),
         KIND_DELETION
         | KIND_REACTION
         | KIND_GIFT_WRAP
@@ -242,7 +250,26 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_STREAM_MESSAGE_DIFF
         | KIND_FORUM_POST
         | KIND_FORUM_VOTE
-        | KIND_FORUM_COMMENT => Ok(Scope::MessagesWrite),
+        | KIND_FORUM_COMMENT
+        // NIP-84 highlights are ordinary member writes into a channel.
+        | KIND_HIGHLIGHT
+        // NIP-FC Files and Components. Deliberately NOT in the globally-stored
+        // list below: an `h` tag SHOULD channel-scope a File, so a File in a
+        // private channel inherits that channel's access enforcement.
+        | KIND_FILE
+        | KIND_COMPONENT
+        // NIP-22 comments are ordinary member writes. Scoping is by the event's
+        // own A/E/I root tags, so the channel gate applies only when the comment
+        // also carries an `h` — see the note in is_global_only_kind.
+        | KIND_COMMENT
+        // Linear-lite Projects, Issues and Changes are member writes into a
+        // Folder. Note that the Change is authored by whoever acts, not by the
+        // issue's author, so MessagesWrite is doing real work here: it is what
+        // lets one member set a field on another member's object, which is the
+        // normal case in a tracker.
+        | KIND_LL_PROJECT
+        | KIND_LL_ISSUE
+        | KIND_LL_CHANGE => Ok(Scope::MessagesWrite),
         KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP => {
             Ok(Scope::AdminChannels)
         }
@@ -448,6 +475,12 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | KIND_AGENT_TURN_METRIC
             // NIP-PL leases are author-owned, addressable global state.
             | super::push_lease::KIND_PUSH_LEASE
+            // NIP-89: a handler declaration describes an application, and a
+            // recommendation describes a user's preference. Neither belongs to a
+            // channel — discovery has to work before you are in one, and an app
+            // that had to re-announce itself per channel would defeat the point.
+            | KIND_HANDLER_INFORMATION
+            | KIND_HANDLER_RECOMMENDATION
     )
 }
 
@@ -480,6 +513,16 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             | KIND_HUDDLE_PARTICIPANT_LEFT
             | KIND_HUDDLE_ENDED
             | KIND_HUDDLE_GUIDELINES
+            // Linear-lite objects: the Folder is REQUIRED, not optional. It is
+            // both how objects are grouped and how access is enforced — the two
+            // are the same mechanism — so an object without one has no owner
+            // and no reader. Enforcing it here rather than trusting clients is
+            // the point: several apps write these kinds, and one of them
+            // forgetting the `h` would put an unreachable object in the shared
+            // space that nobody can unpublish.
+            | KIND_LL_PROJECT
+            | KIND_LL_ISSUE
+            | KIND_LL_CHANGE
     )
 }
 

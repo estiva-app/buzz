@@ -538,6 +538,19 @@ pub const KIND_GIT_STATUS_CLOSED: u32 = 1632;
 /// NIP-34: Status — Draft.
 pub const KIND_GIT_STATUS_DRAFT: u32 = 1633;
 
+/// Estiva assertion — a statement *about* something in a channel, rather than
+/// a message in it.
+///
+/// The `t` tag names the subtype; `resolution` ("this thread is resolved") is
+/// the first and, so far, the only one. Carries `h` like a message, and an `e`
+/// pointing at what it is about.
+///
+/// **Fork-local to estiva-app/buzz.** Not a NIP and not upstream — added so
+/// Estiva apps can assert across one another over a shared relay. Kept in the
+/// regular (stored) range on purpose: a replaceable kind would overwrite the
+/// previous assertion and destroy the history the subtype exists to keep.
+pub const KIND_ESTIVA_ASSERTION: u32 = 9101;
+
 /// All registered kind constants — used for duplicate detection and iteration.
 pub const ALL_KINDS: &[u32] = &[
     KIND_PROFILE,
@@ -676,6 +689,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_GIT_STATUS_MERGED,
     KIND_GIT_STATUS_CLOSED,
     KIND_GIT_STATUS_DRAFT,
+    KIND_ESTIVA_ASSERTION,
 ];
 
 /// Returns `true` if `kind` is in the ephemeral range (20000–29999).

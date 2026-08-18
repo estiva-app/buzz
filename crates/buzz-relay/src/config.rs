@@ -201,6 +201,20 @@ pub struct Config {
     /// Set `BUZZ_AUDIT_ENABLED=false` for deployments that do not require it.
     pub audit_enabled: bool,
 
+    /// How far an event's `created_at` may sit from server time, in seconds.
+    ///
+    /// Defaults to 900 (±15 minutes), which is the value this was hard-coded to
+    /// before it became configurable. It exists as a knob for exactly one
+    /// situation: importing a history that predates the relay. An app migrating
+    /// real archived messages has honest timestamps that are months old, and
+    /// the alternative — restamping them to now — corrupts the shared record
+    /// for every other app reading it.
+    ///
+    /// Widen it for the import, then set it back. Leaving it wide lets any
+    /// client date an event arbitrarily, which is what the check exists to stop.
+    /// Example: `BUZZ_MAX_TIMESTAMP_DRIFT_SECS=63072000` → ±2 years.
+    pub max_timestamp_drift_secs: i64,
+
     /// Optional override for ephemeral channel TTL (in seconds).
     /// When set, any channel created with a TTL tag will use this value instead
     /// of the client-provided one. Useful for testing ephemeral expiry quickly.
@@ -479,6 +493,15 @@ impl Config {
         let pubkey_allowlist_enabled = std::env::var("BUZZ_PUBKEY_ALLOWLIST")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
+
+        // Invalid or absent falls back to the historical default rather than
+        // failing to boot: a typo here must not take the relay down, and a
+        // narrower-than-expected window is the safe direction to err in.
+        let max_timestamp_drift_secs = std::env::var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(900);
 
         let require_relay_membership = std::env::var("BUZZ_REQUIRE_RELAY_MEMBERSHIP")
             .map(|v| v == "true" || v == "1")
@@ -891,6 +914,7 @@ impl Config {
             metrics_port,
             pubkey_allowlist_enabled,
             require_relay_membership,
+            max_timestamp_drift_secs,
             huddle_audio_available,
             mesh,
             mesh_demo_echo,
@@ -935,6 +959,31 @@ mod tests {
     static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn timestamp_drift_override_is_read_and_falls_back_safely() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+
+        std::env::set_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS", "63072000");
+        assert_eq!(
+            Config::from_env().expect("config").max_timestamp_drift_secs,
+            63_072_000,
+            "a widened window must be honoured — this is the history-import knob"
+        );
+
+        // Garbage and non-positive values fall back rather than failing to boot,
+        // and rather than disabling the check outright.
+        for bad in ["not-a-number", "0", "-1", ""] {
+            std::env::set_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS", bad);
+            assert_eq!(
+                Config::from_env().expect("config").max_timestamp_drift_secs,
+                900,
+                "{bad:?} should fall back to the default window"
+            );
+        }
+
+        std::env::remove_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS");
+    }
+
+    #[test]
     fn defaults_are_valid() {
         let _guard = ENV_MUTEX.lock().unwrap();
         let config = Config::from_env().expect("default config");
@@ -945,6 +994,10 @@ mod tests {
         assert!(config.max_connections > 0);
         assert!(config.send_buffer_size > 0);
         assert_eq!(config.max_frame_bytes, DEFAULT_MAX_FRAME_BYTES);
+        assert_eq!(
+            config.max_timestamp_drift_secs, 900,
+            "drift window must default to the ±15 minutes it was hard-coded to"
+        );
         assert!(config.slow_client_grace_limit > 0);
         assert!(
             !config.pubkey_allowlist_enabled,

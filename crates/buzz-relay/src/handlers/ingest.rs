@@ -1526,10 +1526,12 @@ async fn ingest_event_inner(
     }
     let event = std::sync::Arc::try_unwrap(event).unwrap_or_else(|arc| (*arc).clone());
 
-    const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900; // ±15 minutes
+    // Default ±15 minutes; `BUZZ_MAX_TIMESTAMP_DRIFT_SECS` widens it for a
+    // one-off history import, where the old timestamps are the true ones.
+    let max_drift_secs = state.config.max_timestamp_drift_secs;
     let now = chrono::Utc::now().timestamp();
     let event_ts = event.created_at.as_secs() as i64;
-    if (event_ts - now).abs() > MAX_TIMESTAMP_DRIFT_SECS {
+    if (event_ts - now).abs() > max_drift_secs {
         return Err(IngestError::Rejected(
             "invalid: event timestamp too far from server time".into(),
         ));

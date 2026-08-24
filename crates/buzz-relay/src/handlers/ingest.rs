@@ -519,14 +519,27 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             | KIND_HUDDLE_PARTICIPANT_LEFT
             | KIND_HUDDLE_ENDED
             | KIND_HUDDLE_GUIDELINES
-            // Linear-lite objects: the Folder is REQUIRED, not optional. It is
-            // both how objects are grouped and how access is enforced — the two
-            // are the same mechanism — so an object without one has no owner
-            // and no reader. Enforcing it here rather than trusting clients is
-            // the point: several apps write these kinds, and one of them
-            // forgetting the `h` would put an unreachable object in the shared
-            // space that nobody can unpublish.
-            | KIND_LL_PROJECT
+            // Linear-lite issues and changes: the Folder is REQUIRED, not
+            // optional. It is both how they are grouped and how access is
+            // enforced — the two are the same mechanism — so an issue without
+            // one has no owner and no reader. Enforcing it here rather than
+            // trusting clients is the point: several apps write these kinds,
+            // and one of them forgetting the `h` would put an unreachable
+            // object in the shared space that nobody can unpublish.
+            //
+            // KIND_LL_PROJECT is deliberately NOT here. A project *record* is a
+            // container's description, not content inside it, and requiring an
+            // `h` files it under the very channel it describes — so nobody
+            // outside that channel can discover the container exists. Upstream's
+            // own NIP-MP project (kind:30621) is global for exactly this reason
+            // and names its channel with a `buzz-channel` tag instead.
+            //
+            // This makes the `h` OPTIONAL, not ignored. A project record that
+            // carries one is still channel-scoped exactly as before — every
+            // record written to date has one, and their access must not change
+            // underneath them. Only a record that omits it is stored globally.
+            // That is why KIND_LL_PROJECT is also absent from
+            // `is_global_only_kind`, which would have forced the other reading.
             | KIND_LL_ISSUE
             | KIND_LL_CHANGE
     )
@@ -2660,6 +2673,31 @@ mod tests {
                 "kind {kind} should require h"
             );
         }
+    }
+
+    #[test]
+    fn a_project_record_may_be_global_but_its_contents_may_not() {
+        // The project record describes a container; requiring an `h` would file
+        // it inside the container it describes, so nobody outside could discover
+        // it. Its issues and changes are content and stay channel-scoped — that
+        // asymmetry is the whole point and is easy to "tidy up" by mistake.
+        assert!(
+            !requires_h_channel_scope(KIND_LL_PROJECT),
+            "a project record must be publishable without an h tag"
+        );
+        for kind in [KIND_LL_ISSUE, KIND_LL_CHANGE] {
+            assert!(
+                requires_h_channel_scope(kind),
+                "kind {kind} is content in a Folder and must still require an h tag"
+            );
+        }
+        // Optional, not ignored: a record that does carry an `h` must still be
+        // channel-scoped, or every record written before this change silently
+        // becomes world-readable.
+        assert!(
+            !is_global_only_kind(KIND_LL_PROJECT),
+            "a project record carrying an h tag must stay channel-scoped"
+        );
     }
 
     #[test]

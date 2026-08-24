@@ -805,13 +805,20 @@ async fn submit_event_authed(
     )
     .await
     {
-        Ok(owner) => owner.or_else(|| {
-            if !state.config.require_relay_membership {
-                super::relay_members::extract_nip_oa_owner(&pubkey_bytes, auth_tag)
-            } else {
-                None
-            }
-        }),
+        // `enforce_relay_membership` reports an owner only on the `ViaOwner`
+        // branch — the caller was admitted *because* of its owner. A caller
+        // admitted any other way returns `None` even when it presented a
+        // perfectly good attestation, so the owner has to be read back here or
+        // it is lost.
+        //
+        // Unconditionally, because the tag is self-proving: `extract_nip_oa_owner`
+        // verifies the Schnorr signature over a preimage naming this pubkey and
+        // returns `None` for an absent or invalid one. Nothing about relay
+        // membership makes that signature more or less true, so gating it on
+        // membership mode only decided whether a proven fact was recorded.
+        Ok(owner) => {
+            owner.or_else(|| super::relay_members::extract_nip_oa_owner(&pubkey_bytes, auth_tag))
+        }
         Err(e) => {
             return SubmitOutcome::Err {
                 status: e.0,

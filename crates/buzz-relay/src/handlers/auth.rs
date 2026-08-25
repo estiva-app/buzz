@@ -216,7 +216,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // Relay membership gate — uses the shared helper with NIP-OA fallback.
             let nip_oa_owner = match crate::api::relay_members::enforce_relay_membership(
                 &state,
-                conn.tenant.community(),
+                &conn.tenant,
                 pubkey.as_bytes(),
                 auth_tag_json.as_deref(),
             )
@@ -237,43 +237,12 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 }
             };
 
-            // NIP-OA backfill: extract the owner for the agent→owner DB mapping
-            // (needed for observer frame auth). `enforce_relay_membership` reports
-            // one only on the `ViaOwner` branch — the connection was admitted
-            // *because* of its owner — so a direct relay member that presented a
-            // valid attestation would otherwise have it dropped on the floor.
-            //
-            // No feature flag and no membership condition: NIP-OA is
-            // cryptographically self-proving, which is the same reason the ban
-            // cascade above extracts it unconditionally. `extract_nip_oa_owner`
-            // already returns `None` for an absent or invalid tag.
-            let nip_oa_owner = nip_oa_owner.or_else(|| {
-                crate::api::relay_members::extract_nip_oa_owner(
-                    pubkey.as_bytes(),
-                    auth_tag_json.as_deref(),
-                )
-            });
-
-            // Stash NIP-OA owner on the auth context only after the shared
-            // backfill confirms the first-write-wins relationship.
+            // `enforce_relay_membership` has already recorded the mapping if the
+            // connection proved one, so a returned owner is one the DB agrees
+            // with — which is exactly the condition for trusting it on the auth
+            // context.
             if let Some(owner) = nip_oa_owner {
-                if crate::api::relay_members::materialize_nip_oa_owner(
-                    &state,
-                    &conn.tenant,
-                    &pubkey,
-                    &owner,
-                )
-                .await
-                {
-                    auth_ctx.agent_owner_pubkey = Some(owner);
-                } else {
-                    warn!(
-                        conn_id = %conn_id,
-                        agent = %pubkey.to_hex(),
-                        nip_oa_owner = %owner.to_hex(),
-                        "NIP-OA owner could not be materialized"
-                    );
-                }
+                auth_ctx.agent_owner_pubkey = Some(owner);
             }
 
             info!(conn_id = %conn_id, pubkey = %pubkey.to_hex(), "NIP-42 auth successful");

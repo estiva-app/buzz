@@ -545,11 +545,30 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
     )
 }
 
-/// Check channel membership: member OR open-visibility channel.
+/// Check channel membership: member OR open-visibility channel OR the caller is
+/// an agent whose proven owner is a member.
 ///
 /// `channel` is the request's already-fetched channel row, when the caller has
 /// one (E1 within-request threading; correctness ruling §4.8). Callers without
 /// a row pass `None` and the open-visibility fallback reads the DB directly.
+///
+/// ## The owner branch is a **write** grant, not a read one
+///
+/// Both callers of this are publish paths — `ingest_event` and the ephemeral
+/// publish in `handlers/event.rs`. The read side is
+/// `get_accessible_channel_ids`, which has its own matching arm. PEEK-173 names
+/// both functions under the heading "let an agent read where its owner may";
+/// this half necessarily also lets it *write* there.
+///
+/// That is deliberate rather than incidental. An agent that could read its
+/// owner's channels and not answer in them would break `ship comment` and
+/// `peek reply` the moment channels close — the tool would see the conversation
+/// and be unable to take part, which is a worse outcome than the one PEEK-173
+/// set out to avoid. A delegate that cannot speak is not a delegate.
+///
+/// The grant is still bounded by everything else already in the path: the
+/// agent's kind ceiling at `/sign`, per-kind validation here, and the fact that
+/// its owner has to be an actual member of the channel.
 ///
 /// Returns `Ok(())` if allowed, `Err(reason)` if denied.
 pub(crate) async fn check_channel_membership(
@@ -578,9 +597,22 @@ pub(crate) async fn check_channel_membership(
             .unwrap_or(false),
     };
     if is_open {
-        Ok(())
-    } else {
-        Err("restricted: not a channel member".to_string())
+        return Ok(());
+    }
+
+    // Owner inheritance, checked last because it is the only branch that costs
+    // a query the previous two did not. On a workspace whose channels are open
+    // this line is never reached; once they close it is the path every agent
+    // takes. `is_owner_channel_member` returns false for anything without a
+    // proven `agent_owner_pubkey`, so a human sees the same refusal as before.
+    match state
+        .db
+        .is_owner_channel_member(tenant.community(), ch_id, pubkey_bytes)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("restricted: not a channel member".to_string()),
+        Err(e) => Err(format!("error: database error: {e}")),
     }
 }
 

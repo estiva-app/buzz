@@ -1594,6 +1594,19 @@ impl Db {
         channel::get_accessible_channel_ids(&self.pool, community_id, pubkey).await
     }
 
+    /// Whether this pubkey's proven owner is an active member of the channel.
+    ///
+    /// See [`channel::is_owner_channel_member`]. Inert unless the pubkey has an
+    /// `agent_owner_pubkey`, so it never widens access for a human.
+    pub async fn is_owner_channel_member(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        agent_pubkey: &[u8],
+    ) -> Result<bool> {
+        channel::is_owner_channel_member(&self.pool, community_id, channel_id, agent_pubkey).await
+    }
+
     /// Lists channels, optionally filtered by visibility.
     pub async fn list_channels(
         &self,

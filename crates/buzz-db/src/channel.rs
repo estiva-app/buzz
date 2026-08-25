@@ -633,8 +633,25 @@ pub async fn get_members_bulk(
 
 /// Get all channel IDs accessible to a pubkey.
 ///
-/// Includes channels where the pubkey is an active member AND all open channels.
-/// Open channels must be included in REQ filter resolution.
+/// Includes channels where the pubkey is an active member, all open channels,
+/// and — when the pubkey is an agent — channels its **owner** is an active
+/// member of. Open channels must be included in REQ filter resolution.
+///
+/// The third arm is the read half of PEEK-173. An agent has no channel
+/// memberships of its own and reads this workspace today only because channels
+/// are open, so closing them would take every owned bot dark rather than
+/// degrade it. Inheriting the owner's channels is what makes an agent a
+/// delegate of a person rather than a second account pointed at the same relay.
+///
+/// `JOIN users` yields nothing when `agent_owner_pubkey` is NULL, so a human —
+/// or an agent that never proved an owner — gets exactly the previous result
+/// set. Inheritance is therefore unreachable without a cryptographically
+/// proven owner; see `materialize_nip_oa_owner`.
+///
+/// **DMs are excluded, deliberately.** Inheriting somebody's group channels is
+/// delegation; inheriting their private conversations is surveillance, and the
+/// two should not arrive in one change. Relaxing this later deletes a
+/// predicate; discovering an agent has been reading DMs is not recoverable.
 pub async fn get_accessible_channel_ids(
     pool: &PgPool,
     community_id: CommunityId,
@@ -650,6 +667,15 @@ pub async fn get_accessible_channel_ids(
         SELECT id AS channel_id
         FROM channels
         WHERE community_id = $1 AND visibility = 'open' AND deleted_at IS NULL
+        UNION
+        SELECT cm.channel_id
+        FROM channel_members cm
+        JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL
+        JOIN users u ON u.community_id = cm.community_id AND u.pubkey = $2
+        WHERE cm.community_id = $1
+          AND cm.pubkey = u.agent_owner_pubkey
+          AND cm.removed_at IS NULL
+          AND c.channel_type <> 'dm'
         "#,
     )
     .bind(community_id.as_uuid())
@@ -663,6 +689,49 @@ pub async fn get_accessible_channel_ids(
             Ok(id)
         })
         .collect()
+}
+
+/// Whether `agent_pubkey`'s proven owner is an active member of `channel_id`.
+///
+/// The write half of PEEK-173, and the counterpart to the third arm of
+/// [`get_accessible_channel_ids`]. Its own query rather than part of a
+/// membership check because it runs only on the path that would otherwise
+/// refuse: the caller is not a member and the channel is not open. While a
+/// workspace's channels are open this is never reached at all.
+///
+/// Returns `false` for a pubkey with no `agent_owner_pubkey` — `JOIN users`
+/// cannot match a NULL — so it is inert for humans and for agents that have
+/// never proved an owner. DMs are excluded for the same reason as on the read
+/// side.
+pub async fn is_owner_channel_member(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    agent_pubkey: &[u8],
+) -> Result<bool> {
+    let found = sqlx::query_scalar::<_, bool>(
+        r#"
+        SELECT EXISTS (
+            SELECT 1
+            FROM channel_members cm
+            JOIN channels c
+              ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL
+            JOIN users u
+              ON u.community_id = cm.community_id AND u.pubkey = $3
+            WHERE cm.community_id = $1
+              AND cm.channel_id = $2
+              AND cm.pubkey = u.agent_owner_pubkey
+              AND cm.removed_at IS NULL
+              AND c.channel_type <> 'dm'
+        )
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(agent_pubkey)
+    .fetch_one(pool)
+    .await?;
+    Ok(found)
 }
 
 /// Lists channels in a community, optionally filtered by visibility string.
@@ -818,7 +887,14 @@ pub struct AccessibleChannel {
 }
 
 /// Returns full channel records for all channels a user can access:
-/// open channels (visible to everyone) plus channels where the user is an active member.
+/// open channels (visible to everyone), channels where the user is an active
+/// member, and — when the user is an agent — channels its **owner** is an
+/// active member of. See [`get_accessible_channel_ids`] for why the third arm
+/// exists and why DMs are left out of it.
+///
+/// `is_member` stays **false** for a channel reached only through the owner.
+/// The agent is not a member of it, and reporting otherwise would put a
+/// membership on screen that `channel_members` does not contain.
 ///
 /// Uses a LEFT JOIN on channel_members (PK: channel_id + pubkey) which produces at
 /// most one row per channel. Results are ordered stream -> forum -> dm, then by name.
@@ -836,10 +912,15 @@ pub async fn get_accessible_channels(
     // has an active membership (cm.channel_id IS NOT NULL). This is a strict
     // subset of the default result set and is pushed into SQL so the LIMIT 1000
     // applies to the filtered set, not the pre-filter set.
+    // `member_only` is deliberately untouched by owner inheritance: it means
+    // "channels this pubkey is a member of", and an agent is not a member of
+    // its owner's channels. Widening it would make the flag answer a different
+    // question than its name.
     let membership_clause = if member_only == Some(true) {
         "AND cm.channel_id IS NOT NULL"
     } else {
-        "AND (c.visibility = 'open' OR cm.channel_id IS NOT NULL)"
+        "AND (c.visibility = 'open' OR cm.channel_id IS NOT NULL \
+              OR (ocm.channel_id IS NOT NULL AND c.channel_type <> 'dm'))"
     };
 
     let base = format!(
@@ -855,6 +936,11 @@ pub async fn get_accessible_channels(
         FROM channels c
         LEFT JOIN channel_members cm
             ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
+        LEFT JOIN users au
+            ON au.community_id = c.community_id AND au.pubkey = $2
+        LEFT JOIN channel_members ocm
+            ON c.community_id = ocm.community_id AND c.id = ocm.channel_id
+           AND ocm.pubkey = au.agent_owner_pubkey AND ocm.removed_at IS NULL
         WHERE c.community_id = $1 AND c.deleted_at IS NULL
           {membership_clause}
           AND (c.channel_type != 'dm' OR cm.hidden_at IS NULL)
@@ -1597,6 +1683,241 @@ mod tests {
         assert!(!listed_a
             .iter()
             .any(|row| row.id == channel_id && row.name == "community-b-channel"));
+    }
+
+    /// PEEK-173: an agent reads the private channels its owner is a member of.
+    ///
+    /// Uses a **private** channel throughout — an open one would pass for the
+    /// pre-existing reason and prove nothing about this change.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn test_agent_inherits_owner_channel_access() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner_pk = random_pubkey();
+        let agent_pk = random_pubkey();
+        let stranger_pk = random_pubkey();
+
+        for pk in [&owner_pk, &agent_pk, &stranger_pk] {
+            ensure_user(&pool, community, pk).await.expect("ensure user");
+        }
+        set_agent_owner(&pool, community, &agent_pk, &owner_pk)
+            .await
+            .expect("set agent owner");
+
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "owner-private",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &owner_pk,
+            None,
+        )
+        .await
+        .expect("create channel");
+
+        // Only the owner is a member; the agent has none of its own. That is
+        // the production shape — 0 memberships across 49 channels.
+        add_member(
+            &pool,
+            community,
+            channel.id,
+            &owner_pk,
+            MemberRole::Member,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("add owner");
+
+        let agent_ids = get_accessible_channel_ids(&pool, community, &agent_pk)
+            .await
+            .expect("agent ids");
+        assert!(
+            agent_ids.contains(&channel.id),
+            "agent must reach a private channel its owner is a member of"
+        );
+
+        // The negative control that gives the assertion above its meaning.
+        let stranger_ids = get_accessible_channel_ids(&pool, community, &stranger_pk)
+            .await
+            .expect("stranger ids");
+        assert!(
+            !stranger_ids.contains(&channel.id),
+            "a pubkey with no owner must not inherit anything"
+        );
+
+        // Same answer through the record-returning variant, and `is_member`
+        // must stay false: the agent is not a member of this channel.
+        let rows = get_accessible_channels(&pool, community, &agent_pk, None, None)
+            .await
+            .expect("agent channels");
+        let row = rows
+            .iter()
+            .find(|r| r.channel.id == channel.id)
+            .expect("agent must see the channel record too");
+        assert!(
+            !row.is_member,
+            "inherited access must not be reported as membership"
+        );
+
+        // `member_only` still means membership, so it must exclude this one.
+        let member_only = get_accessible_channels(&pool, community, &agent_pk, None, Some(true))
+            .await
+            .expect("member_only");
+        assert!(
+            !member_only.iter().any(|r| r.channel.id == channel.id),
+            "member_only must not report inherited channels"
+        );
+
+        // The write-path counterpart agrees with the read path.
+        assert!(
+            is_owner_channel_member(&pool, community, channel.id, &agent_pk)
+                .await
+                .expect("owner member check"),
+            "agent may write where its owner is a member"
+        );
+        assert!(
+            !is_owner_channel_member(&pool, community, channel.id, &stranger_pk)
+                .await
+                .expect("stranger check"),
+            "a pubkey with no owner may not write"
+        );
+    }
+
+    /// Inheritance must stop when the owner's membership does.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn test_agent_loses_access_when_owner_is_removed() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner_pk = random_pubkey();
+        let agent_pk = random_pubkey();
+
+        for pk in [&owner_pk, &agent_pk] {
+            ensure_user(&pool, community, pk).await.expect("ensure user");
+        }
+        set_agent_owner(&pool, community, &agent_pk, &owner_pk)
+            .await
+            .expect("set agent owner");
+
+        let channel = create_test_channel(
+            &pool,
+            community_id,
+            "owner-leaves",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &owner_pk,
+            None,
+        )
+        .await
+        .expect("create channel");
+        add_member(
+            &pool,
+            community,
+            channel.id,
+            &owner_pk,
+            MemberRole::Member,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("add owner");
+
+        assert!(
+            get_accessible_channel_ids(&pool, community, &agent_pk)
+                .await
+                .expect("before")
+                .contains(&channel.id),
+            "precondition: reachable while the owner is a member"
+        );
+
+        remove_member(&pool, community, channel.id, &owner_pk, &owner_pk)
+            .await
+            .expect("remove owner");
+
+        // Removal sets `removed_at` rather than deleting the row, so a query
+        // that forgot `removed_at IS NULL` would pass the precondition above
+        // and fail here.
+        assert!(
+            !get_accessible_channel_ids(&pool, community, &agent_pk)
+                .await
+                .expect("after")
+                .contains(&channel.id),
+            "the agent must lose access when its owner is removed"
+        );
+        assert!(
+            !is_owner_channel_member(&pool, community, channel.id, &agent_pk)
+                .await
+                .expect("after write check"),
+            "and must lose the write grant with it"
+        );
+    }
+
+    /// A DM the owner is in must not be inherited.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn test_agent_does_not_inherit_owner_dms() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner_pk = random_pubkey();
+        let agent_pk = random_pubkey();
+
+        for pk in [&owner_pk, &agent_pk] {
+            ensure_user(&pool, community, pk).await.expect("ensure user");
+        }
+        set_agent_owner(&pool, community, &agent_pk, &owner_pk)
+            .await
+            .expect("set agent owner");
+
+        let dm = create_test_channel(
+            &pool,
+            community_id,
+            "owner-dm",
+            ChannelType::Dm,
+            ChannelVisibility::Private,
+            None,
+            &owner_pk,
+            None,
+        )
+        .await
+        .expect("create dm");
+        add_member(
+            &pool,
+            community,
+            dm.id,
+            &owner_pk,
+            MemberRole::Member,
+            Some(&owner_pk),
+        )
+        .await
+        .expect("add owner to dm");
+
+        assert!(
+            !get_accessible_channel_ids(&pool, community, &agent_pk)
+                .await
+                .expect("agent ids")
+                .contains(&dm.id),
+            "an agent must not inherit its owner's DMs"
+        );
+        assert!(
+            !get_accessible_channels(&pool, community, &agent_pk, None, None)
+                .await
+                .expect("agent channels")
+                .iter()
+                .any(|r| r.channel.id == dm.id),
+            "and must not see the DM record either"
+        );
+        assert!(
+            !is_owner_channel_member(&pool, community, dm.id, &agent_pk)
+                .await
+                .expect("dm write check"),
+            "nor be able to write into it"
+        );
     }
 
     /// Agent owner (non-admin) can remove their own bot from a channel.

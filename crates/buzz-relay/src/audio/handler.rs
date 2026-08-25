@@ -243,7 +243,7 @@ async fn handle_active_audio_connection(
 
     if crate::api::relay_members::enforce_relay_membership(
         &state,
-        tenant.community(),
+        &tenant,
         pubkey.as_bytes(),
         auth_tag_json.as_deref(),
     )

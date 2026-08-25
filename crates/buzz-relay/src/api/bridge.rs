@@ -796,38 +796,19 @@ async fn submit_event_authed(
     };
 
     // Enforce relay membership (with NIP-OA fallback via x-auth-tag header).
+    // `enforce_relay_membership` also records the proven agent→owner mapping —
+    // on this path and on every other membership-gated one.
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
-    let nip_oa_owner = match super::relay_members::enforce_relay_membership(
-        state,
-        tenant.community(),
-        &pubkey_bytes,
-        auth_tag,
-    )
-    .await
+    match super::relay_members::enforce_relay_membership(state, tenant, &pubkey_bytes, auth_tag)
+        .await
     {
-        // `enforce_relay_membership` reports an owner only on the `ViaOwner`
-        // branch — the caller was admitted *because* of its owner. A caller
-        // admitted any other way returns `None` even when it presented a
-        // perfectly good attestation, so the owner has to be read back here or
-        // it is lost.
-        //
-        // Unconditionally, because the tag is self-proving: `extract_nip_oa_owner`
-        // verifies the Schnorr signature over a preimage naming this pubkey and
-        // returns `None` for an absent or invalid one. Nothing about relay
-        // membership makes that signature more or less true, so gating it on
-        // membership mode only decided whether a proven fact was recorded.
-        Ok(owner) => {
-            owner.or_else(|| super::relay_members::extract_nip_oa_owner(&pubkey_bytes, auth_tag))
-        }
+        Ok(_) => {}
         Err(e) => {
             return SubmitOutcome::Err {
                 status: e.0,
                 response: e,
             };
         }
-    };
-    if let Some(owner) = nip_oa_owner {
-        super::relay_members::materialize_nip_oa_owner(state, tenant, &pubkey, &owner).await;
     }
 
     let kind_u32 = buzz_core::kind::event_kind_u32(&event);
@@ -966,7 +947,7 @@ async fn query_events_authed(
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
     super::relay_members::enforce_relay_membership(
         state,
-        tenant.community(),
+        tenant,
         &pubkey_bytes,
         auth_tag,
     )
@@ -1397,7 +1378,7 @@ async fn count_events_authed(
     let auth_tag = headers.get("x-auth-tag").and_then(|v| v.to_str().ok());
     super::relay_members::enforce_relay_membership(
         state,
-        tenant.community(),
+        tenant,
         &pubkey_bytes,
         auth_tag,
     )

@@ -111,37 +111,88 @@ pub mod relay_members {
         Ok(MembershipDecision::Denied)
     }
 
-    /// Enforce relay membership for a pubkey, with NIP-OA agent delegation fallback.
+    /// Enforce relay membership for a pubkey, recording any proven NIP-OA owner.
     ///
-    /// Returns `Ok(Some(owner_pubkey))` when the agent is not a direct member but
-    /// its NIP-OA owner *is* — access is granted via delegation.
+    /// Returns `Ok(Some(owner))` when the caller presented a valid attestation and
+    /// the agent→owner mapping is now recorded; `Ok(None)` when it presented none.
     ///
-    /// On open relays (`require_relay_membership = false`), returns `Ok(None)`
-    /// immediately — no membership check is performed. Callers that need NIP-OA
-    /// owner extraction on open relays should call [`extract_nip_oa_owner`] directly.
+    /// ## Why the recording happens here rather than at the call sites
     ///
-    /// Returns `Ok(None)` when the caller is a direct member (closed relay) or when
-    /// no NIP-OA tag is present/applicable (open relay without auth tag).
+    /// It used to happen only on `POST /events`, which quietly excluded every
+    /// agent that cannot publish. A self-service bot is minted with
+    /// `allowed_kinds = [27235]` — NIP-98 and nothing else — so it authenticates
+    /// and reads and **never** publishes, and therefore could never establish an
+    /// owner however many times it connected. On a closed relay that is not a
+    /// missing optimisation, it is the bot going dark permanently with no path
+    /// back through ordinary use: owner inheritance is keyed on the very mapping
+    /// it cannot create.
+    ///
+    /// Found on production before it bit anybody: `PC (steered by Katerina
+    /// Kelepouri)` had no `users` row at all and 0 events, so closing the
+    /// channels would have taken it offline for good.
+    ///
+    /// This function is the one thing every membership-gated path already calls —
+    /// publish, query, count, media, git and the WebSocket door — so putting it
+    /// here is what stops the next path from forgetting. That is the lesson from
+    /// the previous fix, where two call sites needed the same guard and one of
+    /// them had it.
+    ///
+    /// ## Cost
+    ///
+    /// Nothing for a caller that sends no `auth` tag, which is every human: the
+    /// first check is the absence of a header. For an agent it is one cache
+    /// lookup, and the DB write only on a miss — `observer_owner_cache` holds
+    /// the established mapping for five minutes, and the mapping is immutable
+    /// once set, so a stale hit cannot be wrong.
     pub async fn enforce_relay_membership(
         state: &AppState,
-        community: CommunityId,
+        tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
     ) -> Result<Option<nostr::PublicKey>, (StatusCode, Json<serde_json::Value>)> {
-        match check_relay_membership(state, community, pubkey_bytes, auth_tag_header).await {
-            Ok(MembershipDecision::OpenRelay) | Ok(MembershipDecision::Member) => Ok(None),
-            Ok(MembershipDecision::ViaOwner(owner)) => Ok(Some(owner)),
-            Ok(MembershipDecision::Denied) => Err((
-                StatusCode::FORBIDDEN,
-                Json(serde_json::json!({
-                    "error": "relay_membership_required",
-                    "message": "You must be a relay member to access this relay"
-                })),
-            )),
+        match check_relay_membership(state, tenant.community(), pubkey_bytes, auth_tag_header).await
+        {
+            Ok(MembershipDecision::OpenRelay)
+            | Ok(MembershipDecision::Member)
+            | Ok(MembershipDecision::ViaOwner(_)) => {}
+            Ok(MembershipDecision::Denied) => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "relay_membership_required",
+                        "message": "You must be a relay member to access this relay"
+                    })),
+                ));
+            }
             Err(e) => {
                 tracing::error!("relay membership check errored: {e}");
-                Err(super::internal_error(&e))
+                return Err(super::internal_error(&e));
             }
+        }
+
+        // Admitted. Record the owner the caller proved, whichever branch let it
+        // in — a direct member with an attestation is exactly the case the
+        // previous fix was about, and it reaches here as `Member`.
+        let Some(owner) = extract_nip_oa_owner(pubkey_bytes, auth_tag_header) else {
+            return Ok(None);
+        };
+        let Ok(agent) = nostr::PublicKey::from_slice(pubkey_bytes) else {
+            return Ok(None);
+        };
+
+        let cache_key = (
+            tenant.community(),
+            pubkey_bytes.to_vec(),
+            owner.to_bytes().to_vec(),
+        );
+        if state.observer_owner_cache.get(&cache_key) == Some(true) {
+            return Ok(Some(owner));
+        }
+
+        if materialize_nip_oa_owner(state, tenant, &agent, &owner).await {
+            Ok(Some(owner))
+        } else {
+            Ok(None)
         }
     }
 

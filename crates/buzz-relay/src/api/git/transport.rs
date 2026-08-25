@@ -210,7 +210,7 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
         let auth_tag = event_auth_tag.as_deref().or(header_auth_tag);
         if crate::api::relay_members::enforce_relay_membership(
             state,
-            tenant.community(),
+            &tenant,
             pubkey.as_bytes(),
             auth_tag,
         )

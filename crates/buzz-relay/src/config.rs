@@ -213,6 +213,26 @@ pub struct Config {
     /// Widen it for the import, then set it back. Leaving it wide lets any
     /// client date an event arbitrarily, which is what the check exists to stop.
     /// Example: `BUZZ_MAX_TIMESTAMP_DRIFT_SECS=63072000` → ±2 years.
+    ///
+    /// **Widening this does not help anything carrying an `h` tag.** Migration
+    /// 0021 arms a `DEFERRABLE INITIALLY DEFERRED` constraint trigger on
+    /// `events`, and the writer pool sets its GUC to
+    /// [`buzz_db::replica_fence::CREATED_AT_FLOOR_SECS`] on every connection.
+    /// A row with `channel_id IS NOT NULL` older than that floor is aborted at
+    /// COMMIT: the caller sees `500 internal server error` and the real reason
+    /// appears only in the relay log, as "below the replica-fence floor".
+    ///
+    /// Measured 2026-08-27 with this set to `63072000`: a 120-day-old
+    /// `kind:30851` was refused with a 500, while a 120-day-old *global* event
+    /// was accepted and readable. So the effective ceiling for channel-scoped
+    /// events is the floor, not this value.
+    ///
+    /// That makes this knob useful for **global** kinds only — `channel_id IS
+    /// NULL` is 0021's single structural exemption. Importing channel-scoped
+    /// history must run on a connection *outside* the relay's writer pool with
+    /// the replica breaker held closed; 0021's header comment is the authority
+    /// on that procedure. The relay warns at startup when this is set past the
+    /// floor, so nobody discovers it part-way through an import.
     pub max_timestamp_drift_secs: i64,
 
     /// Optional override for ephemeral channel TTL (in seconds).
@@ -415,6 +435,17 @@ fn ensure_git_path(
 }
 
 impl Config {
+    /// Whether the configured ingest window is wider than the commit-time
+    /// `created_at` floor — i.e. whether channel-scoped events the ingest
+    /// check accepts will still be aborted at COMMIT.
+    ///
+    /// See [`Config::max_timestamp_drift_secs`]. Exists as a named predicate
+    /// rather than an inline comparison so the startup warning and its test
+    /// cannot disagree about the threshold.
+    pub fn drift_window_exceeds_commit_floor(&self) -> bool {
+        self.max_timestamp_drift_secs > buzz_db::replica_fence::CREATED_AT_FLOOR_SECS
+    }
+
     /// Loads configuration from environment variables, falling back to development defaults.
     pub fn from_env() -> Result<Self, ConfigError> {
         let bind_addr_raw =
@@ -502,6 +533,23 @@ impl Config {
             .and_then(|v| v.parse::<i64>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(900);
+
+        // A window past the commit-time floor cannot be honoured for
+        // channel-scoped events — 0021's trigger aborts them at COMMIT and the
+        // caller gets a 500. Warn at boot rather than mid-import. Threshold
+        // reads the constant so this cannot drift away from the trigger.
+        if max_timestamp_drift_secs > buzz_db::replica_fence::CREATED_AT_FLOOR_SECS {
+            warn!(
+                configured_secs = max_timestamp_drift_secs,
+                commit_floor_secs = buzz_db::replica_fence::CREATED_AT_FLOOR_SECS,
+                "BUZZ_MAX_TIMESTAMP_DRIFT_SECS is wider than the commit-time created_at \
+                 floor. Events carrying an `h` tag older than the floor are accepted at \
+                 ingest and then aborted at COMMIT, which surfaces as 500 internal server \
+                 error. Only global kinds (channel_id IS NULL) gain from the wider window; \
+                 channel-scoped history must be imported outside the relay's writer pool \
+                 with the replica breaker held closed."
+            );
+        }
 
         let require_relay_membership = std::env::var("BUZZ_REQUIRE_RELAY_MEMBERSHIP")
             .map(|v| v == "true" || v == "1")
@@ -957,6 +1005,55 @@ mod tests {
     // Parallel env-var mutation causes `defaults_are_valid` to see the invalid
     // value set by `invalid_bind_addr_returns_error`, causing a flaky failure.
     static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_drift_window_past_the_commit_floor_is_flagged() {
+        // The knob's whole purpose is a history import, and the thing that
+        // defeats it lives in a migration rather than in this file. Reproduced
+        // 2026-08-27: with the window at 63072000 a 120-day-old kind:30851 was
+        // refused with a 500 while a 120-day-old global event was accepted.
+        // This is the cheap guard that keeps the two from silently disagreeing.
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let floor = buzz_db::replica_fence::CREATED_AT_FLOOR_SECS;
+
+        // An untouched deployment is inside the floor, so it stays quiet.
+        std::env::remove_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS");
+        assert!(
+            !Config::from_env()
+                .expect("config")
+                .drift_window_exceeds_commit_floor(),
+            "the 900 s default is inside the floor and must not warn"
+        );
+
+        // Exactly at the floor is still honourable.
+        std::env::set_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS", floor.to_string());
+        assert!(
+            !Config::from_env()
+                .expect("config")
+                .drift_window_exceeds_commit_floor(),
+            "a window equal to the floor is honourable"
+        );
+
+        // One second past it is not — this is the silent case.
+        std::env::set_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS", (floor + 1).to_string());
+        assert!(
+            Config::from_env()
+                .expect("config")
+                .drift_window_exceeds_commit_floor(),
+            "one second past the floor must be flagged"
+        );
+
+        // And the value this knob's own doc comment offers as the example.
+        std::env::set_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS", "63072000");
+        assert!(
+            Config::from_env()
+                .expect("config")
+                .drift_window_exceeds_commit_floor(),
+            "the documented history-import value must be flagged"
+        );
+
+        std::env::remove_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS");
+    }
 
     #[test]
     fn timestamp_drift_override_is_read_and_falls_back_safely() {

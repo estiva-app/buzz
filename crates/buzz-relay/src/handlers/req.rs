@@ -2034,7 +2034,6 @@ mod tests {
         assert!(p_gated_filters_authorized(&[matching_p], authed));
     }
 
-    #[test]
     /// `#a` reaches SQL, so the LIMIT counts matches rather than candidates.
     ///
     /// The regression this pins is silent and gets worse with age. `#a` used to

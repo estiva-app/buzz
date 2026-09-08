@@ -70,6 +70,21 @@ pub struct EventQuery {
     /// Restrict results to events with an `e` tag referencing any of these event IDs (hex).
     /// Uses JSONB containment (`tags @> ...`) against the `tags` column.
     pub e_tags: Option<Vec<String>>,
+    /// `#a` filter values, pushed into SQL via JSONB containment.
+    ///
+    /// Same mechanism and same reason as [`EventQuery::e_tags`], and it was the
+    /// one missing. Without pushdown the `#a` values are matched *after* the
+    /// SQL `LIMIT`, so a query for one object's changes returns only those that
+    /// happen to fall inside the newest N events of that kind — silently, and
+    /// worse as a workspace ages. Measured on production: an object with five
+    /// `kind:1851` changes at positions 603-617 of 688 returned 0 at `limit
+    /// 500` and 5 at `limit 1000`.
+    ///
+    /// A client cannot work around it, which is why this is here rather than in
+    /// the consumer: the response is post-filtered, so a short page is
+    /// ambiguous between "no more matches" and "the scan window ended", and
+    /// paging on the returned events cannot tell them apart.
+    pub a_tags: Option<Vec<String>>,
     /// Restrict results to events with an exact custom tag pair.
     /// Uses JSONB containment against `tags` before SQL `LIMIT`.
     pub custom_tag: Option<(String, String)>,
@@ -131,6 +146,7 @@ impl EventQuery {
             authors: None,
             ids: None,
             e_tags: None,
+            a_tags: None,
             custom_tag: None,
             channel_ids: None,
             channel_ids_include_global: true,
@@ -399,6 +415,9 @@ pub(crate) async fn query_events_on(
     if q.e_tags.as_deref().is_some_and(|e| e.is_empty()) {
         return Ok(vec![]);
     }
+    if q.a_tags.as_deref().is_some_and(|a| a.is_empty()) {
+        return Ok(vec![]);
+    }
 
     let clamp = q.max_limit.unwrap_or(DEFAULT_MAX_PAGE_LIMIT);
     let limit_val = q.limit.unwrap_or(100).min(clamp);
@@ -518,6 +537,25 @@ pub(crate) async fn query_events_on(
                 }
                 // Build the JSONB literal: [["e","<hex>"]]
                 let containment = serde_json::json!([["e", hex_id]]);
+                qb.push(format!("{col_prefix}tags @> "));
+                qb.push_bind(containment);
+            }
+            qb.push(")");
+        }
+    }
+
+    // a-tag pushdown via JSONB containment: tags @> '[["a","<addr>"]]'.
+    // Multiple a-tags use OR (any match), exactly as `#e` above. Served by the
+    // same GIN index, and an `a` value is an address rather than a hex id —
+    // opaque to this layer either way.
+    if let Some(ref a_tags) = q.a_tags {
+        if !a_tags.is_empty() {
+            qb.push(" AND (");
+            for (i, addr) in a_tags.iter().enumerate() {
+                if i > 0 {
+                    qb.push(" OR ");
+                }
+                let containment = serde_json::json!([["a", addr]]);
                 qb.push(format!("{col_prefix}tags @> "));
                 qb.push_bind(containment);
             }

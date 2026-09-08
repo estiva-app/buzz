@@ -881,6 +881,9 @@ pub fn filter_fully_pushable(filter: &Filter) -> bool {
             "e" => {
                 // #e is fully pushed (any count) via JSONB containment.
             }
+            "a" => {
+                // #a is fully pushed (any count) via JSONB containment.
+            }
             _ => {
                 // Any other generic tag (#t, #a, etc.) is not pushed.
                 if !tag_values.is_empty() {
@@ -998,6 +1001,19 @@ fn filter_to_query_params(
         }
     });
 
+    // Push #a tag filter into SQL via JSONB containment — same as #e above.
+    // Without this the projection layer under-reads: `#a` was post-filtered
+    // after the LIMIT, so one object's changes were returned only when they
+    // fell inside the newest N events of that kind.
+    let a_tag_key = nostr::SingleLetterTag::lowercase(nostr::Alphabet::A);
+    let a_tags = filter.generic_tags.get(&a_tag_key).and_then(|values| {
+        if values.is_empty() {
+            None
+        } else {
+            Some(values.iter().map(|v| v.to_string()).collect::<Vec<_>>())
+        }
+    });
+
     // Push single-value #p tag into SQL via event_mentions join.
     // This is critical for gift-wrap (kind:1059) and membership notification
     // queries where >500 events for other recipients would otherwise push
@@ -1056,6 +1072,7 @@ fn filter_to_query_params(
         authors,
         ids,
         e_tags,
+        a_tags,
         ..EventQuery::for_community(community)
     }
 }
@@ -2015,6 +2032,50 @@ mod tests {
             ))
             .custom_tags(p_tag, [authed]);
         assert!(p_gated_filters_authorized(&[matching_p], authed));
+    }
+
+    #[test]
+    /// `#a` reaches SQL, so the LIMIT counts matches rather than candidates.
+    ///
+    /// The regression this pins is silent and gets worse with age. `#a` used to
+    /// be post-filtered after the SQL `LIMIT`, so a query for one object's
+    /// changes returned only those inside the newest N events of that kind.
+    /// Measured on production before the fix: an object with five `kind:1851`
+    /// changes sitting at positions 603-617 of 688 returned **0** at `limit
+    /// 500` and 5 at `limit 1000`.
+    ///
+    /// Nothing errored, and no consumer could detect it: the response is
+    /// post-filtered, so a short page cannot be told apart from an exhausted
+    /// one. That is why the fix has to be here.
+    #[test]
+    fn a_tag_is_pushed_into_sql() {
+        let a_tag = SingleLetterTag::lowercase(Alphabet::A);
+        let addr = "30850:f3a38fa6:7fc3c6f6";
+        let q = filter_to_query_params(
+            &Filter::new().kind(nostr::Kind::Custom(1851)).custom_tags(a_tag, [addr]),
+            None,
+            buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
+        );
+        assert_eq!(q.a_tags, Some(vec![addr.to_string()]));
+
+        // Several addresses in one filter — the projection layer reads a whole
+        // folder's objects at once, so this is the ordinary case, not an edge.
+        let q2 = filter_to_query_params(
+            &Filter::new()
+                .kind(nostr::Kind::Custom(1851))
+                .custom_tags(a_tag, [addr, "30851:f3a38fa6:other"]),
+            None,
+            buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
+        );
+        assert_eq!(q2.a_tags.as_ref().map(|v| v.len()), Some(2));
+
+        // No `#a` at all must not constrain the query.
+        let q3 = filter_to_query_params(
+            &Filter::new().kind(nostr::Kind::Custom(1851)),
+            None,
+            buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
+        );
+        assert_eq!(q3.a_tags, None);
     }
 
     #[test]

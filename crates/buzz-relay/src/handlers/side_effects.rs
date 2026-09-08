@@ -9,7 +9,8 @@ use uuid::Uuid;
 use buzz_core::kind::{
     event_kind_u32, is_parameterized_replaceable, KIND_AGENT_PROFILE, KIND_DM_VISIBILITY,
     KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED,
-    KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS,
+    KIND_FOLDER_COMMAND, KIND_FOLDER_STATE, KIND_MEMBER_ADDED_NOTIFICATION,
+    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS,
     KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION,
     KIND_THREAD_SUMMARY,
 };
@@ -33,7 +34,7 @@ pub fn is_admin_kind(kind: u32) -> bool {
 /// handled in `ingest_event()` before storage so we can short-circuit on
 /// duplicates without storing the event at all.
 pub fn is_side_effect_kind(kind: u32) -> bool {
-    matches!(kind, 0 | 5 | 9000..=9022 | KIND_GIT_REPO_ANNOUNCEMENT | KIND_AGENT_PROFILE | 41001..=41003 | 40099)
+    matches!(kind, 0 | 5 | 9000..=9022 | KIND_FOLDER_COMMAND | KIND_GIT_REPO_ANNOUNCEMENT | KIND_AGENT_PROFILE | 41001..=41003 | 40099)
 }
 
 async fn evict_live_channel_subscriptions(
@@ -211,6 +212,7 @@ pub async fn handle_side_effects(
             );
             Ok(())
         }
+        KIND_FOLDER_COMMAND => handle_folder_command(tenant, event, state).await,
         9021 => handle_join_request(tenant, event, state).await,
         9022 => handle_leave_request(tenant, event, state).await,
         // NIP-34: Git repo announcement → reserve name + seed manifest pointer.
@@ -1036,6 +1038,196 @@ async fn emit_addressable_discovery_event(
     }
     Ok(())
 }
+
+
+/// Apply a `kind:1852` Folder command and emit the new `kind:30890` state.
+///
+/// RFC 0.4 §4.1: clients send commands, the relay validates authorization at
+/// write time and emits the state as an addressable event it signs itself. The
+/// authorization has already happened by the time this runs — the command
+/// carries an `h`, so `requires_h_channel_scope` routed it through the same
+/// membership check as any other channel-scoped write.
+///
+/// ## Three operations, and why `set` is not enough on its own
+///
+/// `add` and `remove` name the addresses they act on and leave the rest of the
+/// list alone; `set` replaces it wholesale. Only the first two are safe when
+/// two people are organising at once, which is the entire reason folder state
+/// is relay-maintained rather than a user-signed addressable event: two `set`s
+/// racing lose one person's work exactly the way two authors racing on one
+/// `(pubkey, kind, d)` would. `set` is kept because a client reconciling a
+/// whole list needs it, and because "empty this folder" has no other spelling.
+///
+/// An unrecognised `op` is refused rather than defaulted. A default would make
+/// a typo look like a successful edit that did something else.
+async fn handle_folder_command(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+) -> anyhow::Result<()> {
+    let channel_id =
+        extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
+    let op = extract_tag_value(event, "op")
+        .ok_or_else(|| anyhow::anyhow!("folder command needs an op tag: add, remove or set"))?;
+
+    // Addresses the command acts on, in the order given. A folder's order is
+    // the folder's, so it is preserved rather than sorted.
+    let named: Vec<String> = event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == "a")
+        .filter_map(|t| t.content().map(|v| v.to_string()))
+        .filter(|v| !v.is_empty())
+        .collect();
+
+    // One read of the existing state, used for both the contents and the name.
+    let existing = load_folder_state(tenant, state, channel_id).await;
+    let current: Vec<String> = existing.as_ref().map(folder_contents_of).unwrap_or_default();
+    let next: Vec<String> = match op.as_str() {
+        "set" => dedup_preserving_order(named),
+        "add" => {
+            let mut out = current.clone();
+            for address in named {
+                if !out.contains(&address) {
+                    out.push(address);
+                }
+            }
+            out
+        }
+        "remove" => current
+            .iter()
+            .filter(|a| !named.contains(a))
+            .cloned()
+            .collect(),
+        other => {
+            return Err(anyhow::anyhow!(
+                "unknown folder op {other:?}: expected add, remove or set"
+            ))
+        }
+    };
+
+    // A name is optional and sticky: a command that does not mention it must
+    // not blank the folder's name as a side effect of moving a file.
+    let name = extract_tag_value(event, "name")
+        .or_else(|| existing.as_ref().and_then(folder_name_of));
+
+    emit_folder_state(tenant, state, channel_id, &next, name.as_deref()).await?;
+    info!(channel = %channel_id, op = %op, contents = next.len(), "folder command processed");
+    Ok(())
+}
+
+fn dedup_preserving_order(addresses: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(addresses.len());
+    for address in addresses {
+        if !out.contains(&address) {
+            out.push(address);
+        }
+    }
+    out
+}
+
+/// The `30890` this relay currently holds for a Folder, if any.
+///
+/// Queried globally (`channel_id: None`) because that is where folder state
+/// lives — asking with the channel would find nothing and silently report every
+/// folder as empty, which is the failure this comment exists to prevent.
+async fn load_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> Option<buzz_core::StoredEvent> {
+    state
+        .db
+        .query_events(&buzz_db::event::EventQuery {
+            kinds: Some(vec![KIND_FOLDER_STATE as i32]),
+            channel_id: None,
+            d_tags: Some(vec![channel_id.to_string()]),
+            limit: Some(1),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await
+        .ok()
+        .and_then(|events| events.into_iter().next())
+}
+
+fn folder_contents_of(stored: &buzz_core::StoredEvent) -> Vec<String> {
+    stored
+        .event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == "a")
+        .filter_map(|t| t.content().map(|v| v.to_string()))
+        .collect()
+}
+
+fn folder_name_of(stored: &buzz_core::StoredEvent) -> Option<String> {
+    stored
+        .event
+        .tags
+        .iter()
+        .find(|t| t.kind().to_string() == "name")
+        .and_then(|t| t.content().map(|v| v.to_string()))
+}
+
+/// Sign and store the Folder's state.
+///
+/// **Stored globally** — `replace_addressable_event(.., None)`. See
+/// `KIND_FOLDER_STATE` for why; the one-word difference between `None` and
+/// `Some(channel_id)` here is the whole of RFC 0.4 §4.2.
+async fn emit_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    contents: &[String],
+    name: Option<&str>,
+) -> anyhow::Result<()> {
+    let folder_id = channel_id.to_string();
+    let mut tags: Vec<Tag> = vec![Tag::parse(["d", &folder_id])?];
+    if let Some(name) = name {
+        tags.push(Tag::parse(["name", name])?);
+    }
+    for address in contents {
+        tags.push(Tag::parse(["a", address])?);
+    }
+
+    // An addressable replacement must not go backwards in time, and two
+    // commands inside one second would otherwise tie on `created_at` and be
+    // broken by event id, which is random. Same guard the discovery events use.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let min_ts = load_folder_state(tenant, state, channel_id)
+        .await
+        .map(|e| e.event.created_at.as_secs() + 1)
+        .unwrap_or(now);
+    let ts = now.max(min_ts);
+
+    let event = EventBuilder::new(Kind::Custom(KIND_FOLDER_STATE as u16), "")
+        .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(ts))
+        .sign_with_keys(&state.relay_keypair)
+        .map_err(|e| anyhow::anyhow!("failed to sign kind:{KIND_FOLDER_STATE}: {e}"))?;
+
+    let (stored, was_inserted) = state
+        .db
+        .replace_addressable_event(tenant.community(), &event, None)
+        .await?;
+    if was_inserted {
+        let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
+        dispatch_persistent_event(
+            tenant,
+            state,
+            &stored,
+            KIND_FOLDER_STATE,
+            &relay_pubkey_hex,
+            None,
+        )
+        .await;
+    }
+    Ok(())
+}
+
 
 fn group_members_tags(group_id: &str, members: &[MemberRecord]) -> anyhow::Result<Vec<Tag>> {
     let mut tags: Vec<Tag> = Vec::with_capacity(members.len() + 1);

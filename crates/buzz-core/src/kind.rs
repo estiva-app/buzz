@@ -116,6 +116,44 @@ pub const KIND_LL_ISSUE: u32 = 30851;
 /// rewrites anyone else's. Same shape as NIP-34's git statuses (1630–1633) and
 /// Buzz's own kind:9000, which is an event rather than an edit to a channel.
 pub const KIND_LL_CHANGE: u32 = 1851;
+/// Estiva Folder: command — a client asking the relay to change a Folder.
+///
+/// User-signed, regular, and it MUST carry an `h` naming the Folder's channel:
+/// that tag is both what the command acts on and how the relay authorizes it,
+/// which is the same mechanism NIP-29's own `9000`/`9001` use.
+///
+/// Tags: `h` the folder, `op` one of `add` / `remove` / `set`, zero or more
+/// `a` addresses to act on, and an optional `name`.
+///
+/// RFC 0.4 §12.1 allocates this and reserves 1852–1859 for further folder
+/// commands. §4 names *a* command kind without enumerating the commands, so
+/// one number is allocated and the run is reserved.
+pub const KIND_FOLDER_COMMAND: u32 = 1852;
+/// Estiva Folder: state — the Folder as the relay maintains it.
+///
+/// **Relay-signed and stored globally.** Both halves are load-bearing.
+///
+/// Relay-signed because NIP-01 addressable events are single-signer by
+/// construction — the address is `(pubkey, kind, d)`, so a second person adding
+/// a file would not replace your folder, they would create a different one.
+/// Upstream concluded from that that shared editing is a non-goal; for a
+/// company folder several people add files to, it is not (RFC 0.4 §4.1).
+///
+/// Global because three of the four properties a Folder must have are
+/// impossible if its state carries an `h` — exploring folders you are not in,
+/// following one, and a file having one home while being referenced from
+/// elsewhere all need an address that resolves without channel access
+/// (§4.2). The channel keeps doing access and conversation; the Folder is a
+/// layer above it. This is the same reasoning that keeps `KIND_LL_PROJECT` out
+/// of `requires_h_channel_scope`, one level up.
+///
+/// `d` is the channel uuid, which keeps §5.2's invariant: one uuid, three roles
+/// — channel id, the `h` on everything in it, and the `d` on both its `39000`
+/// and this.
+///
+/// 30890–30899 is reserved for relay-signed state inside Estiva's block, so a
+/// reader can tell the signer class from the number rather than from a document.
+pub const KIND_FOLDER_STATE: u32 = 30890;
 /// NIP-38: User status (general, music, or custom d-tag).
 /// Parameterized replaceable (NIP-33, 30000–39999 range) — keyed by `(pubkey, kind, d_tag)`.
 /// Stored globally (channel_id = NULL); user-owned personal data, not channel-scoped.
@@ -804,6 +842,8 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_LL_PROJECT,
     KIND_LL_ISSUE,
     KIND_LL_CHANGE,
+    KIND_FOLDER_COMMAND,
+    KIND_FOLDER_STATE,
     KIND_FORUM_COMMENT,
     KIND_WORKFLOW_TRIGGER,
     KIND_APPROVAL_GRANT,
@@ -905,6 +945,10 @@ pub const fn is_relay_only_kind(kind: u32) -> bool {
     matches!(
         kind,
         KIND_NIP43_MEMBERSHIP_LIST
+            // A Folder's state is the relay's to write. A client asks with a
+            // kind:1852 command; one publishing a 30890 directly would be
+            // asserting an authorization nobody checked.
+            | KIND_FOLDER_STATE
             | KIND_CHANNEL_SUMMARY
             | KIND_PRESENCE_SNAPSHOT
             | KIND_DM_VISIBILITY
@@ -944,6 +988,11 @@ const _: () = assert!(is_parameterized_replaceable(KIND_HANDLER_RECOMMENDATION))
 // that could be rewritten in place would silently rewrite history for every
 // other app reading the thread.
 const _: () = assert!(!is_replaceable(KIND_COMMENT) && !is_parameterized_replaceable(KIND_COMMENT));
+const _: () = assert!(is_parameterized_replaceable(KIND_FOLDER_STATE)); // 30890 ∈ 30000–39999
+// A command is a regular event: it happens once and is not replaced. Making it
+// addressable would let its author rewrite history the relay already acted on.
+const _: () =
+    assert!(!is_replaceable(KIND_FOLDER_COMMAND) && !is_parameterized_replaceable(KIND_FOLDER_COMMAND));
 const _: () = assert!(is_parameterized_replaceable(KIND_LL_PROJECT)); // 30850 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_LL_ISSUE)); // 30851 ∈ 30000–39999
 // A Linear-lite change is append-only by definition — it is one entry in the

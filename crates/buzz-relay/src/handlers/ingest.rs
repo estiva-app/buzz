@@ -28,7 +28,8 @@ use buzz_core::kind::{
     KIND_MODERATION_RESOLVE_REPORT, KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN,
     KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
     KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER, KIND_NIP43_LEAVE_REQUEST,
+    KIND_FOLDER_COMMAND, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_NIP43_LEAVE_REQUEST,
     KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST, KIND_PRESENCE_UPDATE,
     KIND_PRIVATE_MANAGED_AGENT, KIND_PRODUCT_FEEDBACK, KIND_PROFILE, KIND_PROJECT, KIND_REACTION,
     KIND_READ_STATE, KIND_REPORT, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_BOOKMARKED,
@@ -508,7 +509,14 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // normal case in a tracker.
         | KIND_LL_PROJECT
         | KIND_LL_ISSUE
-        | KIND_LL_CHANGE => Ok(Scope::MessagesWrite),
+        | KIND_LL_CHANGE
+        // A Folder command is a member write into a Folder, deliberately not
+        // AdminChannels. Organising the files your team can already see is
+        // ordinary work — the same act as filing an issue into the Folder —
+        // and gating it on admin would mean a team could read its own contents
+        // and not arrange them. Membership itself is still admin-gated, above:
+        // this changes what is in the Folder, never who may see it.
+        | KIND_FOLDER_COMMAND => Ok(Scope::MessagesWrite),
         KIND_NIP29_PUT_USER | KIND_NIP29_REMOVE_USER | KIND_NIP29_DELETE_GROUP => {
             Ok(Scope::AdminChannels)
         }
@@ -791,7 +799,46 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             // `is_global_only_kind`, which would have forced the other reading.
             | KIND_LL_ISSUE
             | KIND_LL_CHANGE
+            // A Folder command names the Folder it acts on with `h`, and that
+            // tag is doing two jobs: it is the subject of the command *and* how
+            // the relay authorizes it, via the same membership check every
+            // channel-scoped write goes through. A command with no `h` has
+            // nothing to act on and nobody to check, so it is refused here
+            // rather than reaching a handler that would have to guess.
+            //
+            // KIND_FOLDER_STATE is deliberately absent, and not by omission: it
+            // is relay-only (`is_relay_only_kind`) so it never arrives from a
+            // client at all, and it is global, for the reason recorded on the
+            // constant. Adding it here would be the one edit that quietly files
+            // every Folder under the channel it describes.
+            | KIND_FOLDER_COMMAND
     )
+}
+
+/// Is this Folder command one the relay knows how to apply?
+///
+/// Only the `op`, because everything else is already covered: the `h` is
+/// enforced by `requires_h_channel_scope`, membership by the channel gate, and
+/// the addresses are opaque to the relay — a Folder lists files it does not
+/// own and cannot resolve, which is the whole point of §5.1's "one home, many
+/// references".
+///
+/// An unknown `op` is refused rather than defaulted. A default would turn a
+/// typo into a successful edit that did something else, and the client would
+/// have no way to tell.
+fn validate_folder_command(event: &Event) -> Result<(), String> {
+    let op = event
+        .tags
+        .iter()
+        .find(|t| t.kind().to_string() == "op")
+        .and_then(|t| t.content().map(|v| v.to_string()))
+        .ok_or_else(|| "folder command requires an op tag: add, remove or set".to_string())?;
+    if !matches!(op.as_str(), "add" | "remove" | "set") {
+        return Err(format!(
+            "unknown folder op {op:?}: expected add, remove or set"
+        ));
+    }
+    Ok(())
 }
 
 /// Check channel membership: member OR open-visibility channel OR the caller is
@@ -2883,6 +2930,17 @@ async fn ingest_event_inner(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
+    // A Folder command is refused here rather than in its handler, because a
+    // side effect that fails is logged and the event is still `accepted: true`
+    // (see the `error!` below). An unreadable `op` would therefore be stored,
+    // answered with success, and do nothing — the exact silent shape
+    // SILENT-FAILURES.md catalogues. Validating at ingest is what makes a
+    // refusal reach the client that can act on it.
+    if kind_u32 == KIND_FOLDER_COMMAND {
+        validate_folder_command(&event)
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    }
+
     // Track pre-created channel UUID for compensation on insert failure.
     let mut pre_created_channel: Option<Uuid> = None;
 
@@ -3377,9 +3435,9 @@ mod tests {
     use super::*;
     use buzz_conformance::{TraceStep, Tracer};
     use buzz_core::kind::{
-        KIND_CANVAS, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_LONG_FORM,
-        KIND_MANAGED_AGENT, KIND_PERSONA, KIND_PRESENCE_UPDATE, KIND_STREAM_MESSAGE,
-        KIND_STREAM_MESSAGE_DIFF, KIND_TEAM, KIND_USER_STATUS,
+        KIND_CANVAS, KIND_FOLDER_STATE, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE,
+        KIND_LONG_FORM, KIND_MANAGED_AGENT, KIND_PERSONA, KIND_PRESENCE_UPDATE,
+        KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_DIFF, KIND_TEAM, KIND_USER_STATUS,
     };
     use nostr::{EventBuilder, Kind};
 
@@ -5419,6 +5477,88 @@ mod tests {
         let stranger = member_coord(OWNER_B, "not-mine");
         let ev = make_project(&[&["d", "collection"], &["a", &stranger]]);
         assert!(validate_project_envelope(&ev).is_ok());
+    }
+
+    /// The Folder command is a member write, scoped to the channel it names.
+    ///
+    /// Not `AdminChannels`: organising files a team can already see is ordinary
+    /// work, and gating it on admin would let a team read its own contents and
+    /// not arrange them. Membership itself stays admin-gated.
+    #[test]
+    fn folder_command_is_a_member_write() {
+        let dummy = make_dummy_event();
+        assert_eq!(
+            required_scope_for_kind(KIND_FOLDER_COMMAND, &dummy).unwrap(),
+            Scope::MessagesWrite,
+        );
+    }
+
+    /// The two halves of RFC 0.4 §4, and the asymmetry is the whole design.
+    ///
+    /// If `KIND_FOLDER_STATE` ever gains an `h` requirement or loses its
+    /// relay-only status, three of §4.2's four required properties go with it —
+    /// exploring folders you are not in, following one, and a file having one
+    /// home while referenced from elsewhere all need an address that resolves
+    /// without channel access. The failure would be silent: every Folder would
+    /// still resolve for its own members and vanish for everyone else.
+    #[test]
+    fn folder_command_is_channel_scoped_and_folder_state_is_global() {
+        assert!(
+            requires_h_channel_scope(KIND_FOLDER_COMMAND),
+            "a command with no h has nothing to act on and nobody to authorize against"
+        );
+        assert!(
+            !requires_h_channel_scope(KIND_FOLDER_STATE),
+            "folder state must never be filed under the channel it describes"
+        );
+        assert!(
+            buzz_core::kind::is_relay_only_kind(KIND_FOLDER_STATE),
+            "a client publishing folder state asserts an authorization nobody checked"
+        );
+        assert!(
+            !buzz_core::kind::is_relay_only_kind(KIND_FOLDER_COMMAND),
+            "the command is the client's half; refusing it leaves no way to ask"
+        );
+    }
+
+    /// A bad `op` must be refused at ingest, not in the handler.
+    ///
+    /// This is the regression that nearly shipped: a side-effect failure is
+    /// logged and the event is still answered `accepted: true`, so a command
+    /// the relay could not apply would look exactly like one it did.
+    #[test]
+    fn folder_command_op_is_validated_before_the_event_is_accepted() {
+        let with_op = |op: Option<&str>| {
+            let mut tags = vec![nostr::Tag::parse(["h", "7b32200c-e4c0-4216-b79a-8490fc05e0bd"]).unwrap()];
+            if let Some(op) = op {
+                tags.push(nostr::Tag::parse(["op", op]).unwrap());
+            }
+            EventBuilder::new(Kind::Custom(KIND_FOLDER_COMMAND as u16), "")
+                .tags(tags)
+                .sign_with_keys(&nostr::Keys::generate())
+                .unwrap()
+        };
+        for op in ["add", "remove", "set"] {
+            assert!(validate_folder_command(&with_op(Some(op))).is_ok(), "{op} must be accepted");
+        }
+        assert!(validate_folder_command(&with_op(Some("delete"))).is_err());
+        assert!(validate_folder_command(&with_op(Some(""))).is_err());
+        assert!(
+            validate_folder_command(&with_op(None)).is_err(),
+            "a command with no op must not be defaulted into one"
+        );
+    }
+
+    /// The handler is only reached for kinds `is_side_effect_kind` names.
+    ///
+    /// Without this the dispatch arm is dead code and the whole feature does
+    /// nothing while answering `accepted: true` — which `cargo check` is
+    /// perfectly happy with.
+    #[test]
+    fn folder_command_actually_reaches_its_handler() {
+        assert!(crate::handlers::side_effects::is_side_effect_kind(
+            KIND_FOLDER_COMMAND
+        ));
     }
 
     #[test]

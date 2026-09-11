@@ -383,12 +383,43 @@ impl Db {
         let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
 
+        /*
+            The coordinate an addressable event replaces on.
+
+            NIP-01 identifies an addressable event by `(kind, pubkey, d)`. This
+            function keyed on `(kind, pubkey, channel_id)` and never read the `d`
+            tag, which is correct only while every caller either scopes to a
+            channel or publishes one event per author.
+
+            `emit_folder_state` is neither: RFC 0.4 §4.2 requires the Folder's
+            state to be readable without channel membership, so it is stored
+            globally with `channel_id = None` and distinguished *only* by its `d`
+            — the Folder's uuid. Under the old key every Folder's kind:30890
+            shared the coordinate `(30890, relay, NULL)`, so writing state for one
+            Folder soft-deleted every other Folder's. It was never observed
+            because exactly one Folder on production has state; the second one
+            would have silently taken its place.
+
+            Including `d` makes both cases right: a per-channel event keeps its
+            channel in the coordinate, and a global one is now per-`d` as the spec
+            says. An event with no `d` tag is unaffected.
+        */
+        let d_tag = crate::event::extract_d_tag(event);
+        let mut coordinate: Vec<u8> = Vec::new();
+        if let Some(id) = channel_id.as_ref() {
+            coordinate.extend_from_slice(id.as_bytes());
+        }
+        if let Some(d) = d_tag.as_deref() {
+            // A separator, so ("ab", "c") and ("a", "bc") are different keys.
+            coordinate.push(0xff);
+            coordinate.extend_from_slice(d.as_bytes());
+        }
         // Collisions only cause extra serialization; they cannot change behavior.
         let lock_key = event_replacement_lock_key(
             community_id,
             kind_i32,
             pubkey_bytes.as_slice(),
-            channel_id.as_ref().map(|id| id.as_bytes().as_slice()),
+            (!coordinate.is_empty()).then_some(coordinate.as_slice()),
         );
 
         let (mut tx, transaction_timer) = observability::begin_transaction(
@@ -416,6 +447,7 @@ impl Db {
                         "SELECT created_at, id FROM events \
                          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
                          AND channel_id IS NOT DISTINCT FROM $4 \
+                         AND d_tag IS NOT DISTINCT FROM $5 \
                          AND deleted_at IS NULL \
                          ORDER BY created_at DESC, id ASC LIMIT 1",
                     )
@@ -423,6 +455,7 @@ impl Db {
                     .bind(kind_i32)
                     .bind(pubkey_bytes.as_slice())
                     .bind(channel_id)
+                    .bind(d_tag.as_deref())
                     .fetch_optional(&mut *tx)
                     .await?;
 
@@ -454,12 +487,14 @@ impl Db {
                     "UPDATE events SET deleted_at = NOW() \
                      WHERE community_id = $1 AND kind = $2 AND pubkey = $3 \
                      AND channel_id IS NOT DISTINCT FROM $4 \
+                     AND d_tag IS NOT DISTINCT FROM $5 \
                      AND deleted_at IS NULL",
                 )
                 .bind(community_id.as_uuid())
                 .bind(kind_i32)
                 .bind(pubkey_bytes.as_slice())
                 .bind(channel_id)
+                .bind(d_tag.as_deref())
                 .execute(&mut *tx)
                 .await?;
 
@@ -467,7 +502,6 @@ impl Db {
                 let sig_bytes = event.sig.serialize();
                 let tags_json = serde_json::to_value(&event.tags)?;
                 let received_at = chrono::Utc::now();
-                let d_tag = crate::event::extract_d_tag(event);
 
                 let insert_result = sqlx::query(
                     "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) \

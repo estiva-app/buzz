@@ -4340,6 +4340,39 @@ impl Db {
         Ok(result.rows_affected())
     }
 
+    /// Soft-delete the relay-signed Folder state for a deleted channel.
+    ///
+    /// Separate from `soft_delete_discovery_events` because it cannot share its
+    /// predicate: the discovery events are channel-scoped and found by
+    /// `channel_id`, while the Folder state is stored **globally** so that RFC
+    /// 0.4 §4.2 can be satisfied — its contents must be readable without channel
+    /// membership. Its `channel_id` is therefore NULL and its only link to the
+    /// channel is the `d` tag, which carries the Folder's uuid.
+    ///
+    /// Without this, deleting a Folder left its kind:30890 behind, and a
+    /// consumer that lists Folders from state as well as channels — interop's
+    /// `listFolders` does — kept showing the deleted Folder, named, with its
+    /// contents.
+    #[datastore_span(name = "soft_delete_folder_state", system = "postgresql")]
+    pub async fn soft_delete_folder_state(
+        &self,
+        community_id: CommunityId,
+        folder_id: Uuid,
+        relay_pubkey: &[u8],
+    ) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE events SET deleted_at = NOW() \
+             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(buzz_core::kind::KIND_FOLDER_STATE as i32)
+        .bind(relay_pubkey)
+        .bind(folder_id.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
     /// Returns whether the relay-authored NIP-43 snapshot is absent or differs
     /// from the canonical membership rows for `community_id`.
     ///

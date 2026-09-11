@@ -2159,6 +2159,27 @@ async fn handle_delete_group(
         warn!(channel = %channel_id, error = %e, "failed to clean up NIP-29 discovery events");
     }
 
+    /*
+        And the Folder state, which the sweep above cannot reach.
+
+        `soft_delete_discovery_events` filters on `channel_id`, and the Folder
+        state is stored globally with `channel_id = NULL` so that its contents
+        stay readable without channel membership (RFC 0.4 §4.2). Its only link
+        to this channel is its `d` tag. Left behind, the Folder keeps appearing
+        in any listing that reads state as well as channels.
+    */
+    if let Err(e) = state
+        .db
+        .soft_delete_folder_state(
+            tenant.community(),
+            channel_id,
+            state.relay_keypair.public_key().as_bytes(),
+        )
+        .await
+    {
+        warn!(channel = %channel_id, error = %e, "failed to clean up the folder state");
+    }
+
     // Deleted channel: clear both membership and accessible-channels caches.
     // Stale is_member=true entries would bypass the DB's deleted_at guard.
     state.invalidate_channel_deleted(tenant);

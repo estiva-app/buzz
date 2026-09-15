@@ -8,11 +8,10 @@ use uuid::Uuid;
 
 use buzz_core::kind::{
     event_kind_u32, is_parameterized_replaceable, KIND_AGENT_PROFILE, KIND_DM_VISIBILITY,
-    KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED, KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED,
-    KIND_FOLDER_COMMAND, KIND_FOLDER_STATE, KIND_MEMBER_ADDED_NOTIFICATION,
-    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS,
-    KIND_NIP29_GROUP_MEMBERS, KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION,
-    KIND_THREAD_SUMMARY,
+    KIND_FOLDER_COMMAND, KIND_FOLDER_STATE, KIND_GIT_REPO_ANNOUNCEMENT, KIND_IA_ARCHIVED,
+    KIND_IA_ARCHIVED_LIST, KIND_IA_UNARCHIVED, KIND_MEMBER_ADDED_NOTIFICATION,
+    KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS,
+    KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY,
 };
 use buzz_core::StoredEvent;
 use buzz_db::channel::{MemberRecord, MemberRole};
@@ -306,6 +305,37 @@ async fn actor_owns_any_owner_agent(
     }
     Ok(false)
 }
+
+/// Returns `true` if `actor_bytes` holds the `owner` or `admin` role in the
+/// community's `relay_members` roster — the same authority that lets them
+/// moderate any channel (`moderation_authz.rs`). Used by kind:9008 so a
+/// community steward can delete a Folder they never joined: the relay's rule
+/// was channel-owner-only, and a channel whose owner has left, or whose owner
+/// is a key nobody holds any more, could not be deleted by anyone.
+async fn actor_is_community_steward(
+    state: &Arc<AppState>,
+    community_id: buzz_core::CommunityId,
+    actor_bytes: &[u8],
+) -> anyhow::Result<bool> {
+    Ok(state
+        .db
+        .get_relay_member(community_id, &hex::encode(actor_bytes))
+        .await?
+        .is_some_and(|m| m.role == "owner" || m.role == "admin"))
+}
+
+/// The kinds a Folder *files*, as opposed to the conversation it carries: a
+/// NIP-FC file (a Peek topic since peek#194), a project record that names its
+/// Folder with an `h`, and an issue. These are what a kind:9008 must not hide.
+///
+/// `KIND_LL_CHANGE` and `KIND_COMMENT` are absent on purpose. They are attached
+/// to a file, never filed on their own; a Folder holding only orphaned changes
+/// holds nothing a person would miss.
+const FOLDER_FILE_KINDS: [u32; 3] = [
+    buzz_core::kind::KIND_FILE,
+    buzz_core::kind::KIND_LL_PROJECT,
+    buzz_core::kind::KIND_LL_ISSUE,
+];
 
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
@@ -721,23 +751,55 @@ pub async fn validate_admin_event(
             }
         }
         9008 => {
-            // DELETE_GROUP: owner only, or the owning human of the channel's agent-owner.
+            // DELETE_GROUP: the channel's owner, the owning human of the
+            // channel's agent-owner, or a community owner/admin.
             let members = state.db.get_members(tenant.community(), channel_id).await?;
             let actor_member = members.iter().find(|m| m.pubkey == actor_bytes);
-            match actor_member {
-                Some(m) if m.role == "owner" => Ok(()),
+            let authorized = match actor_member {
+                Some(m) if m.role == "owner" => true,
+                // Allow the owning human of any active owner-role agent in the
+                // channel, even when the human is not a channel member —
+                // diverges from kind:9001 intentionally.
                 _ => {
-                    // Allow the owning human of any active owner-role agent in the
-                    // channel, even when the human is not a channel member —
-                    // diverges from kind:9001 intentionally.
-                    if actor_owns_any_owner_agent(state, tenant.community(), &members, &actor_bytes)
+                    actor_owns_any_owner_agent(state, tenant.community(), &members, &actor_bytes)
                         .await?
-                    {
-                        return Ok(());
-                    }
-                    Err(anyhow::anyhow!("only owner can delete group"))
+                        || actor_is_community_steward(state, tenant.community(), &actor_bytes)
+                            .await?
                 }
+            };
+            if !authorized {
+                return Err(anyhow::anyhow!(
+                    "only the channel owner or a community admin can delete group"
+                ));
             }
+
+            /*
+                A delete hides every event carrying the channel's `h`, and files
+                are filed by that tag: a Ship issue, a Peek topic, a project
+                record all live under the Folder they were put in. Deleting
+                `Folders` on 2026-09-14 took FOL-1…24 out of Ship until the
+                database was edited by hand. So a Folder that holds files is
+                not deletable by anyone, owner or admin — empty it first. This
+                is deliberately in the validator, so the client reads the reason
+                in its OK rather than finding out from the sidebar.
+
+                Messages are not files: a conversation-only channel deletes as
+                it always did. Only kinds a Folder *files* count.
+            */
+            let files = state
+                .db
+                .count_events(&buzz_db::event::EventQuery {
+                    channel_id: Some(channel_id),
+                    kinds: Some(FOLDER_FILE_KINDS.iter().map(|k| *k as i32).collect()),
+                    ..buzz_db::event::EventQuery::for_community(tenant.community())
+                })
+                .await?;
+            if files > 0 {
+                return Err(anyhow::anyhow!(
+                    "folder holds {files} file(s); a delete would hide them all — remove them first"
+                ));
+            }
+            Ok(())
         }
         9022 => {
             // LEAVE_REQUEST: must be an active member, and cannot be the last owner.
@@ -1039,7 +1101,6 @@ async fn emit_addressable_discovery_event(
     Ok(())
 }
 
-
 /// Apply a `kind:1852` Folder command and emit the new `kind:30890` state.
 ///
 /// RFC 0.4 §4.1: clients send commands, the relay validates authorization at
@@ -1082,7 +1143,10 @@ async fn handle_folder_command(
 
     // One read of the existing state, used for both the contents and the name.
     let existing = load_folder_state(tenant, state, channel_id).await;
-    let current: Vec<String> = existing.as_ref().map(folder_contents_of).unwrap_or_default();
+    let current: Vec<String> = existing
+        .as_ref()
+        .map(folder_contents_of)
+        .unwrap_or_default();
     let next: Vec<String> = match op.as_str() {
         "set" => dedup_preserving_order(named),
         "add" => {
@@ -1108,8 +1172,8 @@ async fn handle_folder_command(
 
     // A name is optional and sticky: a command that does not mention it must
     // not blank the folder's name as a side effect of moving a file.
-    let name = extract_tag_value(event, "name")
-        .or_else(|| existing.as_ref().and_then(folder_name_of));
+    let name =
+        extract_tag_value(event, "name").or_else(|| existing.as_ref().and_then(folder_name_of));
 
     emit_folder_state(tenant, state, channel_id, &next, name.as_deref()).await?;
     info!(channel = %channel_id, op = %op, contents = next.len(), "folder command processed");
@@ -1227,7 +1291,6 @@ async fn emit_folder_state(
     }
     Ok(())
 }
-
 
 fn group_members_tags(group_id: &str, members: &[MemberRecord]) -> anyhow::Result<Vec<Tag>> {
     let mut tags: Vec<Tag> = Vec::with_capacity(members.len() + 1);

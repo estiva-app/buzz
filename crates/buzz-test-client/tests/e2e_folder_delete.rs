@@ -240,3 +240,49 @@ async fn a_folder_that_holds_a_file_is_refused_for_owner_and_admin_alike() {
     let (s, body) = post_event(&creator, &delete_channel(&creator, &channel)).await;
     assert_eq!(s, 200, "owner delete of an emptied folder: {body}");
 }
+
+/// A Folder holds files by placement as well as by containment: an address
+/// its kind:30890 state lists carries another channel's `h`, or none, so a
+/// count of contained events sees nothing. The Peek team Folder was deleted
+/// by a probe on 2026-09-15 for exactly that reason.
+#[tokio::test]
+#[ignore]
+async fn a_folder_that_places_a_file_by_state_is_refused_too() {
+    let p = pool().await;
+    let cid = community_id(&p).await;
+    let creator = Keys::generate();
+    seed_relay_member(&p, cid, &creator, "member").await;
+
+    let channel = create_channel(&creator).await;
+    let placed = format!("39000:{}:{}", creator.public_key().to_hex(), Uuid::new_v4());
+    let command = |op: &str| {
+        signed(
+            &creator,
+            1852,
+            vec![
+                Tag::parse(["h", &channel]).unwrap(),
+                Tag::parse(["op", op]).unwrap(),
+                Tag::parse(["a", &placed]).unwrap(),
+            ],
+        )
+    };
+
+    let (s, body) = post_event(&creator, &command("add")).await;
+    assert_eq!(s, 200, "place an address: {body}");
+
+    let (s, body) = post_event(&creator, &delete_channel(&creator, &channel)).await;
+    assert_eq!(
+        s, 400,
+        "must be refused while the state lists a file: {body}"
+    );
+    assert!(
+        body.contains("1 placed by its state"),
+        "the refusal should count the placed file: {body}"
+    );
+
+    let (s, body) = post_event(&creator, &command("remove")).await;
+    assert_eq!(s, 200, "remove the address: {body}");
+
+    let (s, body) = post_event(&creator, &delete_channel(&creator, &channel)).await;
+    assert_eq!(s, 200, "owner delete once the state lists nothing: {body}");
+}

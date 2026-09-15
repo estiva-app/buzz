@@ -785,8 +785,17 @@ pub async fn validate_admin_event(
 
                 Messages are not files: a conversation-only channel deletes as
                 it always did. Only kinds a Folder *files* count.
+
+                A Folder holds files two ways, and both count. By containment:
+                events carrying its `h`. And by placement: the addresses its
+                relay-signed state (kind:30890) lists — a team Folder's topics
+                and projects are placed there by kind:1852 and carry another
+                channel's `h`, or none. The first version of this check read
+                only containment, and a probe deleted the Peek team Folder on
+                2026-09-15: it held eight topics and its projects, all by
+                placement, and the count came back 0.
             */
-            let files = state
+            let contained = state
                 .db
                 .count_events(&buzz_db::event::EventQuery {
                     channel_id: Some(channel_id),
@@ -794,9 +803,14 @@ pub async fn validate_admin_event(
                     ..buzz_db::event::EventQuery::for_community(tenant.community())
                 })
                 .await?;
+            let placed = load_folder_state(tenant, state, channel_id)
+                .await
+                .map(|stored| folder_contents_of(&stored).len())
+                .unwrap_or(0);
+            let files = contained as usize + placed;
             if files > 0 {
                 return Err(anyhow::anyhow!(
-                    "folder holds {files} file(s); a delete would hide them all — remove them first"
+                    "folder holds {files} file(s) ({contained} filed in it, {placed} placed by its state); a delete would hide them all — remove them first"
                 ));
             }
             Ok(())

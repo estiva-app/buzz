@@ -30,6 +30,7 @@ const MIGRATION_0008_SQL: &str =
 const MIGRATION_0014_SQL: &str = include_str!("../../../migrations/0014_push_lease_fts.sql");
 const MIGRATION_0033_SQL: &str =
     include_str!("../../../migrations/0033_private_managed_agent_fts.sql");
+const MIGRATION_0035_SQL: &str = include_str!("../../../migrations/0035_comment_fts.sql");
 
 async fn setup() -> (PgPool, String) {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.to_string());
@@ -86,6 +87,9 @@ async fn setup() -> (PgPool, String) {
     pool.execute(MIGRATION_0033_SQL)
         .await
         .expect("apply 0033 migration");
+    pool.execute(MIGRATION_0035_SQL)
+        .await
+        .expect("apply 0035 migration");
     (pool, schema)
 }
 
@@ -1316,6 +1320,71 @@ async fn excluded_kinds_are_storage_level_unsearchable() {
         "expected exactly 1 hit (the kind:9 control), got {} (kinds={kinds:?})",
         result.hits.len(),
     );
+
+    teardown(pool, &schema).await;
+}
+
+/// A NIP-22 kind:1111 comment is searchable under the fresh-install allowlist
+/// (0008 + 0035). A file's conversation is written as 1111, and a relay that
+/// indexed only kind:9 answered a `search` over `[1111]` with nothing —
+/// measured on the Estiva relay, 140 comments, 2026-09-20. A kind the
+/// allowlist still leaves out (40001, a channel-create) stays unsearchable,
+/// so this proves the wrap added one kind and did not open the column.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn comments_are_searchable_under_the_allowlist() {
+    let (pool, schema) = setup().await;
+
+    let c = mk_community(&pool, "comments.example").await;
+    let token = "commentkinds_unique_marker_plugh";
+    let comment_id = rand_bytes32();
+    insert_event(
+        &pool,
+        c,
+        comment_id,
+        rand_bytes32(),
+        1111,
+        &format!("a comment on a file — {token}"),
+        None,
+        1_700_000_000,
+    )
+    .await;
+    insert_event(
+        &pool,
+        c,
+        rand_bytes32(),
+        rand_bytes32(),
+        40001,
+        &format!("not on the allowlist — {token}"),
+        None,
+        1_700_000_001,
+    )
+    .await;
+
+    let svc = SearchService::new(pool.clone());
+    let result = svc
+        .search(&SearchQuery {
+            community: c,
+            q: token.into(),
+            channel_scope: ChannelScope::Any,
+            kinds: None,
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 10,
+            mode: buzz_search::SearchMode::FullText,
+        })
+        .await
+        .expect("search ok");
+
+    let kinds: Vec<i32> = result.hits.iter().map(|h| h.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![1111],
+        "only the comment is searchable, got kinds={kinds:?}"
+    );
+    assert_eq!(result.hits[0].event_id, comment_id);
 
     teardown(pool, &schema).await;
 }

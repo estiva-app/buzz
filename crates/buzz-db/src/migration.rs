@@ -649,7 +649,7 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 34);
+        assert_eq!(migrations.len(), 35);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
@@ -1111,6 +1111,26 @@ mod tests {
         assert!(heartbeat_vacuum.contains("ALTER TABLE replica_heartbeat"));
         assert!(heartbeat_vacuum.contains("vacuum_truncate = false"));
         assert!(desired_schema.contains("vacuum_truncate = false"));
+
+        // NIP-22 kind:1111 comments are searchable (0035): the same wrap-the-
+        // existing-expression shape as 0033, adding a kind rather than
+        // excluding one, so a fresh install's positive allowlist (0008) gains
+        // 1111 and a brownfield skip-set, which already indexed it, is
+        // unchanged. schema.sql's skip-set never excluded 1111, so the
+        // desired state needs no edit; the maintenance script for populated
+        // allowlist databases lists it, or an operator running it would
+        // undo this.
+        assert_eq!(migrations[34].version, 35);
+        let comment_fts = migrations[34].sql.as_str();
+        assert!(comment_fts.contains("kind = 1111"));
+        assert!(comment_fts.contains("to_tsvector(''simple'', content)"));
+        assert!(comment_fts.contains("ALTER TABLE events DROP COLUMN search_tsv"));
+        assert!(comment_fts.contains("CREATE INDEX idx_events_search_tsv"));
+        // The skip-set line itself, pinned above by the 0033 block, is the proof.
+        assert!(
+            include_str!("../../../scripts/maintenance/nip_rs_search_allowlist.sql")
+                .contains("kind IN (0, 9, 1111, 40002, 45001, 45003)")
+        );
 
         // pgschema intentionally reconciles DDL, not seed DML or table storage
         // parameters. Its post-apply reconciliation must restore and verify

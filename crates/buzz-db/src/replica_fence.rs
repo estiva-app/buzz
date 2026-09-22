@@ -65,13 +65,62 @@ use uuid::Uuid;
 
 use buzz_datastore_tracing::datastore_span;
 
-/// Seconds of `created_at` history the commit-time floor guard tolerates.
+/// Default seconds of `created_at` history the commit-time floor guard
+/// tolerates, and the value in force unless [`created_at_floor_secs`] is
+/// overridden from the environment.
 ///
 /// Must exceed the relay's ingest envelope (±900 s) by enough slack that a
 /// legitimately accepted event still commits within the floor even under
 /// slow validation/lock waits. The writer pool arms the guard with this value
 /// and the fence subtracts it; the two uses must never diverge.
-pub const CREATED_AT_FLOOR_SECS: i64 = 960;
+pub const DEFAULT_CREATED_AT_FLOOR_SECS: i64 = 960;
+
+/// Environment variable overriding [`DEFAULT_CREATED_AT_FLOOR_SECS`].
+pub const CREATED_AT_FLOOR_ENV: &str = "BUZZ_CREATED_AT_FLOOR_SECS";
+
+static CREATED_AT_FLOOR: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+/// Seconds of `created_at` history the commit-time floor guard tolerates.
+///
+/// Reads `BUZZ_CREATED_AT_FLOOR_SECS` **once** per process and caches it, so
+/// the two uses that must never diverge — the writer pool's per-connection
+/// `buzz.created_at_floor` arming and the fence's own subtraction — cannot
+/// see different values even if the environment is mutated later. An absent,
+/// unparseable or non-positive value falls back to
+/// [`DEFAULT_CREATED_AT_FLOOR_SECS`]: a typo must not take the relay down,
+/// and the default is the safe direction to err in.
+///
+/// # Effect on the fence proof
+///
+/// `fence_wall = min(oldest_xact_start, S) - floor - clock_margin`, and
+/// bucket (c) of the module proof says a transaction starting after the
+/// activity scan cannot commit a row with `created_at < S - floor`. Both
+/// terms move together, so **widening** the floor only makes the wall
+/// earlier — strictly more conservative, fewer rows claimed present on a
+/// replica. **Narrowing** it below what the guard was armed with when a row
+/// was written would be unsound, which is why the value is resolved once and
+/// shared rather than passed in per call site.
+///
+/// This exists for one situation: importing a history that predates the
+/// relay. Channel-scoped events (`h` tag → `channel_id IS NOT NULL`) are
+/// aborted at COMMIT by migration 0021's trigger when they are older than
+/// this, and the caller sees a bare `500`. Widen it for the import, then set
+/// it back. It must be widened **together with**
+/// `BUZZ_MAX_TIMESTAMP_DRIFT_SECS`, which refuses first with a legible
+/// `400`; moving only one relocates the failure rather than lifting it.
+pub fn created_at_floor_secs() -> i64 {
+    *CREATED_AT_FLOOR
+        .get_or_init(|| resolve_floor_secs(std::env::var(CREATED_AT_FLOOR_ENV).ok().as_deref()))
+}
+
+/// Pure half of [`created_at_floor_secs`], split out so the fallback rules
+/// are testable without the process-wide `OnceLock` — which, by design, can
+/// only be initialized once and so cannot be re-driven from a test.
+fn resolve_floor_secs(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_CREATED_AT_FLOOR_SECS)
+}
 
 /// Safety margin subtracted from the fence on top of the floor.
 ///
@@ -367,7 +416,7 @@ pub async fn verify_floor_guard_catalog<'e>(
 /// pool; this proves the semantics the fence proof cites, inside one
 /// rolled-back transaction:
 ///
-/// 1. the pool's session GUC equals [`CREATED_AT_FLOOR_SECS`] (arming);
+/// 1. the pool's session GUC equals [`created_at_floor_secs`] (arming);
 /// 2. an old channel-bearing INSERT raises `check_violation` (23514);
 /// 3. a fresh channel-bearing INSERT commits;
 /// 4. rewriting a fresh row's `created_at` below the floor raises;
@@ -406,9 +455,10 @@ pub async fn verify_floor_guard_behavior(pool: &PgPool) -> crate::Result<()> {
                 "buzz.created_at_floor GUC not set on this pool: {e}"
             ))
         })?;
-    if armed != CREATED_AT_FLOOR_SECS.to_string() {
+    let floor_secs = created_at_floor_secs();
+    if armed != floor_secs.to_string() {
         return Err(DbError::InvalidData(format!(
-            "buzz.created_at_floor is '{armed}', expected '{CREATED_AT_FLOOR_SECS}': \
+            "buzz.created_at_floor is '{armed}', expected '{floor_secs}': \
              pool is not armed"
         )));
     }
@@ -440,7 +490,7 @@ pub async fn verify_floor_guard_behavior(pool: &PgPool) -> crate::Result<()> {
         .bind(vec![0u8; 64])
         .bind(ch)
     };
-    let old_age = CREATED_AT_FLOOR_SECS + 60;
+    let old_age = floor_secs + 60;
 
     // 2. Old channel-bearing insert must raise.
     sqlx::query("SAVEPOINT floor_probe")
@@ -641,7 +691,7 @@ fn fence_wall(sample_s: DateTime<Utc>, oldest_xact_start: Option<DateTime<Utc>>)
         None => sample_s,
     };
     lower
-        - chrono::Duration::seconds(CREATED_AT_FLOOR_SECS)
+        - chrono::Duration::seconds(created_at_floor_secs())
         - chrono::Duration::seconds(FENCE_CLOCK_MARGIN_SECS)
 }
 
@@ -793,6 +843,47 @@ mod tests {
     use super::*;
 
     const TEST_DB_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1
+
+    /// The knob exists for one window — a history import — and the default
+    /// must survive every other deployment untouched. A regression here is
+    /// invisible in a green suite: it shows up as channel-scoped events
+    /// silently accepting dates the fence proof assumes they cannot carry.
+    #[test]
+    fn the_floor_defaults_to_960_and_only_a_positive_integer_moves_it() {
+        assert_eq!(DEFAULT_CREATED_AT_FLOOR_SECS, 960);
+
+        // Unset, empty and malformed all fall back — a typo in /opt/buzz/.env
+        // must narrow nothing and must not take the relay down.
+        assert_eq!(resolve_floor_secs(None), 960);
+        assert_eq!(resolve_floor_secs(Some("")), 960);
+        assert_eq!(resolve_floor_secs(Some("later")), 960);
+        assert_eq!(resolve_floor_secs(Some("960.5")), 960);
+
+        // Non-positive is a narrowing direction with no legitimate use, and
+        // 0 would disarm the guard entirely: both fall back.
+        assert_eq!(resolve_floor_secs(Some("0")), 960);
+        assert_eq!(resolve_floor_secs(Some("-1")), 960);
+
+        // A real override, with the surrounding whitespace a .env file grows.
+        assert_eq!(resolve_floor_secs(Some("63072000")), 63_072_000);
+        assert_eq!(resolve_floor_secs(Some("  7200\n")), 7_200);
+
+        // Narrowing is permitted but unproven ground: the caller who sets it
+        // owns the consequence, so the parser does not second-guess it.
+        assert_eq!(resolve_floor_secs(Some("60")), 60);
+    }
+
+    /// Arming and the fence subtraction must read the same value. They call
+    /// the same accessor, and the accessor resolves once — this pins that the
+    /// suite's own environment leaves the default in force, so every other
+    /// test in this binary is measuring the shipped behavior.
+    #[test]
+    fn the_accessor_is_the_default_under_an_unset_environment() {
+        if std::env::var(CREATED_AT_FLOOR_ENV).is_ok() {
+            return; // an operator running the suite mid-import; not a failure
+        }
+        assert_eq!(created_at_floor_secs(), DEFAULT_CREATED_AT_FLOOR_SECS);
+    }
 
     fn test_db_url() -> String {
         std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.into())

@@ -276,7 +276,7 @@ pub struct Config {
     /// **Widening this does not help anything carrying an `h` tag.** Migration
     /// 0021 arms a `DEFERRABLE INITIALLY DEFERRED` constraint trigger on
     /// `events`, and the writer pool sets its GUC to
-    /// [`buzz_db::replica_fence::CREATED_AT_FLOOR_SECS`] on every connection.
+    /// [`buzz_db::replica_fence::created_at_floor_secs`] on every connection.
     /// A row with `channel_id IS NOT NULL` older than that floor is aborted at
     /// COMMIT: the caller sees `500 internal server error` and the real reason
     /// appears only in the relay log, as "below the replica-fence floor".
@@ -286,12 +286,17 @@ pub struct Config {
     /// was accepted and readable. So the effective ceiling for channel-scoped
     /// events is the floor, not this value.
     ///
-    /// That makes this knob useful for **global** kinds only — `channel_id IS
-    /// NULL` is 0021's single structural exemption. Importing channel-scoped
-    /// history must run on a connection *outside* the relay's writer pool with
-    /// the replica breaker held closed; 0021's header comment is the authority
-    /// on that procedure. The relay warns at startup when this is set past the
-    /// floor, so nobody discovers it part-way through an import.
+    /// **Both gates must move together.** Since CON-13 the floor is itself
+    /// settable — `BUZZ_CREATED_AT_FLOOR_SECS`, default 960 — so importing
+    /// channel-scoped history through the relay's own writer pool means
+    /// setting *both* this and the floor to cover the oldest event, and
+    /// restoring both afterwards. Widening only this one relocates the
+    /// failure: ingest accepts and COMMIT aborts, and the caller sees a bare
+    /// `500` whose reason appears only in the relay log. The relay warns at
+    /// startup when this is set past the floor, so nobody discovers it
+    /// part-way through an import. Running the import outside the writer pool
+    /// with the replica breaker held closed remains available; 0021's header
+    /// comment is the authority on that procedure.
     pub max_timestamp_drift_secs: i64,
 
     /// Optional override for ephemeral channel TTL (in seconds).
@@ -531,7 +536,7 @@ impl Config {
     /// rather than an inline comparison so the startup warning and its test
     /// cannot disagree about the threshold.
     pub fn drift_window_exceeds_commit_floor(&self) -> bool {
-        self.max_timestamp_drift_secs > buzz_db::replica_fence::CREATED_AT_FLOOR_SECS
+        self.max_timestamp_drift_secs > buzz_db::replica_fence::created_at_floor_secs()
     }
 
     /// Loads configuration from environment variables, falling back to development defaults.
@@ -677,10 +682,21 @@ impl Config {
         // channel-scoped events — 0021's trigger aborts them at COMMIT and the
         // caller gets a 500. Warn at boot rather than mid-import. Threshold
         // reads the constant so this cannot drift away from the trigger.
-        if max_timestamp_drift_secs > buzz_db::replica_fence::CREATED_AT_FLOOR_SECS {
+        let commit_floor_secs = buzz_db::replica_fence::created_at_floor_secs();
+        if commit_floor_secs != buzz_db::replica_fence::DEFAULT_CREATED_AT_FLOOR_SECS {
+            warn!(
+                commit_floor_secs,
+                default_secs = buzz_db::replica_fence::DEFAULT_CREATED_AT_FLOOR_SECS,
+                "BUZZ_CREATED_AT_FLOOR_SECS overrides the commit-time created_at floor. \
+                 This is an import knob: channel-scoped events dated within the widened \
+                 floor now commit instead of aborting at COMMIT. Restore the default once \
+                 the import window closes."
+            );
+        }
+        if max_timestamp_drift_secs > commit_floor_secs {
             warn!(
                 configured_secs = max_timestamp_drift_secs,
-                commit_floor_secs = buzz_db::replica_fence::CREATED_AT_FLOOR_SECS,
+                commit_floor_secs,
                 "BUZZ_MAX_TIMESTAMP_DRIFT_SECS is wider than the commit-time created_at \
                  floor. Events carrying an `h` tag older than the floor are accepted at \
                  ingest and then aborted at COMMIT, which surfaces as 500 internal server \
@@ -1237,7 +1253,7 @@ mod tests {
         // refused with a 500 while a 120-day-old global event was accepted.
         // This is the cheap guard that keeps the two from silently disagreeing.
         let _guard = ENV_MUTEX.lock().unwrap();
-        let floor = buzz_db::replica_fence::CREATED_AT_FLOOR_SECS;
+        let floor = buzz_db::replica_fence::created_at_floor_secs();
 
         // An untouched deployment is inside the floor, so it stays quiet.
         std::env::remove_var("BUZZ_MAX_TIMESTAMP_DRIFT_SECS");

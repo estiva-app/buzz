@@ -117,7 +117,9 @@ test("channel replay lookback stays coupled to relay and DB source constants", a
   );
   assert.match(
     fence,
-    new RegExp(`CREATED_AT_FLOOR_SECS: i64 = ${DB_CREATED_AT_FLOOR_SECS}`),
+    new RegExp(
+      `DEFAULT_CREATED_AT_FLOOR_SECS: i64 = ${DB_CREATED_AT_FLOOR_SECS}`,
+    ),
   );
   assert.match(
     fence,

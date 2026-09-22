@@ -638,7 +638,7 @@ impl Db {
                 Box::pin(async move {
                     // `SET` cannot take bind parameters; `set_config` can.
                     sqlx::query("SELECT set_config('buzz.created_at_floor', $1, false)")
-                        .bind(replica_fence::CREATED_AT_FLOOR_SECS.to_string())
+                        .bind(replica_fence::created_at_floor_secs().to_string())
                         .execute(&mut *conn)
                         .await?;
                     let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
@@ -7272,7 +7272,7 @@ mod tests {
                 // Arm the guard for this transaction only (the relay's
                 // writer pool arms it per connection; tests are explicit).
                 sqlx::query("SELECT set_config('buzz.created_at_floor', $1, true)")
-                    .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS.to_string())
+                    .bind(crate::replica_fence::created_at_floor_secs().to_string())
                     .execute(&mut *tx)
                     .await
                     .expect("arm guard");
@@ -7302,7 +7302,7 @@ mod tests {
         };
 
         let now_secs = chrono::Utc::now().timestamp() as u64;
-        let floor = crate::replica_fence::CREATED_AT_FLOOR_SECS as u64;
+        let floor = crate::replica_fence::created_at_floor_secs() as u64;
 
         // Old channel-bearing row → COMMIT aborts with check_violation.
         let old = signed_event_at(&author, "old-held-tx", now_secs - floor - 60);
@@ -7446,7 +7446,7 @@ mod tests {
             .expect("SHOW guard GUC");
         assert_eq!(
             effective,
-            crate::replica_fence::CREATED_AT_FLOOR_SECS.to_string(),
+            crate::replica_fence::created_at_floor_secs().to_string(),
             "writer pool must arm the floor guard on every connection"
         );
         let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
@@ -7459,7 +7459,7 @@ mod tests {
         );
 
         let now_secs = chrono::Utc::now().timestamp() as u64;
-        let floor = crate::replica_fence::CREATED_AT_FLOOR_SECS as u64;
+        let floor = crate::replica_fence::created_at_floor_secs() as u64;
 
         // insert_event (single INSERT, autocommit): old channel row rejected.
         let old = signed_event_at(&author, "old-direct", now_secs - floor - 60);
@@ -7638,7 +7638,7 @@ mod tests {
         seed_community_channel(&pool, community, channel, &author).await;
 
         let now_secs = chrono::Utc::now().timestamp() as u64;
-        let floor = crate::replica_fence::CREATED_AT_FLOOR_SECS as u64;
+        let floor = crate::replica_fence::created_at_floor_secs() as u64;
 
         // Seed via unarmed session: one old channel-NULL row, one fresh
         // channel row.
@@ -7659,7 +7659,7 @@ mod tests {
             async move {
                 let mut tx = pool.begin().await.expect("begin");
                 sqlx::query("SELECT set_config('buzz.created_at_floor', $1, true)")
-                    .bind(crate::replica_fence::CREATED_AT_FLOOR_SECS.to_string())
+                    .bind(crate::replica_fence::created_at_floor_secs().to_string())
                     .execute(&mut *tx)
                     .await
                     .expect("arm guard");

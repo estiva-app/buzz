@@ -18,6 +18,12 @@ const RECONNECT_REPLAY_SKEW_SECS = 5;
 /**
  * Legacy cursors are event-time maxima, so cover relay future tolerance (900s)
  * plus the channel-row storage fence and margin (960s + 5s).
+ *
+ * The 960 mirrors the relay's *default* floor. Since CON-13 an operator can
+ * widen it for a history import (`BUZZ_CREATED_AT_FLOOR_SECS`), and this
+ * compile-time constant cannot follow: during such a window a reconnect may
+ * under-cover events back-dated past 1865s. That is accepted — the window is
+ * short, deliberate, and a full channel load still reads them.
  */
 export const RELAY_INGEST_FUTURE_TOLERANCE_SECS = 900;
 export const DB_CREATED_AT_FLOOR_SECS = 960;

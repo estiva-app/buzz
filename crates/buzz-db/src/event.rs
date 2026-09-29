@@ -393,14 +393,18 @@ async fn insert_event_on(
 /// Append `AND (tags @> '[[name, v1]]' OR tags @> '[[name, v2]]' …)`.
 ///
 /// Served by idx_events_tags_gin (GIN, jsonb_path_ops — migrations/0004).
-/// Callers must not pass an empty `values`; that means "match nothing" and is
-/// answered before the query is built.
+/// An empty `values` matches nothing; callers normally answer that before the
+/// query is built, but it must never produce `AND ()`.
 fn push_tag_containment(
     qb: &mut QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
     name: &str,
     values: &[String],
 ) {
+    if values.is_empty() {
+        qb.push(" AND FALSE");
+        return;
+    }
     qb.push(" AND (");
     for (i, value) in values.iter().enumerate() {
         if i > 0 {

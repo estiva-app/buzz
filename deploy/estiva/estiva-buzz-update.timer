@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for a new Estiva relay image every two minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -1,7 +1,8 @@
 name: relay image
 
 # Builds the Estiva relay image from our `nfb-demo-kinds` branch and publishes
-# it to GHCR. The box pulls it on a timer (PEEK-62).
+# it to GHCR. The box pulls it on a timer: estiva-buzz-update.timer, installed
+# from deploy/estiva/ (PEEK-62 said so before any such timer existed).
 #
 # Why this is a separate workflow rather than an edit to upstream's docker.yml:
 #

@@ -1275,6 +1275,34 @@ pub(crate) fn effective_message_author(event: &Event, relay_pubkey: &nostr::Publ
     event.pubkey.to_bytes().to_vec()
 }
 
+/// The event a kind:40003 edits: its only `e` tag, which must be a 64-hex id.
+///
+/// Exactly one, because the ownership check below covers only this `e`. An edit
+/// carrying a second `e` naming somebody else's message was accepted on the
+/// signer's own message, and a reader that took a different `e` drew it on the
+/// other one (PEE-38). Estiva SPEC §6.8: "`e`: exactly one, naming the target".
+fn edit_target_hex(event: &Event) -> Result<String, String> {
+    let mut e_values = event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == "e")
+        .map(|t| t.content());
+    let first = e_values
+        .next()
+        .ok_or_else(|| "missing e tag for edit target".to_string())?;
+    let extra = e_values.count();
+    if extra > 0 {
+        return Err(format!(
+            "an edit must name exactly one target via one e tag (got e={})",
+            extra + 1
+        ));
+    }
+    match first {
+        Some(v) if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) => Ok(v.to_string()),
+        _ => Err("edit target e tag must be a 64-hex event id".to_string()),
+    }
+}
+
 /// Validate kind:40003 edit ownership — event.pubkey must match target's effective author,
 /// or the actor must be the owning human of the agent that authored the target message.
 async fn validate_edit_ownership(
@@ -1282,23 +1310,7 @@ async fn validate_edit_ownership(
     event: &Event,
     state: &AppState,
 ) -> Result<(), String> {
-    let target_hex = event
-        .tags
-        .iter()
-        .find_map(|t| {
-            if t.kind().to_string() == "e" {
-                t.content().and_then(|v| {
-                    if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
-                        Some(v.to_string())
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| "missing e tag for edit target".to_string())?;
+    let target_hex = edit_target_hex(event)?;
 
     let target_bytes =
         hex::decode(&target_hex).map_err(|_| "invalid target event ID".to_string())?;
@@ -4463,6 +4475,53 @@ mod tests {
             &[&["e", "a".repeat(64).as_str()], &["e", "not-valid-hex"]],
         );
         assert_eq!(count_e_tags(&event), 2);
+    }
+
+    #[test]
+    fn edit_target_is_the_only_e() {
+        let own = "a".repeat(64);
+        let event = make_event_with_tags(40003, "new body", &[&["h", "x"], &["e", own.as_str()]]);
+        assert_eq!(edit_target_hex(&event), Ok(own));
+    }
+
+    #[test]
+    fn edit_with_a_second_e_is_refused_marked_or_not() {
+        // PEE-38: ownership is checked on one `e`, so a second one naming
+        // somebody else's message must not be stored at all.
+        let own = "a".repeat(64);
+        let victim = "b".repeat(64);
+        for tags in [
+            vec![
+                ["e", own.as_str(), "", "mention"],
+                ["e", victim.as_str(), "", ""],
+            ],
+            vec![["e", own.as_str(), "", ""], ["e", victim.as_str(), "", ""]],
+        ] {
+            let tags: Vec<&[&str]> = tags.iter().map(|t| &t[..]).collect();
+            let event = make_event_with_tags(40003, "FORGED", &tags);
+            let err = edit_target_hex(&event).unwrap_err();
+            assert!(err.contains("exactly one target"), "{err}");
+            assert!(err.contains("e=2"), "{err}");
+        }
+    }
+
+    #[test]
+    fn edit_whose_only_e_is_not_hex_is_refused() {
+        let event = make_event_with_tags(40003, "x", &[&["e", "not-an-id"]]);
+        assert!(edit_target_hex(&event).unwrap_err().contains("64-hex"));
+        // A non-hex `e` beside a valid one used to be skipped; it is now a second `e`.
+        let valid = "a".repeat(64);
+        let event =
+            make_event_with_tags(40003, "x", &[&["e", "not-an-id"], &["e", valid.as_str()]]);
+        assert!(edit_target_hex(&event).unwrap_err().contains("e=2"));
+    }
+
+    #[test]
+    fn edit_without_e_is_refused() {
+        let event = make_event_with_tags(40003, "x", &[&["h", "x"]]);
+        assert!(edit_target_hex(&event)
+            .unwrap_err()
+            .contains("missing e tag"));
     }
 
     #[test]

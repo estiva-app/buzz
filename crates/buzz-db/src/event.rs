@@ -85,6 +85,23 @@ pub struct EventQuery {
     /// ambiguous between "no more matches" and "the scan window ended", and
     /// paging on the returned events cannot tell them apart.
     pub a_tags: Option<Vec<String>>,
+    /// Every other single-letter tag filter — `#A`, `#E`, `#K`, `#k`, `#t`,
+    /// multi-value `#p`, `#d` on non-NIP-33 kinds — as `(name, values)`,
+    /// pushed into SQL via JSONB containment before `LIMIT`. Entries AND
+    /// together and values within one entry OR, as in NIP-01. An entry with no
+    /// values matches nothing.
+    ///
+    /// Same failure [`EventQuery::a_tags`] fixed, for every tag it did not
+    /// cover: a tag matched only after `LIMIT` returns whatever of its matches
+    /// fall inside the newest N rows of the other constraints. Measured on
+    /// production (PER-9): `{kinds:[1111], '#A':[file]}` returned 78 events at
+    /// `limit 2000` and 0 at `limit 100` for one file, and 0 at every limit
+    /// for a file whose comments were all stored.
+    ///
+    /// Containment ignores a value's position inside a tag, so it is a
+    /// superset of NIP-01's first-value match: callers still re-match rows in
+    /// Rust. It guarantees no match is cut off by `LIMIT`, not exactness.
+    pub tag_filters: Vec<(String, Vec<String>)>,
     /// Restrict results to events with an exact custom tag pair.
     /// Uses JSONB containment against `tags` before SQL `LIMIT`.
     pub custom_tag: Option<(String, String)>,
@@ -147,6 +164,7 @@ impl EventQuery {
             ids: None,
             e_tags: None,
             a_tags: None,
+            tag_filters: Vec::new(),
             custom_tag: None,
             channel_ids: None,
             channel_ids_include_global: true,
@@ -372,6 +390,35 @@ async fn insert_event_on(
     ))
 }
 
+/// Append `AND (tags @> '[[name, v1]]' OR tags @> '[[name, v2]]' …)`.
+///
+/// Served by idx_events_tags_gin (GIN, jsonb_path_ops — migrations/0004).
+/// Callers must not pass an empty `values`; that means "match nothing" and is
+/// answered before the query is built.
+fn push_tag_containment(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    name: &str,
+    values: &[String],
+) {
+    qb.push(" AND (");
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 {
+            qb.push(" OR ");
+        }
+        qb.push(format!("{col_prefix}tags @> "));
+        qb.push_bind(serde_json::json!([[name, value]]));
+    }
+    qb.push(")");
+}
+
+/// Whether any tag constraint on `q` is an empty set, which matches nothing.
+fn has_empty_tag_constraint(q: &EventQuery) -> bool {
+    q.e_tags.as_deref().is_some_and(|e| e.is_empty())
+        || q.a_tags.as_deref().is_some_and(|a| a.is_empty())
+        || q.tag_filters.iter().any(|(_, values)| values.is_empty())
+}
+
 /// Query events with optional filters. Results ordered by `created_at DESC`.
 ///
 /// Uses `QueryBuilder` for dynamic filter composition — avoids string concatenation
@@ -412,10 +459,7 @@ pub(crate) async fn query_events_on(
     if q.ids.as_deref().is_some_and(|i| i.is_empty()) {
         return Ok(vec![]);
     }
-    if q.e_tags.as_deref().is_some_and(|e| e.is_empty()) {
-        return Ok(vec![]);
-    }
-    if q.a_tags.as_deref().is_some_and(|a| a.is_empty()) {
+    if has_empty_tag_constraint(q) {
         return Ok(vec![]);
     }
 
@@ -529,19 +573,7 @@ pub(crate) async fn query_events_on(
     // fans this out once per retained row, which made unindexed containment
     // the dominant scroll-back cost (~1.7s/page on staging).
     if let Some(ref e_tags) = q.e_tags {
-        if !e_tags.is_empty() {
-            qb.push(" AND (");
-            for (i, hex_id) in e_tags.iter().enumerate() {
-                if i > 0 {
-                    qb.push(" OR ");
-                }
-                // Build the JSONB literal: [["e","<hex>"]]
-                let containment = serde_json::json!([["e", hex_id]]);
-                qb.push(format!("{col_prefix}tags @> "));
-                qb.push_bind(containment);
-            }
-            qb.push(")");
-        }
+        push_tag_containment(&mut qb, col_prefix, "e", e_tags);
     }
 
     // a-tag pushdown via JSONB containment: tags @> '[["a","<addr>"]]'.
@@ -549,18 +581,11 @@ pub(crate) async fn query_events_on(
     // same GIN index, and an `a` value is an address rather than a hex id —
     // opaque to this layer either way.
     if let Some(ref a_tags) = q.a_tags {
-        if !a_tags.is_empty() {
-            qb.push(" AND (");
-            for (i, addr) in a_tags.iter().enumerate() {
-                if i > 0 {
-                    qb.push(" OR ");
-                }
-                let containment = serde_json::json!([["a", addr]]);
-                qb.push(format!("{col_prefix}tags @> "));
-                qb.push_bind(containment);
-            }
-            qb.push(")");
-        }
+        push_tag_containment(&mut qb, col_prefix, "a", a_tags);
+    }
+
+    for (name, values) in &q.tag_filters {
+        push_tag_containment(&mut qb, col_prefix, name, values);
     }
 
     if let Some((ref name, ref value)) = q.custom_tag {
@@ -721,7 +746,7 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
     if q.ids.as_deref().is_some_and(|i| i.is_empty()) {
         return Ok(0);
     }
-    if q.e_tags.as_deref().is_some_and(|e| e.is_empty()) {
+    if has_empty_tag_constraint(q) {
         return Ok(0);
     }
 
@@ -814,18 +839,18 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
     }
 
     if let Some(ref e_tags) = q.e_tags {
-        if !e_tags.is_empty() {
-            qb.push(" AND (");
-            for (i, hex_id) in e_tags.iter().enumerate() {
-                if i > 0 {
-                    qb.push(" OR ");
-                }
-                let containment = serde_json::json!([["e", hex_id]]);
-                qb.push(format!("{col_prefix}tags @> "));
-                qb.push_bind(containment);
-            }
-            qb.push(")");
-        }
+        push_tag_containment(&mut qb, col_prefix, "e", e_tags);
+    }
+
+    // `filter_fully_pushable` has counted `#a` as pushed since the query path
+    // gained it, so without this a COUNT with `#a` ignored the tag entirely
+    // and returned the whole kind.
+    if let Some(ref a_tags) = q.a_tags {
+        push_tag_containment(&mut qb, col_prefix, "a", a_tags);
+    }
+
+    for (name, values) in &q.tag_filters {
+        push_tag_containment(&mut qb, col_prefix, name, values);
     }
 
     if let Some(s) = q.since {
@@ -2055,6 +2080,107 @@ mod tests {
             partial_authorization_count, 1,
             "partial authorization must exclude requested B, unrelated C, and global rows"
         );
+    }
+
+    /// PER-9: an `#A` read of one file's comments answered 78 or 0 depending
+    /// only on `limit`, because the tag was matched after the page was cut.
+    /// Three older comments on file X sit behind ten newer ones on file Y; a
+    /// page of two must still be X's, and the counts must be X's alone.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn tag_filters_are_applied_before_historical_page_limit() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let base = 1_800_000_000;
+        let file_x = "30840:aaaa:file-x";
+        let file_y = "30840:aaaa:file-y";
+
+        let comment_on = |file: &str, lower_a: bool, at: u64| {
+            let mut tags = vec![Tag::parse(["A", file]).expect("A tag")];
+            if lower_a {
+                tags.push(Tag::parse(["a", file]).expect("a tag"));
+            }
+            EventBuilder::new(Kind::Custom(1111), "comment")
+                .tags(tags)
+                .custom_created_at(nostr::Timestamp::from(at))
+                .sign_with_keys(&Keys::generate())
+                .expect("sign comment")
+        };
+        let mut x_ids = Vec::new();
+        for i in 0..3 {
+            // The first is a root (lowercase `a` too); NIP-22 replies carry only `A`.
+            let ev = comment_on(file_x, i == 0, base + i);
+            x_ids.push(ev.id);
+            insert_event(&pool, community, &ev, Some(channel))
+                .await
+                .expect("insert comment on X");
+        }
+        for i in 0..10 {
+            let ev = comment_on(file_y, i == 0, base + 100 + i);
+            insert_event(&pool, community, &ev, Some(channel))
+                .await
+                .expect("insert comment on Y");
+        }
+
+        let on_x = |limit: i64| EventQuery {
+            kinds: Some(vec![1111]),
+            channel_id: Some(channel),
+            tag_filters: vec![("A".to_string(), vec![file_x.to_string()])],
+            limit: Some(limit),
+            ..EventQuery::for_community(community)
+        };
+        let page = query_events(&pool, &on_x(2))
+            .await
+            .expect("query page of X");
+        assert_eq!(
+            page.len(),
+            2,
+            "ten newer Y comments must not consume the limit"
+        );
+        assert!(page.iter().all(|se| x_ids.contains(&se.event.id)));
+        let all = query_events(&pool, &on_x(100))
+            .await
+            .expect("query all of X");
+        assert_eq!(all.len(), 3);
+
+        assert_eq!(count_events(&pool, &on_x(100)).await.expect("count X"), 3);
+        let roots_on_x = EventQuery {
+            kinds: Some(vec![1111]),
+            channel_id: Some(channel),
+            a_tags: Some(vec![file_x.to_string()]),
+            ..EventQuery::for_community(community)
+        };
+        assert_eq!(
+            count_events(&pool, &roots_on_x)
+                .await
+                .expect("count #a on X"),
+            1,
+            "COUNT must apply #a, not count the whole kind"
+        );
+
+        // Values within one tag OR; an empty value set matches nothing.
+        let either = EventQuery {
+            tag_filters: vec![(
+                "A".to_string(),
+                vec![file_x.to_string(), file_y.to_string()],
+            )],
+            ..on_x(100)
+        };
+        assert_eq!(
+            count_events(&pool, &either).await.expect("count X or Y"),
+            13
+        );
+        let none = EventQuery {
+            tag_filters: vec![("A".to_string(), Vec::new())],
+            ..on_x(100)
+        };
+        assert!(query_events(&pool, &none)
+            .await
+            .expect("query empty")
+            .is_empty());
+        assert_eq!(count_events(&pool, &none).await.expect("count empty"), 0);
     }
 
     #[tokio::test]

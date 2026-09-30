@@ -845,10 +845,12 @@ pub(crate) fn count_fallback_exceeded(candidate_count: usize) -> bool {
 ///
 /// Pushed constraints: kinds, authors (single or multi), ids, since, until,
 /// authorized channel scope (#h single or multi, injected by caller), #p (single),
-/// #d (single, NIP-33-only kinds), #e (any).
+/// #d (single, NIP-33-only kinds), #e (any), #a (any).
 ///
-/// Anything else (multi-#p, #t, #a, search, #d on non-NIP-33) requires
-/// post-filtering and cannot use the fast COUNT path.
+/// Anything else (multi-#p, #t, #A, search, #d on non-NIP-33) requires
+/// post-filtering and cannot use the fast COUNT path. Those tags are still
+/// pushed into SQL as `EventQuery::tag_filters`, which narrows the fallback's
+/// candidates, but containment is not an exact NIP-01 match on its own.
 pub fn filter_fully_pushable(filter: &Filter) -> bool {
     // Check if filter exclusively targets NIP-33 kinds (needed for #d pushability).
     let is_nip33_only = filter.kinds.as_ref().is_some_and(|ks| {
@@ -885,7 +887,7 @@ pub fn filter_fully_pushable(filter: &Filter) -> bool {
                 // #a is fully pushed (any count) via JSONB containment.
             }
             _ => {
-                // Any other generic tag (#t, #a, etc.) is not pushed.
+                // Any other generic tag (#t, #A, etc.) needs the Rust re-match.
                 if !tag_values.is_empty() {
                     return false;
                 }
@@ -1059,6 +1061,32 @@ fn filter_to_query_params(
         (None, None)
     };
 
+    // Push every tag filter the fields above do not already carry — `#A`,
+    // `#E`, `#K`, `#k`, `#t`, multi-value `#p`, `#d` outside NIP-33 — so none
+    // of them is matched only after the LIMIT (PER-9). `#h` is the channel
+    // scope and is applied by the caller.
+    let tag_filters = filter
+        .generic_tags
+        .iter()
+        .filter(|(key, values)| {
+            if values.is_empty() {
+                return false;
+            }
+            match key.to_string().as_str() {
+                "h" | "e" | "a" => false,
+                "p" => p_tag_hex.is_none(),
+                "d" => !filter_is_nip33_only,
+                _ => true,
+            }
+        })
+        .map(|(key, values)| {
+            (
+                key.to_string(),
+                values.iter().map(|v| v.to_string()).collect(),
+            )
+        })
+        .collect();
+
     EventQuery {
         channel_id,
         kinds,
@@ -1073,6 +1101,7 @@ fn filter_to_query_params(
         ids,
         e_tags,
         a_tags,
+        tag_filters,
         ..EventQuery::for_community(community)
     }
 }
@@ -2051,7 +2080,9 @@ mod tests {
         let a_tag = SingleLetterTag::lowercase(Alphabet::A);
         let addr = "30850:f3a38fa6:7fc3c6f6";
         let q = filter_to_query_params(
-            &Filter::new().kind(nostr::Kind::Custom(1851)).custom_tags(a_tag, [addr]),
+            &Filter::new()
+                .kind(nostr::Kind::Custom(1851))
+                .custom_tags(a_tag, [addr]),
             None,
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
         );
@@ -2075,6 +2106,62 @@ mod tests {
             buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
         );
         assert_eq!(q3.a_tags, None);
+    }
+
+    /// PER-9: `{kinds:[1111], '#A':[file]}` returned 78 events at `limit 2000`
+    /// and 0 at `limit 100` on production, and 0 at every limit for a file
+    /// whose comments were all stored — `#A` was matched after the LIMIT.
+    /// Every tag filter no other field carries must reach SQL.
+    #[test]
+    fn every_other_tag_filter_is_pushed_into_sql() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil());
+        let addr = "30840:f3a38fa6:file";
+        let pk_a = "a".repeat(64);
+        let pk_b = "b".repeat(64);
+        let filter: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [1111],
+            "#A": [addr],
+            "#K": ["30840"],
+            "#t": ["x", "y"],
+            "#p": [pk_a, pk_b],
+            "#d": ["slug"],
+            "#h": [uuid::Uuid::new_v4().to_string()],
+            "#e": ["c".repeat(64)],
+            "#a": [addr],
+        }))
+        .unwrap();
+        let mut pushed = filter_to_query_params(&filter, None, community).tag_filters;
+        pushed.sort();
+        assert_eq!(
+            pushed,
+            vec![
+                ("A".to_string(), vec![addr.to_string()]),
+                ("K".to_string(), vec!["30840".to_string()]),
+                // `d_tag` is populated only for NIP-33 kinds, so kind 1111 needs containment.
+                ("d".to_string(), vec!["slug".to_string()]),
+                // Multi-value `#p` has no event_mentions pushdown.
+                ("p".to_string(), vec![pk_a.clone(), pk_b]),
+                ("t".to_string(), vec!["x".to_string(), "y".to_string()]),
+            ],
+            "#h, #e and #a have their own pushdown and must not be pushed twice"
+        );
+
+        // A single `#p` goes through event_mentions and `#d` on a NIP-33 kind
+        // through the d_tag column — neither needs containment as well.
+        let q = filter_to_query_params(
+            &serde_json::from_value(serde_json::json!({
+                "kinds": [30840], "#p": [pk_a], "#d": ["slug"], "#t": [],
+            }))
+            .unwrap(),
+            None,
+            community,
+        );
+        assert_eq!(q.p_tag_hex, Some(pk_a));
+        assert_eq!(q.d_tag, Some("slug".to_string()));
+        assert!(
+            q.tag_filters.is_empty(),
+            "empty #t is left to the Rust matcher"
+        );
     }
 
     #[test]

@@ -697,6 +697,22 @@ pub fn event_kind_u32(event: &nostr::Event) -> u32 {
     event.kind.as_u16() as u32
 }
 
+/// NIP-RS: `true` for a kind:30078 event carrying a `["t","read-state"]` tag.
+///
+/// A person's read state records when they last read each conversation, so its
+/// `created_at` is a presence signal. It is served only to its author. This is a
+/// tag predicate rather than a member of [`AUTHOR_ONLY_KINDS`] because kind:30078
+/// (NIP-78 app data) is shared with other, readable uses.
+pub fn is_read_state_event(event: &nostr::Event) -> bool {
+    event_kind_u32(event) == KIND_READ_STATE
+        && event
+            .tags
+            .filter(nostr::TagKind::SingleLetter(
+                nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
+            ))
+            .any(|t| t.content() == Some("read-state"))
+}
+
 /// Extract the kind from a nostr Event as i32 (for Postgres INT columns).
 /// Safe: all Buzz kinds fit in i32 (max 65535 < i32::MAX).
 pub fn event_kind_i32(event: &nostr::Event) -> i32 {

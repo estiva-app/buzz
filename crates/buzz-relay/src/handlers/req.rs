@@ -291,6 +291,7 @@ pub async fn handle_req(
             };
             let mut params =
                 filter_to_query_params(filter, per_filter_channel, conn.tenant.community());
+            params.read_state_viewer = Some(pubkey_bytes.to_vec());
             apply_access_scope_to_query(&mut params, per_filter_channel, &accessible_channels);
             (idx, per_filter_channel, params)
         })
@@ -736,12 +737,14 @@ async fn handle_search_req(
 /// Resolves accessible channels for the given pubkey and builds the query.
 pub async fn build_event_query_from_filter(
     filter: &Filter,
-    _pubkey_bytes: &[u8],
+    pubkey_bytes: &[u8],
     _state: &AppState,
     community: buzz_core::tenant::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
-    filter_to_query_params(filter, channel_id, community)
+    let mut query = filter_to_query_params(filter, channel_id, community);
+    query.read_state_viewer = Some(pubkey_bytes.to_vec());
+    query
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before

@@ -545,7 +545,7 @@ Because the merge rule is monotonic, replaying an old event to a relay is harmle
 
 Clients supporting multiple Nostr identities SHOULD use distinct `client_id` values and distinct slot IDs per identity. Reusing identifiers across pubkeys allows relay operators to link those identities.
 
-A relay MUST serve a `kind:30078` event carrying a `["t","read-state"]` tag only to its author, on every read surface (REQ, COUNT, HTTP query, live delivery) and for `ids` lookups too. The `created_at` of a blob says when the author last read something, so any other reader could otherwise watch a person's presence even though the content is encrypted. This is a tag predicate rather than a kind rule: other `kind:30078` application data, which has no `read-state` tag, stays readable under NIP-78.
+The `created_at` of a blob says when its author last read something, so anyone who can query these events can watch that person's presence even though the content is encrypted. A relay that authenticates its readers (NIP-42) SHOULD serve a `kind:30078` event carrying a `["t","read-state"]` tag only to its author, on every read surface including `ids` lookups, counts and live delivery, and SHOULD apply that before any result limit so a short page does not reveal a hidden event. Clients SHOULD prefer such relays for read state. Other `kind:30078` application data, which has no `read-state` tag, is unaffected.
 
 Clients SHOULD describe relay-managed read state wherever they describe
 relay-synced account data. This NIP does not authorize read receipts; clients

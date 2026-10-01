@@ -136,7 +136,9 @@ pub async fn filter_fanout_by_access(
     // only paths that route author-only kinds — so no such delivery can bypass
     // it. It runs before (and independent of) the channel-membership filter
     // below because author-only kinds are stored globally (channel_id = None).
-    let matches = if AUTHOR_ONLY_KINDS.contains(&event_kind_u32(&stored_event.event)) {
+    let matches = if AUTHOR_ONLY_KINDS.contains(&event_kind_u32(&stored_event.event))
+        || buzz_core::kind::is_read_state_event(&stored_event.event)
+    {
         let author = stored_event.event.pubkey.to_bytes();
         matches
             .into_iter()

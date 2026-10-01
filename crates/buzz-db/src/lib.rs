@@ -4031,6 +4031,68 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn read_state_viewer_excludes_others_read_state_before_limit_and_count() {
+        use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+
+        let db = setup_db().await;
+        let community = CommunityId::from_uuid(make_community(&db.pool).await);
+        let author = Keys::generate();
+        let reader = Keys::generate();
+        let app_kind = Kind::Custom(buzz_core::kind::KIND_READ_STATE as u16);
+        let base = Timestamp::now().as_secs();
+
+        // The author's newest 30078 is read state; an older plain 30078 sits below it.
+        let slot = format!("read-state:{}", "b".repeat(32));
+        let read_state = EventBuilder::new(app_kind, "blob")
+            .tags([
+                Tag::parse(["d", slot.as_str()]).unwrap(),
+                Tag::parse(["t", "read-state"]).unwrap(),
+            ])
+            .custom_created_at(Timestamp::from(base + 10))
+            .sign_with_keys(&author)
+            .unwrap();
+        let plain = EventBuilder::new(app_kind, "settings")
+            .tags([Tag::parse(["d", "some-app"]).unwrap()])
+            .custom_created_at(Timestamp::from(base))
+            .sign_with_keys(&author)
+            .unwrap();
+        db.replace_parameterized_event(community, &read_state, &slot, None)
+            .await
+            .expect("insert read state");
+        db.replace_parameterized_event(community, &plain, "some-app", None)
+            .await
+            .expect("insert plain 30078");
+
+        let mut q = EventQuery::for_community(community);
+        q.kinds = Some(vec![buzz_core::kind::KIND_READ_STATE as i32]);
+        q.authors = Some(vec![author.public_key().to_bytes().to_vec()]);
+        q.limit = Some(1);
+
+        // Unscoped (internal) query sees the newest row: read state.
+        assert_eq!(
+            db.query_events(&q).await.unwrap()[0].event.id,
+            read_state.id
+        );
+        assert_eq!(db.count_events(&q).await.unwrap(), 2);
+
+        // Another reader: the read state is gone before LIMIT 1, so the plain event fills the page.
+        q.read_state_viewer = Some(reader.public_key().to_bytes().to_vec());
+        let page = db.query_events(&q).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].event.id, plain.id);
+        assert_eq!(db.count_events(&q).await.unwrap(), 1);
+
+        // The author still sees their own.
+        q.read_state_viewer = Some(author.public_key().to_bytes().to_vec());
+        assert_eq!(
+            db.query_events(&q).await.unwrap()[0].event.id,
+            read_state.id
+        );
+        assert_eq!(db.count_events(&q).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn mesh_status_replacement_keeps_one_physical_row() {
         use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 

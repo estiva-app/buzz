@@ -71,6 +71,29 @@ pub struct EventQuery {
     /// which needs to fetch all matching events for post-filter counting.
     /// When None, the default clamp of 1000 applies.
     pub max_limit: Option<i64>,
+    /// Pubkey of the reader this query serves. When set, NIP-RS read-state rows
+    /// (`kind:30078` tagged `["t","read-state"]`) authored by anyone else are
+    /// excluded in SQL, so they never take a `LIMIT` or candidate-cap slot. A
+    /// post-filter would leave a gap in the page that tells the reader when the
+    /// hidden event was written. `None` (internal callers) excludes nothing.
+    pub read_state_viewer: Option<Vec<u8>>,
+}
+
+/// Append the read-state exclusion for `viewer`, if the query names one.
+fn push_read_state_exclusion(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    viewer: Option<&Vec<u8>>,
+) {
+    if let Some(viewer) = viewer {
+        qb.push(format!(
+            " AND NOT ({col_prefix}kind = 30078 AND {col_prefix}pubkey <> "
+        ));
+        qb.push_bind(viewer.clone());
+        qb.push(format!(
+            " AND {col_prefix}tags @> '[[\"t\",\"read-state\"]]'::jsonb)"
+        ));
+    }
 }
 
 impl EventQuery {
@@ -99,6 +122,7 @@ impl EventQuery {
             e_tags: None,
             channel_ids: None,
             max_limit: None,
+            read_state_viewer: None,
         }
     }
 }
@@ -485,6 +509,8 @@ pub async fn query_events(pool: &PgPool, q: &EventQuery) -> Result<Vec<StoredEve
         }
     }
 
+    push_read_state_exclusion(&mut qb, col_prefix, q.read_state_viewer.as_ref());
+
     // Composite ordering for deterministic pagination across ALL callers of
     // query_events (WebSocket REQ, REST endpoints, canvas, notes, etc.).
     // The `id ASC` tiebreaker ensures stable results when events share the
@@ -688,6 +714,8 @@ pub async fn count_events(pool: &PgPool, q: &EventQuery) -> Result<i64> {
             qb.push(")");
         }
     }
+
+    push_read_state_exclusion(&mut qb, col_prefix, q.read_state_viewer.as_ref());
 
     let row = qb.build().fetch_one(pool).await?;
     let cnt: i64 = row.try_get("cnt")?;

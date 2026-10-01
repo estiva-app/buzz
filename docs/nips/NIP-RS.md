@@ -771,6 +771,8 @@ Because the frontier merge rule is monotonic, replaying an old frontier event to
 
 Clients supporting multiple Nostr identities SHOULD use distinct `client_id` values and distinct slot IDs per identity. Reusing identifiers across pubkeys allows relay operators to link those identities.
 
+The `created_at` of a blob says when its author last read something, so anyone who can query these events can watch that person's presence even though the content is encrypted. A relay that authenticates its readers (NIP-42) SHOULD serve a `kind:30078` event carrying a `["t","read-state"]` tag only to its author, on every read surface including `ids` lookups, counts and live delivery, and SHOULD apply that before any result limit so a short page does not reveal a hidden event. Clients SHOULD prefer such relays for read state. Other `kind:30078` application data, which has no `read-state` tag, is unaffected.
+
 Clients SHOULD describe relay-managed read state wherever they describe
 relay-synced account data. This NIP does not authorize read receipts; clients
 that expose read activity to other users MUST require explicit user consent.

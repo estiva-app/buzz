@@ -137,6 +137,29 @@ pub struct EventQuery {
     /// SQL pushdown is sound.  Keeping `event_visible_to_reader` as post-filter
     /// defense-in-depth catches any residual mismatch.
     pub shared_gated_reader: Option<Vec<u8>>,
+    /// Pubkey of the reader this query serves. When set, NIP-RS read-state rows
+    /// (`kind:30078` tagged `["t","read-state"]`) authored by anyone else are
+    /// excluded in SQL, so they never take a `LIMIT` or candidate-cap slot. A
+    /// post-filter would leave a gap in the page that tells the reader when the
+    /// hidden event was written. `None` (internal callers) excludes nothing.
+    pub read_state_viewer: Option<Vec<u8>>,
+}
+
+/// Append the read-state exclusion for `viewer`, if the query names one.
+fn push_read_state_exclusion(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    viewer: Option<&Vec<u8>>,
+) {
+    if let Some(viewer) = viewer {
+        qb.push(format!(
+            " AND NOT ({col_prefix}kind = 30078 AND {col_prefix}pubkey <> "
+        ));
+        qb.push_bind(viewer.clone());
+        qb.push(format!(
+            " AND {col_prefix}tags @> '[[\"t\",\"read-state\"]]'::jsonb)"
+        ));
+    }
 }
 
 impl EventQuery {
@@ -170,6 +193,7 @@ impl EventQuery {
             channel_ids_include_global: true,
             max_limit: None,
             shared_gated_reader: None,
+            read_state_viewer: None,
         }
     }
 }
@@ -662,6 +686,8 @@ pub(crate) async fn query_events_on(
         qb.push(")");
     }
 
+    push_read_state_exclusion(&mut qb, col_prefix, q.read_state_viewer.as_ref());
+
     // Composite ordering for deterministic pagination across ALL callers of
     // query_events (WebSocket REQ, REST endpoints, canvas, notes, etc.).
     // The `id ASC` tiebreaker ensures stable results when events share the
@@ -879,6 +905,8 @@ pub(crate) async fn count_events_on(conn: &mut sqlx::PgConnection, q: &EventQuer
             qb.push(")");
         }
     }
+
+    push_read_state_exclusion(&mut qb, col_prefix, q.read_state_viewer.as_ref());
 
     let row = qb.build().fetch_one(&mut *conn).await?;
     let cnt: i64 = row.try_get("cnt")?;

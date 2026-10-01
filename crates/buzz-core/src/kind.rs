@@ -963,6 +963,22 @@ pub fn event_kind_u32(event: &nostr::Event) -> u32 {
     event.kind.as_u16() as u32
 }
 
+/// NIP-RS: `true` for a kind:30078 event carrying a `["t","read-state"]` tag.
+///
+/// A person's read state records when they last read each conversation, so its
+/// `created_at` is a presence signal. It is served only to its author. This is a
+/// tag predicate rather than a member of [`AUTHOR_ONLY_KINDS`] because kind:30078
+/// (NIP-78 app data) is shared with other, readable uses.
+pub fn is_read_state_event(event: &nostr::Event) -> bool {
+    event_kind_u32(event) == KIND_READ_STATE
+        && event
+            .tags
+            .filter(nostr::TagKind::SingleLetter(
+                nostr::SingleLetterTag::lowercase(nostr::Alphabet::T),
+            ))
+            .any(|t| t.content() == Some("read-state"))
+}
+
 /// Extract the kind from a nostr Event as i32 (for Postgres INT columns).
 /// Safe: all Buzz kinds fit in i32 (max 65535 < i32::MAX).
 pub fn event_kind_i32(event: &nostr::Event) -> i32 {
@@ -984,21 +1000,22 @@ const _: () = assert!(is_parameterized_replaceable(KIND_THREAD_SUMMARY)); // 390
 const _: () = assert!(is_parameterized_replaceable(KIND_WINDOW_BOUNDS)); // 39006 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_HANDLER_INFORMATION)); // 31990 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_HANDLER_RECOMMENDATION)); // 31989 ∈ 30000–39999
-// NIP-22 comments are regular events: append-only, never replaced. A comment
-// that could be rewritten in place would silently rewrite history for every
-// other app reading the thread.
+                                                                                  // NIP-22 comments are regular events: append-only, never replaced. A comment
+                                                                                  // that could be rewritten in place would silently rewrite history for every
+                                                                                  // other app reading the thread.
 const _: () = assert!(!is_replaceable(KIND_COMMENT) && !is_parameterized_replaceable(KIND_COMMENT));
 const _: () = assert!(is_parameterized_replaceable(KIND_FOLDER_STATE)); // 30890 ∈ 30000–39999
-// A command is a regular event: it happens once and is not replaced. Making it
-// addressable would let its author rewrite history the relay already acted on.
-const _: () =
-    assert!(!is_replaceable(KIND_FOLDER_COMMAND) && !is_parameterized_replaceable(KIND_FOLDER_COMMAND));
+                                                                        // A command is a regular event: it happens once and is not replaced. Making it
+                                                                        // addressable would let its author rewrite history the relay already acted on.
+const _: () = assert!(
+    !is_replaceable(KIND_FOLDER_COMMAND) && !is_parameterized_replaceable(KIND_FOLDER_COMMAND)
+);
 const _: () = assert!(is_parameterized_replaceable(KIND_LL_PROJECT)); // 30850 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_LL_ISSUE)); // 30851 ∈ 30000–39999
-// A Linear-lite change is append-only by definition — it is one entry in the
-// stream that gets folded into current state, and the same stream is the
-// activity feed. Replaceable would let a later change quietly erase an earlier
-// one and take that history with it.
+                                                                    // A Linear-lite change is append-only by definition — it is one entry in the
+                                                                    // stream that gets folded into current state, and the same stream is the
+                                                                    // activity feed. Replaceable would let a later change quietly erase an earlier
+                                                                    // one and take that history with it.
 const _: () =
     assert!(!is_replaceable(KIND_LL_CHANGE) && !is_parameterized_replaceable(KIND_LL_CHANGE));
 

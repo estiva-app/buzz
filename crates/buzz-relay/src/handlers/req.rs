@@ -354,6 +354,8 @@ pub async fn handle_req(
             if filter_can_match_shared_gated_kinds(filter) {
                 params.shared_gated_reader = Some(pubkey_bytes.clone());
             }
+            // Read state (NIP-RS) of anyone else is excluded in SQL for the same reason.
+            params.read_state_viewer = Some(pubkey_bytes.to_vec());
             (idx, per_filter_channel, params)
         })
         .collect();
@@ -811,12 +813,14 @@ async fn handle_search_req(
 /// Resolves accessible channels for the given pubkey and builds the query.
 pub async fn build_event_query_from_filter(
     filter: &Filter,
-    _pubkey_bytes: &[u8],
+    pubkey_bytes: &[u8],
     _state: &AppState,
     community: buzz_core::tenant::CommunityId,
 ) -> EventQuery {
     let channel_id = extract_channel_id_from_filter(filter);
-    filter_to_query_params(filter, channel_id, community)
+    let mut query = filter_to_query_params(filter, channel_id, community);
+    query.read_state_viewer = Some(pubkey_bytes.to_vec());
+    query
 }
 
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before
@@ -1322,8 +1326,10 @@ pub(crate) fn engram_filters_authorized(filters: &[Filter], authed_pubkey_hex: &
 /// author-only events from the aggregate count.
 pub(crate) fn filter_can_match_author_only_kinds(filter: &Filter) -> bool {
     filter.kinds.as_ref().is_none_or(|ks| {
-        ks.iter()
-            .any(|k| AUTHOR_ONLY_KINDS.contains(&(k.as_u16() as u32)))
+        ks.iter().any(|k| {
+            let kind = k.as_u16() as u32;
+            AUTHOR_ONLY_KINDS.contains(&kind) || kind == buzz_core::kind::KIND_READ_STATE
+        })
     })
 }
 
@@ -1387,7 +1393,8 @@ pub(crate) fn result_gated_count_safe_for_pushdown(
 /// to silently omit unauthorized events from mixed-kind result sets.
 pub(crate) fn is_author_only_event(event: &nostr::Event, requester_pubkey_bytes: &[u8]) -> bool {
     let kind_u32 = event.kind.as_u16() as u32;
-    AUTHOR_ONLY_KINDS.contains(&kind_u32) && event.pubkey.to_bytes() != requester_pubkey_bytes
+    (AUTHOR_ONLY_KINDS.contains(&kind_u32) || buzz_core::kind::is_read_state_event(event))
+        && event.pubkey.to_bytes() != requester_pubkey_bytes
 }
 
 /// Combined per-event result-visibility check for all gated event classes.
@@ -2301,6 +2308,50 @@ mod tests {
         assert!(!is_author_only_event(
             &public,
             &reader_keys.public_key().to_bytes()
+        ));
+    }
+
+    #[test]
+    fn read_state_is_served_only_to_its_author() {
+        let author = nostr::Keys::generate();
+        let reader = nostr::Keys::generate();
+        let app_kind = nostr::Kind::Custom(buzz_core::kind::KIND_READ_STATE as u16);
+        let read_state = nostr::EventBuilder::new(app_kind, "ciphertext")
+            .tags([
+                nostr::Tag::parse(["d", &format!("read-state:{}", "a".repeat(32))]).unwrap(),
+                nostr::Tag::parse(["t", "read-state"]).unwrap(),
+            ])
+            .sign_with_keys(&author)
+            .unwrap();
+        // Same kind, no read-state tag: NIP-78 app data stays readable.
+        let other_app_data = nostr::EventBuilder::new(app_kind, "settings")
+            .tags([nostr::Tag::parse(["d", "some-app"]).unwrap()])
+            .sign_with_keys(&author)
+            .unwrap();
+        let wildcard = Filter::new();
+        let only_30078 = Filter::new().kind(app_kind);
+        let other_kind = Filter::new().kind(nostr::Kind::TextNote);
+
+        assert!(is_author_only_event(
+            &read_state,
+            &reader.public_key().to_bytes()
+        ));
+        assert!(!is_author_only_event(
+            &read_state,
+            &author.public_key().to_bytes()
+        ));
+        assert!(!is_author_only_event(
+            &other_app_data,
+            &reader.public_key().to_bytes()
+        ));
+        // COUNT must take the per-event path for these filters, never the SQL fast path.
+        assert!(filter_can_match_author_only_kinds(&only_30078));
+        assert!(filter_can_match_author_only_kinds(&wildcard));
+        assert!(!filter_can_match_author_only_kinds(&other_kind));
+        // A 30078-only filter must NOT demand authors=[self]: other app data is shared.
+        assert!(author_only_filters_authorized(
+            &[only_30078],
+            &reader.public_key().to_hex()
         ));
     }
 

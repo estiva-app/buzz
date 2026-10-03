@@ -18,7 +18,7 @@ ALTER TABLE events ADD COLUMN search_tsv TSVECTOR GENERATED ALWAYS AS (
          WHEN kind = 1851 THEN CASE
              WHEN ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'title'
                    AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^3[0-9]{4}:'
-                   AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') !~ '^3900[0-9]:')
+                   AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') !~ '^(3900[0-9]|30078|30179|30300|30350|30622):')
                OR ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'ref'
                    AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^30851:')
              THEN to_tsvector('simple', COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "value" && @.size() >= 2)[1]', '{}', true) #>> '{}', ''))

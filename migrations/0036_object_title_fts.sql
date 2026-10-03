@@ -27,7 +27,9 @@
 -- a non-array element yields NULL, never an error. The private kinds 0014/0033 and schema.sql exclude in this range
 -- (30179, 30300, 30350, 30622) stay NULL whatever tags they carry, and so
 -- does kind:30078: NIP-78 application data, not an object, and the carrier
--- of NIP-RS read state, which only its author may read.
+-- of NIP-RS read state, which only its author may read. A kind:1851 aimed at
+-- one of those kinds is NULL too, or its title would be findable through the
+-- change while the root is not.
 --
 -- On a brownfield database still running the legacy negative skip-set, an
 -- object kind's content (a 30023 article body, say) was indexed and now its
@@ -62,7 +64,7 @@ BEGIN
             WHEN kind = 1851 THEN CASE
                 WHEN ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'title'
                       AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^3[0-9]{4}:'
-                      AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') !~ '^3900[0-9]:')
+                      AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') !~ '^(3900[0-9]|30078|30179|30300|30350|30622):')
                   OR ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'ref'
                       AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^30851:')
                 THEN to_tsvector('simple', COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "value" && @.size() >= 2)[1]', '{}', true) #>> '{}', ''))

@@ -1557,6 +1557,15 @@ async fn objects_are_searchable_by_title_and_ref() {
         ),
         (
             1851,
+            json!([
+                ["a", "30179:aa:agent"],
+                ["field", "title"],
+                ["value", "privatetitleword"]
+            ]),
+            "",
+        ),
+        (
+            1851,
             json!([["a", "30850:aa:p"], ["field", "ref"], ["value", "projref"]]),
             "",
         ),
@@ -1610,18 +1619,16 @@ async fn objects_are_searchable_by_title_and_ref() {
         search_ids(&pool, c, "articleword", any(), FullText).await,
         vec![article]
     );
-    assert_eq!(
-        search_ids(
-            &pool,
-            c,
-            "zebraf",
-            ChannelScope::Channels(vec![folder_id]),
-            Prefix
-        )
-        .await
-        .len(),
-        2
-    );
+    let mut zebra_prefix = search_ids(
+        &pool,
+        c,
+        "zebraf",
+        ChannelScope::Channels(vec![folder_id]),
+        Prefix,
+    )
+    .await;
+    zebra_prefix.sort();
+    assert_eq!(zebra_prefix, expected, "prefix finds the same two");
     assert_eq!(
         search_ids(
             &pool,
@@ -1650,6 +1657,7 @@ async fn objects_are_searchable_by_title_and_ref() {
         "projref",
         "malformedword",
         "appdataword",
+        "privatetitleword",
     ] {
         assert!(
             search_ids(&pool, c, word, any(), FullText).await.is_empty(),

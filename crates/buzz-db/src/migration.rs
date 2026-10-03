@@ -649,7 +649,7 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 35);
+        assert_eq!(migrations.len(), 36);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
@@ -1131,6 +1131,27 @@ mod tests {
             include_str!("../../../scripts/maintenance/nip_rs_search_allowlist.sql")
                 .contains("kind IN (0, 9, 1111, 40002, 45001, 45003)")
         );
+
+        // Objects are searchable by title, an issue also by ref, and a
+        // kind:1851 title/ref change by its value (0036): the same wrap shape,
+        // with the private kinds in the object range kept NULL ahead of the
+        // object rule. The maintenance script and schema.sql carry the same
+        // branches, or an operator running the script would undo it.
+        assert_eq!(migrations[35].version, 36);
+        let object_fts = migrations[35].sql.as_str();
+        assert!(object_fts
+            .contains("WHEN kind IN (30078, 30179, 30300, 30350, 30622) THEN NULL::tsvector"));
+        assert!(object_fts.contains("WHEN kind = 1851 THEN CASE"));
+        assert!(object_fts.contains("kind NOT BETWEEN 39000 AND 39009"));
+        assert!(object_fts.contains("ALTER TABLE events DROP COLUMN search_tsv"));
+        assert!(object_fts.contains("CREATE INDEX idx_events_search_tsv"));
+        for synced in [
+            include_str!("../../../scripts/maintenance/nip_rs_search_allowlist.sql"),
+            desired_schema,
+        ] {
+            assert!(synced.contains("WHEN kind = 1851 THEN CASE"));
+            assert!(synced.contains("kind NOT BETWEEN 39000 AND 39009"));
+        }
 
         // pgschema intentionally reconciles DDL, not seed DML or table storage
         // parameters. Its post-apply reconciliation must restore and verify

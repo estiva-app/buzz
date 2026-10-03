@@ -10,8 +10,25 @@ SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE events DROP COLUMN search_tsv;
 ALTER TABLE events ADD COLUMN search_tsv TSVECTOR GENERATED ALWAYS AS (
+    -- Messages by content; objects by title (and an issue by ref), and a
+    -- kind:1851 title/ref change by its value, as migration 0036 explains.
     CASE WHEN kind IN (0, 9, 1111, 40002, 45001, 45003)
          THEN to_tsvector('simple', content)
+         WHEN kind IN (30078, 30179, 30300, 30350, 30622) THEN NULL::tsvector
+         WHEN kind = 1851 THEN CASE
+             WHEN ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'title'
+                   AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^3[0-9]{4}:'
+                   AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') !~ '^3900[0-9]:')
+               OR ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'ref'
+                   AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^30851:')
+             THEN to_tsvector('simple', COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "value" && @.size() >= 2)[1]', '{}', true) #>> '{}', ''))
+             ELSE NULL::tsvector
+         END
+         WHEN kind BETWEEN 30000 AND 39999 AND kind NOT BETWEEN 39000 AND 39009 THEN to_tsvector('simple',
+             COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "title" && @.size() >= 2)[1]', '{}', true) #>> '{}', '')
+             || CASE WHEN kind = 30851
+                     THEN ' ' || COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "ref" && @.size() >= 2)[1]', '{}', true) #>> '{}', '')
+                     ELSE '' END)
          ELSE NULL::tsvector
     END
 ) STORED;

@@ -219,11 +219,28 @@ CREATE TABLE events (
     -- Privacy: encrypted/private routing wrappers and p-gated membership notices
     -- must never be discoverable through NIP-50 full-text search. NULL tsvector
     -- never matches `@@`.
-    -- Keep in sync with migrations (final state: 0001 + 0005 + 0014 + 0033;
+    -- Keep in sync with migrations (final state: 0001 + 0005 + 0014 + 0033 + 0036;
     -- 0035 adds NIP-22 kind:1111 to 0008's fresh-install allowlist, which
-    -- this skip-set never excluded, so it changes nothing here).
+    -- this skip-set never excluded, so it changes nothing here; 0036 indexes
+    -- objects by title, an issue also by ref, and a kind:1851 title/ref
+    -- change by its value, never their content).
     search_tsv  TSVECTOR GENERATED ALWAYS AS (
         CASE WHEN kind IN (1059, 30179, 30300, 30350, 30622, 44100, 44101, 44200) THEN NULL::tsvector
+             WHEN kind = 30078 THEN NULL::tsvector
+             WHEN kind = 1851 THEN CASE
+                 WHEN ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'title'
+                       AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^3[0-9]{4}:'
+                       AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') !~ '^3900[0-9]:')
+                   OR ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'ref'
+                       AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^30851:')
+                 THEN to_tsvector('simple', COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "value" && @.size() >= 2)[1]', '{}', true) #>> '{}', ''))
+                 ELSE NULL::tsvector
+             END
+             WHEN kind BETWEEN 30000 AND 39999 AND kind NOT BETWEEN 39000 AND 39009 THEN to_tsvector('simple',
+                 COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "title" && @.size() >= 2)[1]', '{}', true) #>> '{}', '')
+                 || CASE WHEN kind = 30851
+                         THEN ' ' || COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "ref" && @.size() >= 2)[1]', '{}', true) #>> '{}', '')
+                         ELSE '' END)
              ELSE to_tsvector('simple', content)
         END
     ) STORED,

@@ -31,6 +31,7 @@ const MIGRATION_0014_SQL: &str = include_str!("../../../migrations/0014_push_lea
 const MIGRATION_0033_SQL: &str =
     include_str!("../../../migrations/0033_private_managed_agent_fts.sql");
 const MIGRATION_0035_SQL: &str = include_str!("../../../migrations/0035_comment_fts.sql");
+const MIGRATION_0036_SQL: &str = include_str!("../../../migrations/0036_object_title_fts.sql");
 
 async fn setup() -> (PgPool, String) {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| TEST_DB_URL.to_string());
@@ -90,6 +91,9 @@ async fn setup() -> (PgPool, String) {
     pool.execute(MIGRATION_0035_SQL)
         .await
         .expect("apply 0035 migration");
+    pool.execute(MIGRATION_0036_SQL)
+        .await
+        .expect("apply 0036 migration");
     (pool, schema)
 }
 
@@ -1385,6 +1389,273 @@ async fn comments_are_searchable_under_the_allowlist() {
         "only the comment is searchable, got kinds={kinds:?}"
     );
     assert_eq!(result.hits[0].event_id, comment_id);
+
+    teardown(pool, &schema).await;
+}
+
+/// Insert an event with explicit tags (JSON array of string arrays).
+async fn insert_tagged(
+    pool: &PgPool,
+    community: CommunityId,
+    kind: i32,
+    tags: serde_json::Value,
+    content: &str,
+    channel_id: Option<Uuid>,
+) -> [u8; 32] {
+    let id = rand_bytes32();
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+         VALUES ($1, $2, $3, to_timestamp(1700000000), $4, $5, $6, $7, $8)",
+    )
+    .bind(community.as_uuid())
+    .bind(&id[..])
+    .bind(&rand_bytes32()[..])
+    .bind(kind)
+    .bind(tags)
+    .bind(content)
+    .bind(b"signature".as_slice())
+    .bind(channel_id)
+    .execute(pool)
+    .await
+    .expect("insert tagged event");
+    id
+}
+
+async fn search_ids(
+    pool: &PgPool,
+    community: CommunityId,
+    q: &str,
+    scope: ChannelScope,
+    mode: buzz_search::SearchMode,
+) -> Vec<[u8; 32]> {
+    SearchService::new(pool.clone())
+        .search(&SearchQuery {
+            community,
+            q: q.into(),
+            channel_scope: scope,
+            kinds: None,
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 50,
+            mode,
+        })
+        .await
+        .expect("search ok")
+        .hits
+        .into_iter()
+        .map(|h| h.event_id)
+        .collect()
+}
+
+/// Objects are found by title, an issue also by ref, and a kind:1851 change by
+/// the value of a title or ref change aimed at an object (0036, SPEC §5
+/// Search). Typing `[` to reference a file in another Folder found nothing on
+/// the Estiva relay because none of 30850/30851/30840 was indexed (2026-10-03).
+/// Descriptions, other change fields, 1851s aimed at the relay-signed 39000
+/// block or at a non-issue's ref, malformed `a` tags, and kind:30078 app data
+/// stay unsearchable.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn objects_are_searchable_by_title_and_ref() {
+    use buzz_search::SearchMode::{FullText, Prefix};
+    use serde_json::json;
+    let (pool, schema) = setup().await;
+    let c = mk_community(&pool, "objects.example").await;
+    let folder_id = Uuid::new_v4();
+    let folder = Some(folder_id);
+    let issue_addr = "30851:aa:issue-d";
+
+    let issue = insert_tagged(
+        &pool,
+        c,
+        30851,
+        json!([
+            ["d", "issue-d"],
+            ["title", "Picker finds zebrafile"],
+            ["ref", "CON-33"],
+            ["h", "f"]
+        ]),
+        "descriptiononly marker in the body",
+        folder,
+    )
+    .await;
+    let renamed = insert_tagged(
+        &pool,
+        c,
+        1851,
+        json!([
+            ["a", issue_addr],
+            ["field", "title"],
+            ["value", "Renamed to quokkaword"]
+        ]),
+        "Title → Renamed to quokkaword",
+        folder,
+    )
+    .await;
+    let reffed = insert_tagged(
+        &pool,
+        c,
+        1851,
+        json!([["a", issue_addr], ["field", "ref"], ["value", "PEE-77"]]),
+        "Ref → PEE-77",
+        folder,
+    )
+    .await;
+    // A topic with no `h` is channel-less: found under a channel-less scope,
+    // exactly as a plain read would return it, and not inside a Folder scope.
+    let topic = insert_tagged(
+        &pool,
+        c,
+        30840,
+        json!([["d", "t"], ["title", "otterword notes"]]),
+        "",
+        None,
+    )
+    .await;
+    // The rule, not a list: an object kind nobody named is found by title.
+    let article = insert_tagged(
+        &pool,
+        c,
+        30023,
+        json!([["d", "x"], ["title", "articleword"]]),
+        "",
+        folder,
+    )
+    .await;
+    let message = insert_tagged(&pool, c, 9, json!([]), "zebrafile in a message", folder).await;
+
+    // None of these may be found.
+    for (kind, tags, content) in [
+        (
+            1851,
+            json!([
+                ["a", issue_addr],
+                ["field", "status"],
+                ["value", "statusword"]
+            ]),
+            "Status → statusword",
+        ),
+        (
+            1851,
+            json!([
+                ["a", issue_addr],
+                ["field", "description"],
+                ["value", "descword"]
+            ]),
+            "descword",
+        ),
+        (
+            1851,
+            json!([
+                ["a", "39000:relay:f"],
+                ["field", "title"],
+                ["value", "groupword"]
+            ]),
+            "",
+        ),
+        (
+            1851,
+            json!([["a", "30850:aa:p"], ["field", "ref"], ["value", "projref"]]),
+            "",
+        ),
+        (
+            1851,
+            json!([
+                ["a", "not-an-address"],
+                ["field", "title"],
+                ["value", "malformedword"]
+            ]),
+            "",
+        ),
+        (
+            1851,
+            json!([["a"], ["field", "title"], ["value", 5]]),
+            "malformedword",
+        ),
+        (
+            39000,
+            json!([["d", "f"], ["title", "groupword"]]),
+            "{\"name\":\"groupword\"}",
+        ),
+        (
+            30078,
+            json!([["d", "x"], ["title", "appdataword"], ["t", "read-state"]]),
+            "appdataword",
+        ),
+    ] {
+        insert_tagged(&pool, c, kind, tags, content, folder).await;
+    }
+
+    let any = || ChannelScope::Any;
+    let mut zebra = search_ids(&pool, c, "zebrafile", any(), FullText).await;
+    zebra.sort();
+    let mut expected = vec![issue, message];
+    expected.sort();
+    assert_eq!(zebra, expected, "root title and the kind:9 control");
+    assert_eq!(
+        search_ids(&pool, c, "CON-33", any(), FullText).await,
+        vec![issue]
+    );
+    assert_eq!(
+        search_ids(&pool, c, "quokkaword", any(), FullText).await,
+        vec![renamed]
+    );
+    assert_eq!(
+        search_ids(&pool, c, "PEE-77", any(), FullText).await,
+        vec![reffed]
+    );
+    assert_eq!(
+        search_ids(&pool, c, "articleword", any(), FullText).await,
+        vec![article]
+    );
+    assert_eq!(
+        search_ids(
+            &pool,
+            c,
+            "zebraf",
+            ChannelScope::Channels(vec![folder_id]),
+            Prefix
+        )
+        .await
+        .len(),
+        2
+    );
+    assert_eq!(
+        search_ids(
+            &pool,
+            c,
+            "otterword",
+            ChannelScope::ChannelLessOnly,
+            FullText
+        )
+        .await,
+        vec![topic]
+    );
+    assert!(search_ids(
+        &pool,
+        c,
+        "otterword",
+        ChannelScope::Channels(vec![folder_id]),
+        FullText
+    )
+    .await
+    .is_empty());
+    for word in [
+        "descriptiononly",
+        "statusword",
+        "descword",
+        "groupword",
+        "projref",
+        "malformedword",
+        "appdataword",
+    ] {
+        assert!(
+            search_ids(&pool, c, word, any(), FullText).await.is_empty(),
+            "{word} must not be searchable"
+        );
+    }
 
     teardown(pool, &schema).await;
 }

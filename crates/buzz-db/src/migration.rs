@@ -649,7 +649,7 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 35);
+        assert_eq!(migrations.len(), 36);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
@@ -1131,6 +1131,37 @@ mod tests {
             include_str!("../../../scripts/maintenance/nip_rs_search_allowlist.sql")
                 .contains("kind IN (0, 9, 1111, 40002, 45001, 45003)")
         );
+
+        // Objects are searchable by title, an issue also by ref, and a
+        // kind:1851 title/ref change by its value (0036): the same wrap shape,
+        // with the private kinds in the object range kept NULL ahead of the
+        // object rule. The maintenance script and schema.sql carry the same
+        // branches, or an operator running the script would undo it.
+        assert_eq!(migrations[35].version, 36);
+        let object_fts = migrations[35].sql.as_str();
+        assert!(object_fts
+            .contains("WHEN kind IN (30078, 30179, 30300, 30350, 30622) THEN NULL::tsvector"));
+        assert!(object_fts.contains("WHEN kind = 1851 THEN CASE"));
+        assert!(object_fts.contains("kind NOT BETWEEN 39000 AND 39009"));
+        assert!(object_fts.contains("ALTER TABLE events DROP COLUMN search_tsv"));
+        assert!(object_fts.contains("CREATE INDEX idx_events_search_tsv"));
+        // The 1851 and object branches must be the same text in all three,
+        // whitespace aside, or an operator running the script changes policy.
+        fn object_branches(sql: &str) -> String {
+            let start = sql.find("WHEN kind = 1851 THEN CASE").expect("1851 branch");
+            let end_marker = "ELSE '' END)";
+            let end = start + sql[start..].find(end_marker).expect("object branch end");
+            sql[start..end + end_marker.len()]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        for synced in [
+            include_str!("../../../scripts/maintenance/nip_rs_search_allowlist.sql"),
+            desired_schema,
+        ] {
+            assert_eq!(object_branches(synced), object_branches(object_fts));
+        }
 
         // pgschema intentionally reconciles DDL, not seed DML or table storage
         // parameters. Its post-apply reconciliation must restore and verify
@@ -2046,7 +2077,13 @@ mod tests {
             .await
             .expect("insert community");
 
-        for (marker, kind) in [(1_u8, 1_i32), (2_u8, 30_350_i32), (3_u8, 30_179_i32)] {
+        for (marker, kind) in [
+            (1_u8, 1_i32),
+            (2_u8, 30_350_i32),
+            (3_u8, 30_179_i32),
+            (4_u8, 1_851_i32),
+            (5_u8, 30_023_i32),
+        ] {
             sqlx::query(
                 "INSERT INTO events \
                  (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at) \
@@ -2073,7 +2110,16 @@ mod tests {
         .fetch_all(&pool)
         .await
         .expect("read pre-push search behavior");
-        assert_eq!(before, vec![(1, true), (30_179, true), (30_350, true)]);
+        assert_eq!(
+            before,
+            vec![
+                (1, true),
+                (1_851, true),
+                (30_023, true),
+                (30_179, true),
+                (30_350, true)
+            ]
+        );
 
         // 0014 fixes 30350 only. A brownfield database that stopped here still
         // tokenized kind:30179 ciphertext — the gap 0033 closes.
@@ -2090,9 +2136,18 @@ mod tests {
         .expect("read pre-0033 search behavior");
         assert_eq!(
             pre_0033,
-            vec![(1, Some(true)), (30_179, Some(true)), (30_350, None)]
+            vec![
+                (1, Some(true)),
+                (1_851, Some(true)),
+                (30_023, Some(true)),
+                (30_179, Some(true)),
+                (30_350, None)
+            ]
         );
 
+        // 0036 on the legacy skip-set: a kind:1851 that is not a title/ref
+        // change stops being indexed, and an object kind (30023) is indexed
+        // by its title, which these rows do not have, instead of its content.
         run_migrations(&pool)
             .await
             .expect("apply remaining migrations to populated database");
@@ -2103,7 +2158,16 @@ mod tests {
         .fetch_all(&pool)
         .await
         .expect("read post-upgrade search behavior");
-        assert_eq!(after, vec![(1, Some(true)), (30_179, None), (30_350, None)]);
+        assert_eq!(
+            after,
+            vec![
+                (1, Some(true)),
+                (1_851, None),
+                (30_023, Some(false)),
+                (30_179, None),
+                (30_350, None)
+            ]
+        );
     }
 
     #[tokio::test]

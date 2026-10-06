@@ -71,13 +71,11 @@ pub const KIND_LONG_FORM: u32 = 30023;
 /// the relay (e.g. a call summary) land in a channel as first-class events. May
 /// carry NIP-32 `L`/`l` self-labels to categorise the highlight.
 pub const KIND_HIGHLIGHT: u32 = 9802;
-/// NIP-FC: File — a shared business object composed of addressable Components.
-/// Parameterized replaceable; `d` is the stable File id, `a` tags list its
-/// Components in document order. Channel-scoped when it carries an `h` tag.
+/// Estiva bare file — a generic file no app owns (Estiva SPEC §6.7), e.g. a
+/// Peek topic. Parameterized replaceable; `d` is the stable file id. Channel-scoped
+/// when it carries an `h` tag. Its NIP-FC sibling, 30841 Component, is retired
+/// and deliberately absent from `ALL_KINDS`, so the relay refuses it.
 pub const KIND_FILE: u32 = 30840;
-/// NIP-FC: Component — an addressable, typed unit inside a File. `a` references
-/// the parent File; `type` is namespaced `<namespace>/<name>`.
-pub const KIND_COMPONENT: u32 = 30841;
 /// NIP-22: Comment — a threaded comment scoped to any event, address or external
 /// identifier. Uppercase `A`/`E`/`I`/`K`/`P` tags name the thread root,
 /// lowercase the immediate parent.
@@ -835,7 +833,6 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_FORUM_VOTE,
     KIND_HIGHLIGHT,
     KIND_FILE,
-    KIND_COMPONENT,
     KIND_COMMENT,
     KIND_HANDLER_INFORMATION,
     KIND_HANDLER_RECOMMENDATION,

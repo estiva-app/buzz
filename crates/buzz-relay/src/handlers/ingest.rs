@@ -14,7 +14,7 @@ use buzz_core::kind::{
     event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
     is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
     KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_COMMENT, KIND_COMPONENT, KIND_CONTACT_LIST, KIND_DELETION,
+    KIND_CANVAS, KIND_COMMENT, KIND_CONTACT_LIST, KIND_DELETION,
     KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN, KIND_EMOJI_LIST, KIND_EMOJI_SET,
     KIND_ESTIVA_ASSERTION, KIND_EVENT_REMINDER, KIND_FILE, KIND_FOLLOW_SET, KIND_FORUM_COMMENT,
     KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH,
@@ -493,11 +493,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_FORUM_COMMENT
         // NIP-84 highlights are ordinary member writes into a channel.
         | KIND_HIGHLIGHT
-        // NIP-FC Files and Components. Deliberately NOT in the globally-stored
-        // list below: an `h` tag SHOULD channel-scope a File, so a File in a
+        // Estiva bare files. Deliberately NOT in the globally-stored list
+        // below: an `h` tag SHOULD channel-scope a file, so a file in a
         // private channel inherits that channel's access enforcement.
         | KIND_FILE
-        | KIND_COMPONENT
         // NIP-22 comments are ordinary member writes. Scoping is by the event's
         // own A/E/I root tags, so the channel gate applies only when the comment
         // also carries an `h` — see the note in is_global_only_kind.
@@ -3926,6 +3925,23 @@ mod tests {
         // healthy and the relay simply holds nothing.
         let dummy = make_dummy_event();
         assert!(required_scope_for_kind(KIND_ESTIVA_ASSERTION, &dummy).is_ok());
+    }
+
+    #[test]
+    fn retired_nip_fc_component_is_refused_and_the_file_is_not() {
+        // kind:30841 (NIP-FC Component) is retired (Estiva COM-3): nothing ever
+        // published one, and the Estiva kind registry says never reallocate it.
+        // Its sibling 30840 lives on as the bare file and must stay a member write.
+        let dummy = make_dummy_event();
+        assert_eq!(
+            required_scope_for_kind(30841, &dummy),
+            Err("restricted: unknown event kind"),
+        );
+        assert!(!buzz_core::kind::ALL_KINDS.contains(&30841));
+        assert_eq!(
+            required_scope_for_kind(KIND_FILE, &dummy).unwrap(),
+            Scope::MessagesWrite,
+        );
     }
 
     #[test]

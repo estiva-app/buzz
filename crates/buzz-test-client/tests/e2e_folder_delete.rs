@@ -286,3 +286,70 @@ async fn a_folder_that_places_a_file_by_state_is_refused_too() {
     let (s, body) = post_event(&creator, &delete_channel(&creator, &channel)).await;
     assert_eq!(s, 200, "owner delete once the state lists nothing: {body}");
 }
+
+/// A Leaf document (kind:30842) is a file: a member writes one into a Folder,
+/// one without an `h` is refused rather than stored globally, and the Folder
+/// cannot be deleted while it holds one.
+#[tokio::test]
+#[ignore]
+async fn a_document_needs_a_folder_and_keeps_it_from_being_deleted() {
+    let p = pool().await;
+    let cid = community_id(&p).await;
+    let creator = Keys::generate();
+    seed_relay_member(&p, cid, &creator, "member").await;
+
+    let channel = create_channel(&creator).await;
+    let doc_d = Uuid::new_v4().to_string();
+    let document = |tags: Vec<Tag>| {
+        let mut all = vec![
+            Tag::parse(["d", &doc_d]).unwrap(),
+            Tag::parse(["title", "leaf doc probe"]).unwrap(),
+        ];
+        all.extend(tags);
+        signed(&creator, 30842, all)
+    };
+
+    // Refused without an `h`: a document always lives in a Folder.
+    let (s, body) = post_event(&creator, &document(vec![])).await;
+    assert_eq!(s, 400, "a document without an h must be refused: {body}");
+    assert!(
+        body.contains("must include an h tag"),
+        "the refusal should say the h is missing: {body}"
+    );
+
+    // Accepted from a member, with the Folder's `h`.
+    let (s, body) = post_event(
+        &creator,
+        &document(vec![Tag::parse(["h", &channel]).unwrap()]),
+    )
+    .await;
+    assert_eq!(s, 200, "a member's document in their Folder: {body}");
+
+    let (s, body) = post_event(&creator, &delete_channel(&creator, &channel)).await;
+    assert_eq!(
+        s, 400,
+        "must be refused while the folder holds a document: {body}"
+    );
+    assert!(
+        body.contains("holds 1 file"),
+        "the refusal should count the document: {body}"
+    );
+
+    let (s, body) = post_event(
+        &creator,
+        &signed(
+            &creator,
+            5,
+            vec![Tag::parse([
+                "a",
+                &format!("30842:{}:{doc_d}", creator.public_key().to_hex()),
+            ])
+            .unwrap()],
+        ),
+    )
+    .await;
+    assert_eq!(s, 200, "delete the document: {body}");
+
+    let (s, body) = post_event(&creator, &delete_channel(&creator, &channel)).await;
+    assert_eq!(s, 200, "owner delete of an emptied folder: {body}");
+}

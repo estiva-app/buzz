@@ -14,9 +14,9 @@ use buzz_core::kind::{
     event_kind_u32, is_identity_archive_request_kind, is_parameterized_replaceable,
     is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
     KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
-    KIND_CANVAS, KIND_COMMENT, KIND_CONTACT_LIST, KIND_DELETION,
-    KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN, KIND_EMOJI_LIST, KIND_EMOJI_SET,
-    KIND_ESTIVA_ASSERTION, KIND_EVENT_REMINDER, KIND_FILE, KIND_FOLLOW_SET, KIND_FORUM_COMMENT,
+    KIND_CANVAS, KIND_COMMENT, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE,
+    KIND_DM_OPEN, KIND_DOCUMENT, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_ESTIVA_ASSERTION,
+    KIND_EVENT_REMINDER, KIND_FILE, KIND_FOLDER_COMMAND, KIND_FOLLOW_SET, KIND_FORUM_COMMENT,
     KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE, KIND_GIT_PATCH,
     KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE,
     KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN,
@@ -28,16 +28,15 @@ use buzz_core::kind::{
     KIND_MODERATION_RESOLVE_REPORT, KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN,
     KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
     KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
-    KIND_FOLDER_COMMAND, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
-    KIND_NIP43_LEAVE_REQUEST,
-    KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST, KIND_PRESENCE_UPDATE,
-    KIND_PRIVATE_MANAGED_AGENT, KIND_PRODUCT_FEEDBACK, KIND_PROFILE, KIND_PROJECT, KIND_REACTION,
-    KIND_READ_STATE, KIND_REPORT, KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_BOOKMARKED,
-    KIND_STREAM_MESSAGE_DIFF, KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_PINNED,
-    KIND_STREAM_MESSAGE_SCHEDULED, KIND_STREAM_MESSAGE_V2, KIND_STREAM_REMINDER, KIND_TEAM,
-    KIND_TEAM_CATALOG, KIND_TEXT_NOTE, KIND_USER_STATUS, KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER,
-    RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_NIP43_LEAVE_REQUEST, KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST,
+    KIND_PRESENCE_UPDATE, KIND_PRIVATE_MANAGED_AGENT, KIND_PRODUCT_FEEDBACK, KIND_PROFILE,
+    KIND_PROJECT, KIND_REACTION, KIND_READ_STATE, KIND_REPORT, KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_BOOKMARKED, KIND_STREAM_MESSAGE_DIFF, KIND_STREAM_MESSAGE_EDIT,
+    KIND_STREAM_MESSAGE_PINNED, KIND_STREAM_MESSAGE_SCHEDULED, KIND_STREAM_MESSAGE_V2,
+    KIND_STREAM_REMINDER, KIND_TEAM, KIND_TEAM_CATALOG, KIND_TEXT_NOTE, KIND_USER_STATUS,
+    KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
+    RELAY_ADMIN_REMOVE_MEMBER, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
@@ -497,6 +496,10 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // below: an `h` tag SHOULD channel-scope a file, so a file in a
         // private channel inherits that channel's access enforcement.
         | KIND_FILE
+        // Estiva documents (an app-owned file, Leaf's) are the same member
+        // write as the bare file. Unlike it, the `h` is REQUIRED — see
+        // requires_h_channel_scope.
+        | KIND_DOCUMENT
         // NIP-22 comments are ordinary member writes. Scoping is by the event's
         // own A/E/I root tags, so the channel gate applies only when the comment
         // also carries an `h` — see the note in is_global_only_kind.
@@ -798,6 +801,13 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             // `is_global_only_kind`, which would have forced the other reading.
             | KIND_LL_ISSUE
             | KIND_LL_CHANGE
+            // An Estiva document lives in a Folder for the same reason an
+            // issue does: the Folder is its access. The bare file (30840) is
+            // deliberately left out — its `h` is only SHOULD, and tightening
+            // it would change what already-written files may do — but a
+            // document is new, so it can be strict from its first event and
+            // never end up global.
+            | KIND_DOCUMENT
             // A Folder command names the Folder it acts on with `h`, and that
             // tag is doing two jobs: it is the subject of the command *and* how
             // the relay authorizes it, via the same membership check every
@@ -3945,6 +3955,32 @@ mod tests {
     }
 
     #[test]
+    fn a_document_is_a_member_write_that_must_name_its_folder() {
+        // kind:30842 (Estiva document, Leaf's) is written like the bare file it
+        // is shaped after — any member of the Folder may write one — but unlike
+        // 30840 its `h` is REQUIRED, so one without a Folder is refused at
+        // ingest ("channel-scoped events must include an h tag") instead of
+        // being stored globally where nobody can unpublish it.
+        let dummy = make_dummy_event();
+        assert_eq!(
+            required_scope_for_kind(KIND_DOCUMENT, &dummy).unwrap(),
+            Scope::MessagesWrite,
+        );
+        assert!(buzz_core::kind::ALL_KINDS.contains(&KIND_DOCUMENT));
+        assert!(
+            requires_h_channel_scope(KIND_DOCUMENT),
+            "a document without an h tag must be refused"
+        );
+        assert!(
+            !is_global_only_kind(KIND_DOCUMENT),
+            "a document's h tag must channel-scope it"
+        );
+        // The asymmetry is deliberate and easy to "tidy up": the bare file's
+        // `h` stays SHOULD.
+        assert!(!requires_h_channel_scope(KIND_FILE));
+    }
+
+    #[test]
     fn long_form_requires_messages_write_scope() {
         let dummy = make_dummy_event();
         assert_eq!(
@@ -5604,7 +5640,8 @@ mod tests {
     #[test]
     fn folder_command_op_is_validated_before_the_event_is_accepted() {
         let with_op = |op: Option<&str>| {
-            let mut tags = vec![nostr::Tag::parse(["h", "7b32200c-e4c0-4216-b79a-8490fc05e0bd"]).unwrap()];
+            let mut tags =
+                vec![nostr::Tag::parse(["h", "7b32200c-e4c0-4216-b79a-8490fc05e0bd"]).unwrap()];
             if let Some(op) = op {
                 tags.push(nostr::Tag::parse(["op", op]).unwrap());
             }
@@ -5614,7 +5651,10 @@ mod tests {
                 .unwrap()
         };
         for op in ["add", "remove", "set"] {
-            assert!(validate_folder_command(&with_op(Some(op))).is_ok(), "{op} must be accepted");
+            assert!(
+                validate_folder_command(&with_op(Some(op))).is_ok(),
+                "{op} must be accepted"
+            );
         }
         assert!(validate_folder_command(&with_op(Some("delete"))).is_err());
         assert!(validate_folder_command(&with_op(Some(""))).is_err());

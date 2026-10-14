@@ -326,13 +326,15 @@ async fn actor_is_community_steward(
 
 /// The kinds a Folder *files*, as opposed to the conversation it carries: a
 /// NIP-FC file (a Peek topic since peek#194), a project record that names its
-/// Folder with an `h`, and an issue. These are what a kind:9008 must not hide.
+/// Folder with an `h`, an issue, and a document (Leaf's). These are what a
+/// kind:9008 must not hide.
 ///
 /// `KIND_LL_CHANGE` and `KIND_COMMENT` are absent on purpose. They are attached
 /// to a file, never filed on their own; a Folder holding only orphaned changes
 /// holds nothing a person would miss.
-const FOLDER_FILE_KINDS: [u32; 3] = [
+const FOLDER_FILE_KINDS: [u32; 4] = [
     buzz_core::kind::KIND_FILE,
+    buzz_core::kind::KIND_DOCUMENT,
     buzz_core::kind::KIND_LL_PROJECT,
     buzz_core::kind::KIND_LL_ISSUE,
 ];
@@ -3943,6 +3945,23 @@ pub async fn publish_nipia_unarchived(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_holding_a_document_counts_as_holding_a_file() {
+        // A kind:9008 hides every event carrying the Folder's `h`, so it is
+        // refused while the Folder holds a file. A Leaf document is a file.
+        for kind in [
+            buzz_core::kind::KIND_FILE,
+            buzz_core::kind::KIND_DOCUMENT,
+            buzz_core::kind::KIND_LL_PROJECT,
+            buzz_core::kind::KIND_LL_ISSUE,
+        ] {
+            assert!(
+                FOLDER_FILE_KINDS.contains(&kind),
+                "kind {kind} must block a Folder delete"
+            );
+        }
+    }
 
     #[test]
     fn group_members_snapshot_keeps_members_past_one_thousand() {

@@ -76,6 +76,14 @@ pub const KIND_HIGHLIGHT: u32 = 9802;
 /// when it carries an `h` tag. Its NIP-FC sibling, 30841 Component, is retired
 /// and deliberately absent from `ALL_KINDS`, so the relay refuses it.
 pub const KIND_FILE: u32 = 30840;
+/// Estiva document — a generic addressable file an *app* owns (Leaf, through
+/// its kind:31990 manifest), with the bare file's shape (Estiva SPEC §6.7): `d`
+/// the stable file id, `title`, at most one `a`, `content` a block document.
+/// Comments are kind:1111 at its address and changes kind:1851 with `a` = its
+/// address, as for 30840. Unlike the bare file, its `h` is REQUIRED: a document
+/// always lives in a Folder, so one without an `h` is refused rather than
+/// stored globally. Parameterized replaceable.
+pub const KIND_DOCUMENT: u32 = 30842;
 /// NIP-22: Comment — a threaded comment scoped to any event, address or external
 /// identifier. Uppercase `A`/`E`/`I`/`K`/`P` tags name the thread root,
 /// lowercase the immediate parent.
@@ -833,6 +841,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_FORUM_VOTE,
     KIND_HIGHLIGHT,
     KIND_FILE,
+    KIND_DOCUMENT,
     KIND_COMMENT,
     KIND_HANDLER_INFORMATION,
     KIND_HANDLER_RECOMMENDATION,
@@ -1007,6 +1016,7 @@ const _: () = assert!(is_parameterized_replaceable(KIND_FOLDER_STATE)); // 30890
 const _: () = assert!(
     !is_replaceable(KIND_FOLDER_COMMAND) && !is_parameterized_replaceable(KIND_FOLDER_COMMAND)
 );
+const _: () = assert!(is_parameterized_replaceable(KIND_DOCUMENT)); // 30842 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_LL_PROJECT)); // 30850 ∈ 30000–39999
 const _: () = assert!(is_parameterized_replaceable(KIND_LL_ISSUE)); // 30851 ∈ 30000–39999
                                                                     // A Linear-lite change is append-only by definition — it is one entry in the

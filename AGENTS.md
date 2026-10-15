@@ -6,6 +6,32 @@ code style, PR process, architecture), see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
+## Decision records: read them, and obey the accepted ones
+
+Why Estiva is the way it is (product, protocol and architecture calls, and the
+ideas that were turned down) is written down as decision records in estiva-docs,
+which is public: https://github.com/estiva-app/estiva-docs/tree/main/decisions.
+No clone of estiva-docs is needed beside this one. List them, grouped by area,
+from that folder's `README.md`, and read one by its raw URL with WebFetch,
+`https://raw.githubusercontent.com/estiva-app/estiva-docs/main/decisions/<name>.md`,
+or with `gh api repos/estiva-app/estiva-docs/contents/decisions/<name>.md -H "Accept: application/vnd.github.raw"`.
+
+- **Read the record a comment points to** (`why:
+  https://github.com/estiva-app/estiva-docs/blob/main/decisions/<name>.md`)
+  before changing the code under it.
+- **Check the records before proposing a shape**: what an object is, who can
+  read it, what a link or a mention stores, how two apps share something, what a
+  person sees. An assumption that no Accepted record states is a question to
+  ask, not a fact to build on.
+- **Stop and ask when a task goes against an Accepted record.** Name the record,
+  say what the task would change, and ask the person you are working with. Do
+  not build it, and do not build around it. A Rejected or Superseded record
+  means the idea already lost: do not bring it back without new facts. A
+  Proposed record binds nobody and is never built.
+- **Write a new call as Proposed**, from `decisions/template.md`, in a pull
+  request to estiva-docs. Only Miky accepts a record (Katerina, for how a screen
+  looks); an agent never accepts one, its own or anyone's.
+
 ## Product Contract
 
 Before planning or reviewing a non-trivial change:

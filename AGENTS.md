@@ -571,3 +571,24 @@ just mobile-dev
 - [ARCHITECTURE.md](ARCHITECTURE.md) — system design and component relationships
 - [RELEASING.md](RELEASING.md) — release process: `release-desktop`, `release-relay`, `scripts/mobile-release.sh`, candidate tags, internal builds
 - [README.md](README.md) — project overview and quick start
+
+## Tests: house rules
+
+Read these before writing or changing a test (agent or person). `/land`'s code
+reviewer checks every new test in a PR against them (PEE-50, UNI-4).
+
+- **Test what a person or a client sees**: the relay's `OK`/`CLOSED` answer, the
+  events a subscription returns, the rendered text in desktop tests. Not how the
+  code arrives there.
+- **No tests of** constants, re-exports, type shapes, CSS class names or
+  debugging instruments. They pass on a broken feature and fail on a harmless
+  rename.
+- **Paused time, never real sleeps**: `tokio::time::pause()` / `advance` in unit
+  tests; in integration tests wait on the condition, not on a duration.
+- **Test writes at the wire**: assert on the event the relay accepts or refuses
+  and what a reader gets back, not on an internal function being called.
+- **A new test must fail on the bug it is for.** Run it with the fix reverted:
+  it must fail on an assertion. `/land` cannot run Rust tests apart or plant
+  bugs on this machine, so the PR description states how you saw the test fail.
+- **A test says what it guards**: its name states the behaviour and the case, so
+  a red run reads as a real bug.

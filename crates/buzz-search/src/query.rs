@@ -204,8 +204,15 @@ enum Term {
     Phrase(String),
 }
 
+/// Whether a typed piece has a letter or a digit, so it names a word at all.
+fn has_word_char(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
 /// Splits typed text into [`Term`]s. A quote with no closing partner is
-/// ignored, so `"short summ` while typing still finds by word starts.
+/// ignored, so `"short summ` while typing still finds by word starts. A piece
+/// with no letter or digit (`…`, `-`, `"!"`) names no word and is dropped, so
+/// `-draft …` is a query that only leaves words out, as a reader reads it.
 fn parse_word_start(text: &str) -> Vec<Term> {
     let mut terms = Vec::new();
     let mut rest = text;
@@ -214,7 +221,7 @@ fn parse_word_start(text: &str) -> Vec<Term> {
         if let Some(after) = rest.strip_prefix('"') {
             if let Some(end) = after.find('"') {
                 let phrase = after[..end].trim();
-                if !phrase.is_empty() {
+                if has_word_char(phrase) {
                     terms.push(Term::Phrase(phrase.to_string()));
                 }
                 rest = &after[end + 1..];
@@ -229,11 +236,11 @@ fn parse_word_start(text: &str) -> Vec<Term> {
         let token = &rest[..end];
         rest = &rest[end..];
         match token.strip_prefix('-') {
-            Some(excluded) if !excluded.is_empty() => {
+            Some(excluded) if has_word_char(excluded) => {
                 terms.push(Term::Exclude(excluded.to_string()))
             }
             Some(_) => {}
-            None if !token.is_empty() => terms.push(Term::Word(token.to_string())),
+            None if has_word_char(token) => terms.push(Term::Word(token.to_string())),
             None => {}
         }
     }
@@ -246,15 +253,21 @@ fn has_positive_term(terms: &[Term]) -> bool {
     terms.iter().any(|t| !matches!(t, Term::Exclude(_)))
 }
 
-/// `word:*` for every lexeme the `simple` parser makes of one typed word, ANDed.
+/// Most lexemes one typed word becomes. `aa_ab_ac_…` would otherwise be a
+/// prefix scan per piece; keeping fewer only finds more, which §5.2 allows.
+const WORD_START_MAX_LEXEMES: i64 = 4;
+
+/// `word:*` for the lexemes the `simple` parser makes of one typed word, ANDed.
 /// A word that is all punctuation yields an empty tsquery, which `&&` drops.
 fn push_prefix_lexemes(qb: &mut QueryBuilder<sqlx::Postgres>, word: &str) {
     qb.push(
         "(SELECT COALESCE(string_agg(quote_literal(lexeme) || ':*', ' & '), '')::tsquery \
-         FROM unnest(tsvector_to_array(to_tsvector('simple', ",
+         FROM (SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ",
     );
     qb.push_bind(word.to_string());
-    qb.push("))) AS lexeme)");
+    qb.push("))) AS lexeme LIMIT ");
+    qb.push_bind(WORD_START_MAX_LEXEMES);
+    qb.push(") AS lexemes)");
 }
 
 fn push_word_start_tsquery(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) {
@@ -567,5 +580,17 @@ mod tests {
         assert!(!has_positive_term(&parse_word_start("-draft -old")));
         assert!(has_positive_term(&parse_word_start("summary -draft")));
         assert!(has_positive_term(&parse_word_start(r#""leaf 1" -draft"#)));
+    }
+
+    #[test]
+    fn word_start_drops_pieces_with_no_letter_or_digit() {
+        // Else `-draft …` keeps an empty positive term and searches for
+        // everything without "draft".
+        assert_eq!(
+            parse_word_start(r#"-draft … "!" -?"#),
+            vec![Term::Exclude("draft".into())]
+        );
+        assert!(!has_positive_term(&parse_word_start("-draft …")));
+        assert_eq!(parse_word_start("remov, …"), vec![word("remov,")]);
     }
 }

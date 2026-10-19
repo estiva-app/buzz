@@ -1967,6 +1967,11 @@ async fn word_start_mode_matches_every_word_as_a_word_start() {
     assert!(find(r#"remov -"short summary""#).await.is_empty());
     assert_eq!(find(r#"remov -"summary short""#).await, vec![remove]);
     assert_eq!(find(r#"leaf -"leaf probe""#).await, vec![leaf_one]);
+    // A quoted word is a whole word: "drafted" stays, unlike `-draft`.
+    assert_eq!(find(r#"drafted -"draft""#).await, vec![message]);
+    assert!(find("drafted -draft").await.is_empty());
+    // An unclosed quote leaves out nothing yet.
+    assert_eq!(find(r#"remov -"short summ"#).await, vec![remove]);
     assert!(
         find(r#"-"short summary""#).await.is_empty(),
         "only an excluded phrase finds nothing"

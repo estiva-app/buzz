@@ -685,7 +685,8 @@ async fn handle_search_req(
                 until,
                 page,
                 per_page: SEARCH_PAGE_SIZE,
-                mode: buzz_search::SearchMode::FullText,
+                // Same rule as `/query` (SPEC §5.2).
+                mode: buzz_search::SearchMode::WordStart,
             };
 
             let search_result = match state.search.search(&search_query).await {

@@ -65,6 +65,15 @@ pub enum SearchMode {
     /// relay still refetches and re-authorizes every hit; this mode changes only
     /// the candidate tsquery, not the access boundary.
     Prefix,
+    /// The Nostr-for-Business rule (SPEC §5.2): every typed word matches the
+    /// start of a word, in any order; `"…"` matches those whole words next to
+    /// each other; `-word` leaves out anything with a word starting that way.
+    /// `or` and `key:value` are ordinary words. Hits with more typed words
+    /// present as whole words rank first.
+    ///
+    /// The relay uses it for every `search`, on a REQ and on `/query` alike.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-matches-every-word-as-a-word-start.md
+    WordStart,
 }
 
 /// A community-scoped FTS query.
@@ -176,7 +185,140 @@ fn push_tsquery(qb: &mut QueryBuilder<sqlx::Postgres>, mode: SearchMode, search_
                  ) AS prefix_terms)",
             );
         }
+        SearchMode::WordStart => push_word_start_tsquery(qb, &parse_word_start(search_text)),
     }
+}
+
+/// Most terms a word-start query keeps; the rest of a pasted paragraph is
+/// dropped rather than turned into hundreds of bound sub-queries.
+const WORD_START_MAX_TERMS: usize = 32;
+
+/// One piece of a [`SearchMode::WordStart`] query, as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Term {
+    /// Matches any word that starts with it.
+    Word(String),
+    /// `-word`: leaves out anything with a word that starts with it.
+    Exclude(String),
+    /// `"…"`: these whole words, next to each other, in this order.
+    Phrase(String),
+}
+
+/// Whether a typed piece has a letter or a digit, so it names a word at all.
+fn has_word_char(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+/// Splits typed text into [`Term`]s. A quote with no closing partner is
+/// ignored, so `"short summ` while typing still finds by word starts. A piece
+/// with no letter or digit (`…`, `-`, `"!"`) names no word and is dropped, so
+/// `-draft …` is a query that only leaves words out, as a reader reads it.
+fn parse_word_start(text: &str) -> Vec<Term> {
+    let mut terms = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() && terms.len() < WORD_START_MAX_TERMS {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('"') {
+            if let Some(end) = after.find('"') {
+                let phrase = after[..end].trim();
+                if has_word_char(phrase) {
+                    terms.push(Term::Phrase(phrase.to_string()));
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+            rest = after;
+            continue;
+        }
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '"')
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        match token.strip_prefix('-') {
+            Some(excluded) if has_word_char(excluded) => {
+                terms.push(Term::Exclude(excluded.to_string()))
+            }
+            Some(_) => {}
+            None if has_word_char(token) => terms.push(Term::Word(token.to_string())),
+            None => {}
+        }
+    }
+    terms
+}
+
+/// A query made only of exclusions would return everything else, so it
+/// returns nothing instead.
+fn has_positive_term(terms: &[Term]) -> bool {
+    terms.iter().any(|t| !matches!(t, Term::Exclude(_)))
+}
+
+/// Most lexemes one typed word becomes. `aa_ab_ac_…` would otherwise be a
+/// prefix scan per piece; keeping fewer only finds more, which §5.2 allows.
+const WORD_START_MAX_LEXEMES: i64 = 4;
+
+/// `word:*` for the lexemes the `simple` parser makes of one typed word, ANDed.
+/// A word that is all punctuation yields an empty tsquery, which `&&` drops.
+fn push_prefix_lexemes(qb: &mut QueryBuilder<sqlx::Postgres>, word: &str) {
+    qb.push(
+        "(SELECT COALESCE(string_agg(quote_literal(lexeme) || ':*', ' & '), '')::tsquery \
+         FROM (SELECT lexeme FROM unnest(tsvector_to_array(to_tsvector('simple', ",
+    );
+    qb.push_bind(word.to_string());
+    qb.push("))) AS lexeme LIMIT ");
+    qb.push_bind(WORD_START_MAX_LEXEMES);
+    qb.push(") AS lexemes)");
+}
+
+fn push_word_start_tsquery(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) {
+    if terms.is_empty() {
+        qb.push("''::tsquery");
+        return;
+    }
+    for (i, term) in terms.iter().enumerate() {
+        if i > 0 {
+            qb.push(" && ");
+        }
+        match term {
+            Term::Word(word) => push_prefix_lexemes(qb, word),
+            Term::Exclude(word) => {
+                qb.push("(!!");
+                push_prefix_lexemes(qb, word);
+                qb.push(")");
+            }
+            Term::Phrase(phrase) => {
+                qb.push("phraseto_tsquery('simple', ");
+                qb.push_bind(phrase.clone());
+                qb.push(")");
+            }
+        }
+    }
+}
+
+/// How many typed words appear as whole words, for ranking: "Leaf 1" lists
+/// "Leaf 1" above "Leaf probe 123830".
+fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) {
+    let words: Vec<&String> = terms
+        .iter()
+        .filter_map(|t| match t {
+            Term::Word(word) => Some(word),
+            _ => None,
+        })
+        .collect();
+    if words.is_empty() {
+        qb.push("0");
+        return;
+    }
+    qb.push("(");
+    for (i, word) in words.into_iter().enumerate() {
+        if i > 0 {
+            qb.push(" + ");
+        }
+        qb.push("(search_tsv @@ plainto_tsquery('simple', ");
+        qb.push_bind(word.clone());
+        qb.push("))::int");
+    }
+    qb.push(")");
 }
 fn normalized_search_text(q: &str) -> Option<String> {
     let trimmed = q.trim();
@@ -240,13 +382,31 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
     let prioritize_exact_profile_lexeme = query.mode == SearchMode::Prefix
         && query.kinds.as_deref() == Some(&[0][..])
         && search_text.chars().count() <= 2;
+    let word_start_terms = match query.mode {
+        SearchMode::WordStart => {
+            let terms = parse_word_start(&search_text);
+            if !has_positive_term(&terms) {
+                return Ok(SearchResult {
+                    hits: Vec::new(),
+                    page,
+                });
+            }
+            Some(terms)
+        }
+        _ => None,
+    };
 
     let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
         "SELECT id, kind, pubkey, channel_id, \
          EXTRACT(EPOCH FROM created_at)::bigint AS created_at_s, \
-         ts_rank_cd(search_tsv, search_query.query) AS rank \
-         FROM events CROSS JOIN LATERAL (SELECT ",
+         ts_rank_cd(search_tsv, search_query.query) AS rank",
     );
+    if let Some(terms) = &word_start_terms {
+        qb.push(", ");
+        push_whole_word_count(&mut qb, terms);
+        qb.push(" AS whole_words");
+    }
+    qb.push(" FROM events CROSS JOIN LATERAL (SELECT ");
     push_tsquery(&mut qb, query.mode, &search_text);
     qb.push(" AS query) AS search_query WHERE community_id = ");
     qb.push_bind(*query.community.as_uuid());
@@ -307,6 +467,8 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
         qb.push(" ORDER BY search_tsv @@ websearch_to_tsquery('simple', ");
         qb.push_bind(&search_text);
         qb.push(") DESC, rank DESC, created_at DESC, id LIMIT ");
+    } else if word_start_terms.is_some() {
+        qb.push(" ORDER BY whole_words DESC, rank DESC, created_at DESC, id LIMIT ");
     } else {
         qb.push(" ORDER BY rank DESC, created_at DESC, id LIMIT ");
     }
@@ -365,5 +527,70 @@ mod tests {
         let long = "x".repeat(SEARCH_TEXT_MAX_CHARS + 10);
         let cleaned = normalized_search_text(&long).expect("non-empty");
         assert_eq!(cleaned.chars().count(), SEARCH_TEXT_MAX_CHARS);
+    }
+
+    fn word(s: &str) -> Term {
+        Term::Word(s.into())
+    }
+
+    #[test]
+    fn word_start_splits_words_phrases_and_exclusions() {
+        assert_eq!(
+            parse_word_start(r#"remov "short summary" -draft"#),
+            vec![
+                word("remov"),
+                Term::Phrase("short summary".into()),
+                Term::Exclude("draft".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn word_start_keeps_or_key_value_and_inner_hyphens_as_words() {
+        assert_eq!(
+            parse_word_start("leaf or ship in:hq sum-7"),
+            vec![
+                word("leaf"),
+                word("or"),
+                word("ship"),
+                word("in:hq"),
+                word("sum-7")
+            ]
+        );
+    }
+
+    #[test]
+    fn word_start_ignores_an_unclosed_quote_and_a_bare_minus() {
+        assert_eq!(
+            parse_word_start(r#""short summ"#),
+            vec![word("short"), word("summ")]
+        );
+        assert_eq!(parse_word_start("a - b"), vec![word("a"), word("b")]);
+        assert_eq!(parse_word_start(r#""" x"#), vec![word("x")]);
+    }
+
+    #[test]
+    fn word_start_caps_the_number_of_terms() {
+        let many = "w ".repeat(WORD_START_MAX_TERMS * 3);
+        assert_eq!(parse_word_start(&many).len(), WORD_START_MAX_TERMS);
+    }
+
+    #[test]
+    fn word_start_needs_one_term_that_is_not_an_exclusion() {
+        assert!(!has_positive_term(&parse_word_start("-draft -old")));
+        assert!(has_positive_term(&parse_word_start("summary -draft")));
+        assert!(has_positive_term(&parse_word_start(r#""leaf 1" -draft"#)));
+    }
+
+    #[test]
+    fn word_start_drops_pieces_with_no_letter_or_digit() {
+        // Else `-draft …` keeps an empty positive term and searches for
+        // everything without "draft".
+        assert_eq!(
+            parse_word_start(r#"-draft … "!" -?"#),
+            vec![Term::Exclude("draft".into())]
+        );
+        assert!(!has_positive_term(&parse_word_start("-draft …")));
+        assert_eq!(parse_word_start("remov, …"), vec![word("remov,")]);
     }
 }

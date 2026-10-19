@@ -1860,3 +1860,117 @@ async fn p_gated_persistent_kinds_have_storage_null_tsvector() {
 
     teardown(pool, &schema).await;
 }
+
+/// The Nostr-for-Business rule (SPEC §5.2): every typed word matches the start
+/// of a word, in any order; `"…"` is an exact phrase of whole words; `-word`
+/// leaves out anything with a word starting that way; whole-word hits rank
+/// first. Peek's search found nothing for "Remov" or "remov short" while the
+/// shared matcher on the device would have shown the file (2026-10-19).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn word_start_mode_matches_every_word_as_a_word_start() {
+    use buzz_search::SearchMode::WordStart;
+    use serde_json::json;
+    let (pool, schema) = setup().await;
+    let c = mk_community(&pool, "wordstart.example").await;
+
+    let remove = insert_tagged(
+        &pool,
+        c,
+        30851,
+        json!([
+            ["d", "r"],
+            ["title", "Remove Short summary from few places"]
+        ]),
+        "",
+        None,
+    )
+    .await;
+    let leaf_one = insert_tagged(
+        &pool,
+        c,
+        30842,
+        json!([["d", "l1"], ["title", "Leaf 1"]]),
+        "",
+        None,
+    )
+    .await;
+    let leaf_probe = insert_tagged(
+        &pool,
+        c,
+        30842,
+        json!([["d", "lp"], ["title", "Leaf probe 123830"]]),
+        "",
+        None,
+    )
+    .await;
+    let sum7 = insert_tagged(
+        &pool,
+        c,
+        30842,
+        json!([["d", "s7"], ["title", "sum7 202455"]]),
+        "",
+        None,
+    )
+    .await;
+    let message = rand_bytes32();
+    insert_event(
+        &pool,
+        c,
+        message,
+        rand_bytes32(),
+        9,
+        "the drafted summary is shorter now",
+        None,
+        1_700_000_000,
+    )
+    .await;
+
+    let find = |q: &'static str| {
+        let pool = pool.clone();
+        async move { search_ids(&pool, c, q, ChannelScope::Any, WordStart).await }
+    };
+
+    // Every word a prefix, in either order; a word inside another word is not a start.
+    assert_eq!(find("Remov").await, vec![remove]);
+    assert_eq!(find("remov short").await, vec![remove]);
+    assert_eq!(find("short remov").await, vec![remove]);
+    assert_eq!(find("sum7 20").await, vec![sum7]);
+    assert!(
+        find("emove").await.is_empty(),
+        "mid-word is not a word start"
+    );
+    assert!(find("zqxjvk").await.is_empty(), "nonsense control");
+    // Messages follow the same rule.
+    assert_eq!(find("draft short").await, vec![message]);
+
+    // Whole-word hits rank above word-start hits.
+    assert_eq!(find("Leaf 1").await, vec![leaf_one, leaf_probe]);
+
+    // Quotes: whole words, adjacent, in order.
+    assert_eq!(find(r#""short summary""#).await, vec![remove]);
+    assert!(find(r#""summary short""#).await.is_empty());
+    assert!(
+        find(r#""short summ""#).await.is_empty(),
+        "a phrase is whole words"
+    );
+    assert_eq!(find(r#""leaf 1""#).await, vec![leaf_one]);
+
+    // Minus leaves out anything with a word starting that way.
+    assert!(find("remov -short").await.is_empty());
+    assert_eq!(find("leaf -prob").await, vec![leaf_one]);
+    assert!(
+        find("-leaf").await.is_empty(),
+        "only exclusions finds nothing"
+    );
+
+    // `or`, `key:value` and stray punctuation are ordinary input, not operators.
+    assert!(
+        find("leaf or remov").await.is_empty(),
+        "or is a word, ANDed"
+    );
+    assert_eq!(find("remov, short!").await, vec![remove]);
+    assert!(find("title:remov").await.is_empty());
+
+    teardown(pool, &schema).await;
+}

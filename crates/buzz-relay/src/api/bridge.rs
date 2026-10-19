@@ -342,17 +342,6 @@ fn extract_feed_types(raw: &Value) -> Option<Vec<String>> {
     }
 }
 
-fn extract_search_mode(raw: &Value) -> buzz_search::SearchMode {
-    match raw
-        .get("search_mode")
-        .or_else(|| raw.get("searchMode"))
-        .and_then(Value::as_str)
-    {
-        Some("prefix") => buzz_search::SearchMode::Prefix,
-        _ => buzz_search::SearchMode::FullText,
-    }
-}
-
 fn extract_search_page(raw: &Value) -> u32 {
     raw.get("page")
         .or_else(|| raw.get("search_page"))
@@ -1857,7 +1846,9 @@ async fn handle_bridge_search(
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
     for (raw, filter) in raw_filters.iter().zip(filters) {
-        let search_mode = extract_search_mode(raw);
+        // One rule for every `search`, here and on a REQ (SPEC §5.2); a filter's
+        // `search_mode` from an older client is accepted and ignored.
+        let search_mode = buzz_search::SearchMode::WordStart;
         let search_page = extract_search_page(raw);
         let search_text = match &filter.search {
             Some(s) if !s.is_empty() => s.clone(),
@@ -2654,30 +2645,6 @@ mod tests {
             .unwrap();
         assert!(events.is_empty());
         assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn bridge_search_mode_extension_defaults_to_full_text() {
-        assert_eq!(
-            extract_search_mode(&serde_json::json!({ "search": "pro" })),
-            buzz_search::SearchMode::FullText
-        );
-        assert_eq!(
-            extract_search_mode(&serde_json::json!({ "search": "pro", "search_mode": "word" })),
-            buzz_search::SearchMode::FullText
-        );
-    }
-
-    #[test]
-    fn bridge_search_mode_extension_accepts_prefix_snake_or_camel_case() {
-        assert_eq!(
-            extract_search_mode(&serde_json::json!({ "search": "pro", "search_mode": "prefix" })),
-            buzz_search::SearchMode::Prefix
-        );
-        assert_eq!(
-            extract_search_mode(&serde_json::json!({ "search": "pro", "searchMode": "prefix" })),
-            buzz_search::SearchMode::Prefix
-        );
     }
 
     /// Attack 3 proof: two stateless relay pods sharing Redis must share one

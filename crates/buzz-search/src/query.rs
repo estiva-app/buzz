@@ -202,6 +202,8 @@ enum Term {
     Exclude(String),
     /// `"…"`: these whole words, next to each other, in this order.
     Phrase(String),
+    /// `-"…"`: leaves out anything with those whole words next to each other.
+    ExcludePhrase(String),
 }
 
 /// Whether a typed piece has a letter or a digit, so it names a word at all.
@@ -218,6 +220,21 @@ fn parse_word_start(text: &str) -> Vec<Term> {
     let mut rest = text;
     while !rest.is_empty() && terms.len() < WORD_START_MAX_TERMS {
         rest = rest.trim_start();
+        // `-"…"` leaves the phrase out. Until its quote closes it leaves out
+        // nothing, so a phrase being typed never turns into words to find.
+        if let Some(after) = rest.strip_prefix("-\"") {
+            match after.find('"') {
+                Some(end) => {
+                    let phrase = after[..end].trim();
+                    if has_word_char(phrase) {
+                        terms.push(Term::ExcludePhrase(phrase.to_string()));
+                    }
+                    rest = &after[end + 1..];
+                }
+                None => rest = "",
+            }
+            continue;
+        }
         if let Some(after) = rest.strip_prefix('"') {
             if let Some(end) = after.find('"') {
                 let phrase = after[..end].trim();
@@ -250,7 +267,9 @@ fn parse_word_start(text: &str) -> Vec<Term> {
 /// A query made only of exclusions would return everything else, so it
 /// returns nothing instead.
 fn has_positive_term(terms: &[Term]) -> bool {
-    terms.iter().any(|t| !matches!(t, Term::Exclude(_)))
+    terms
+        .iter()
+        .any(|t| !matches!(t, Term::Exclude(_) | Term::ExcludePhrase(_)))
 }
 
 /// Most lexemes one typed word becomes. `aa_ab_ac_…` would otherwise be a
@@ -290,6 +309,11 @@ fn push_word_start_tsquery(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]
                 qb.push("phraseto_tsquery('simple', ");
                 qb.push_bind(phrase.clone());
                 qb.push(")");
+            }
+            Term::ExcludePhrase(phrase) => {
+                qb.push("(!!phraseto_tsquery('simple', ");
+                qb.push_bind(phrase.clone());
+                qb.push("))");
             }
         }
     }
@@ -543,6 +567,25 @@ mod tests {
                 Term::Exclude("draft".into())
             ]
         );
+    }
+
+    #[test]
+    fn word_start_leaves_out_a_minus_phrase_and_only_once_it_is_closed() {
+        assert_eq!(
+            parse_word_start(r#"remov -"short summary" leaf"#),
+            vec![
+                word("remov"),
+                Term::ExcludePhrase("short summary".into()),
+                word("leaf")
+            ]
+        );
+        // Still being typed: nothing is left out yet, and its words are not asked for.
+        assert_eq!(
+            parse_word_start(r#"remov -"short summ"#),
+            vec![word("remov")]
+        );
+        assert!(!has_positive_term(&parse_word_start(r#"-"short summary""#)));
+        assert_eq!(parse_word_start(r#"remov -"…""#), vec![word("remov")]);
     }
 
     #[test]

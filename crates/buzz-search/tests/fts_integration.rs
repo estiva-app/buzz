@@ -1963,6 +1963,14 @@ async fn word_start_mode_matches_every_word_as_a_word_start() {
         find("-leaf").await.is_empty(),
         "only exclusions finds nothing"
     );
+    // A minus phrase leaves out those words next to each other, and nothing else.
+    assert!(find(r#"remov -"short summary""#).await.is_empty());
+    assert_eq!(find(r#"remov -"summary short""#).await, vec![remove]);
+    assert_eq!(find(r#"leaf -"leaf probe""#).await, vec![leaf_one]);
+    assert!(
+        find(r#"-"short summary""#).await.is_empty(),
+        "only an excluded phrase finds nothing"
+    );
 
     // `or`, `key:value` and stray punctuation are ordinary input, not operators.
     assert!(

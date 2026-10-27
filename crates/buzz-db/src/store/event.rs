@@ -157,9 +157,11 @@ fn push_read_state_exclusion(
             " AND NOT ({col_prefix}kind = 30078 AND {col_prefix}pubkey <> "
         ));
         qb.push_bind(viewer.clone());
-        qb.push(format!(
-            " AND {col_prefix}tags @> '[[\"t\",\"read-state\"]]'::jsonb)"
-        ));
+        // Positional, as `is_read_state_event` is: containment would also
+        // hide an app-data event whose `t` tag lists "read-state" second.
+        qb.push(" AND ");
+        push_exact_tag_match(qb, col_prefix, "t", &["read-state".to_string()]);
+        qb.push(")");
     }
 }
 

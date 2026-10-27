@@ -2150,22 +2150,6 @@ pub async fn inheriting_owner(
     Ok(row.map(|r| r.try_get("owner")).transpose()?)
 }
 
-/// Whether `agent_pubkey`'s proven owner is an active member of `channel_id`
-/// (see [`inheriting_owner`]). Inert for humans and for agents that never
-/// proved an owner.
-pub async fn is_owner_channel_member(
-    pool: &PgPool,
-    community_id: CommunityId,
-    channel_id: Uuid,
-    agent_pubkey: &[u8],
-) -> Result<bool> {
-    Ok(
-        inheriting_owner(pool, community_id, channel_id, agent_pubkey)
-            .await?
-            .is_some(),
-    )
-}
-
 impl Db {
     /// Verify the mixed-version channel-roster database fence end to end.
     #[datastore_span(name = "verify_channel_roster_fence", system = "postgresql")]
@@ -2499,20 +2483,6 @@ impl Db {
         agent_pubkey: &[u8],
     ) -> Result<Option<Vec<u8>>> {
         inheriting_owner(&self.pool, community_id, channel_id, agent_pubkey).await
-    }
-
-    /// Whether this pubkey's proven owner is an active member of the channel.
-    ///
-    /// See [`is_owner_channel_member`]. Inert unless the pubkey has an
-    /// `agent_owner_pubkey`, so it never widens access for a human.
-    #[datastore_span(name = "is_owner_channel_member", system = "postgresql")]
-    pub async fn is_owner_channel_member(
-        &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
-        agent_pubkey: &[u8],
-    ) -> Result<bool> {
-        is_owner_channel_member(&self.pool, community_id, channel_id, agent_pubkey).await
     }
 
     /// Get the active role of a pubkey in a channel.

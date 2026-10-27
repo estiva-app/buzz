@@ -40,6 +40,16 @@ async fn thread_window_signed_aux_requires_positional_target() {
             )
             .sign_with_keys(&f.keys)
             .unwrap();
+        if n == 3 {
+            // Fork: an edit names exactly one target (Estiva SPEC §6.8, PEE-38),
+            // so the two-`e` shape upstream stores is refused here.
+            let (status, body) = f
+                .post(&f.keys, "/events", serde_json::to_value(&edit).unwrap())
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.to_string().contains("exactly one target"), "{body}");
+            continue;
+        }
         ingest(&f, &edit).await;
         edits.push(edit);
     }
@@ -53,7 +63,7 @@ async fn thread_window_signed_aux_requires_positional_target() {
     // Both non-target shapes really were stored and remain reachable under B.
     let mut other_filter = filter;
     other_filter["#e"] = json!([b]);
-    assert_eq!(ids(&f.query(&other_filter).await, Some(40003)).len(), 3);
+    assert_eq!(ids(&f.query(&other_filter).await, Some(40003)).len(), 2);
 }
 
 #[tokio::test]

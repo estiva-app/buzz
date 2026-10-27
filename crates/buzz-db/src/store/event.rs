@@ -1007,17 +1007,30 @@ fn has_tag_values(q: &EventQuery) -> bool {
 
 /// AND one [`push_exact_tag_match`] per non-empty [`EventQuery::tag_values`]
 /// entry, so entries are ANDed and values within an entry are ORed.
+///
+/// A membership notice's `#t` is its channel type, matched by
+/// [`push_notice_visibility`] (an untagged notice counts as a legacy type),
+/// so the plain `#t` match here leaves notice rows to it, as
+/// `filters_match` does.
 fn push_tag_value_filters(
     qb: &mut QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
     tag_values: &[(String, Vec<String>)],
 ) {
+    use buzz_core::filter::{MEMBERSHIP_NOTICE_KINDS, NOTICE_CHANNEL_TYPE_TAG};
     for (name, values) in tag_values {
         if values.is_empty() {
             continue;
         }
         qb.push(" AND ");
-        push_exact_tag_match(qb, col_prefix, name, values);
+        if name == NOTICE_CHANNEL_TYPE_TAG {
+            let [added, removed] = MEMBERSHIP_NOTICE_KINDS;
+            qb.push(format!("({col_prefix}kind IN ({added}, {removed}) OR "));
+            push_exact_tag_match(qb, col_prefix, name, values);
+            qb.push(")");
+        } else {
+            push_exact_tag_match(qb, col_prefix, name, values);
+        }
     }
 }
 

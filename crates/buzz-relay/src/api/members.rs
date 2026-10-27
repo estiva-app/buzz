@@ -28,6 +28,10 @@
 //! bar `POST /api/invites` sets, and for the same reason: a roster is a list of
 //! who is in the building.
 
+// The handlers refuse with the admission's own `Response`, as
+// `nip_fi_http::admit_nip_fi_http` does; boxing it buys nothing.
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use axum::{

@@ -2701,8 +2701,8 @@ mod tests {
             serde_json::json!([39000, 1]),
             serde_json::json!([30023]),
         ] {
-            let mut pushed = filter_to_query_params(&filter(kinds.clone()), None, community)
-                .tag_values;
+            let mut pushed =
+                filter_to_query_params(&filter(kinds.clone()), None, community).tag_values;
             pushed.sort();
             assert_eq!(
                 pushed,

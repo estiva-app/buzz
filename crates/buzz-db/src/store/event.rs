@@ -82,7 +82,7 @@ pub struct EventQuery {
     /// Restrict results to events with any of these IDs (multi-id `IN` pushdown).
     pub ids: Option<Vec<Vec<u8>>>,
     /// Restrict results to events with an `e` tag referencing any of these event IDs (hex).
-    /// Matched positionally, with JSONB containment as the index prefilter.
+    /// Matched positionally, by one GIN-indexed jsonpath.
     pub e_tags: Option<Vec<String>>,
     /// Restrict artifact rows ([`ARTIFACT_KINDS`]) to those with a `d` tag
     /// matching any of these values, matched positionally. Their `d_tag`
@@ -91,7 +91,7 @@ pub struct EventQuery {
     pub d_tag_values: Option<Vec<String>>,
     /// Restrict results to events with an exact custom tag pair: a tag whose
     /// first element is the name and second the value, checked positionally
-    /// (JSONB containment is only the index prefilter) before SQL `LIMIT`.
+    /// by a GIN-indexed jsonpath before SQL `LIMIT`.
     pub custom_tag: Option<(String, String)>,
     /// Restrict results to events that, for every `(name, values)` entry,
     /// have a tag whose name is `name` and whose first value is one of
@@ -753,8 +753,8 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
         }
     }
 
-    // e-tag pushdown: exact positional match with a JSONB containment
-    // prefilter, tags @> ANY('[["e","<hex>"]]', ...). Served by idx_events_tags_gin
+    // e-tag pushdown: exact positional match, one jsonpath
+    // tags @? 'strict $[*] ? (@[0] == "e" && …)'. Served by idx_events_tags_gin
     // (GIN, jsonb_path_ops — migrations/0004): the channel-window aux closure
     // fans this out once per retained row, which made unindexed containment
     // the dominant scroll-back cost (~1.7s/page on staging).
@@ -944,29 +944,55 @@ async fn fetch_with_read_deadline(
 /// JSONB containment alone ignores element position and multiplicity:
 /// `[["t","t"]]` is contained in `["t","other"]`, and `[["e",id]]` in
 /// `["x","e",id]`. Over-matching before `LIMIT` lets a non-matching newer row
-/// take the slot, so containment stays only as the GIN-indexed prefilter
-/// (one array-bound test, so planner cost does not scale with `values`) and
-/// the positional check makes the predicate exact.
+/// take the slot, so the predicate is one `@?` jsonpath that checks positions
+/// [`exact_tag_jsonpath`]. The `tags` GIN index serves it as it serves `@>`,
+/// and it reads each row's tags once: `@> ANY(…)` plus a positional `EXISTS`
+/// re-read them per value, 290 ms against 40 ms for a 49-address kind:1851
+/// read on a copy of production (Estiva fork, fd9fd483).
 fn push_exact_tag_match(
     qb: &mut QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
     name: &str,
     values: &[String],
 ) {
-    let containments: Vec<serde_json::Value> = values
+    qb.push(format!("({col_prefix}tags @? "))
+        .push_bind(exact_tag_jsonpath(name, values))
+        .push("::jsonpath)");
+}
+
+/// `strict $[*] ? (@[0] == name && (@[1] == v1 || @[1] == v2 …))`: some tag
+/// has `name` first and one of `values` second. Strict, because lax mode
+/// unwraps each tag into its strings; `@?` turns a tag too short for `@[1]`
+/// into no match. Names and values are written as JSON strings, whose escapes
+/// are all valid jsonpath string escapes. No values matches nothing.
+fn exact_tag_jsonpath(name: &str, values: &[String]) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
+    let mut terms: Vec<String> = values
         .iter()
-        .map(|value| serde_json::json!([[name, value]]))
+        .map(|value| format!("@[1] == {}", quote(value)))
         .collect();
-    qb.push(format!("({col_prefix}tags @> ANY("))
-        .push_bind(containments)
-        .push(format!(
-            "::jsonb[]) AND EXISTS (SELECT 1 FROM jsonb_array_elements({col_prefix}tags) AS tag \
-             WHERE tag->>0 = "
-        ))
-        .push_bind(name.to_owned())
-        .push(" AND tag->>1 = ANY(")
-        .push_bind(values.to_vec())
-        .push(")))");
+    terms.sort_unstable();
+    terms.dedup();
+    format!(
+        "strict $[*] ? (@[0] == {} && {})",
+        quote(name),
+        any_of(&terms)
+    )
+}
+
+/// `(t1 || t2)`, with each side split in half again until one term is left.
+/// Postgres evaluates a flat `||` chain one stack level per value and runs
+/// out of stack at about 15,000 values, which fit in one REQ frame; balanced,
+/// the depth is log2 of the count.
+fn any_of(terms: &[String]) -> String {
+    match terms {
+        [] => "false".to_string(),
+        [term] => term.clone(),
+        _ => {
+            let (left, right) = terms.split_at(terms.len() / 2);
+            format!("({} || {})", any_of(left), any_of(right))
+        }
+    }
 }
 
 /// Whether `q` carries a [`EventQuery::tag_values`] match. Such a query runs
@@ -2952,13 +2978,44 @@ mod e_tag_filter_shape_tests {
         let sql = qb.sql().as_str().to_owned();
 
         assert!(sql.starts_with("WITH m AS MATERIALIZED (SELECT "));
-        assert_eq!(sql.matches("tags @> ANY(").count(), 1);
+        assert_eq!(sql.matches("tags @? ").count(), 1);
         assert!(!sql.contains(" OR "));
         let fence_end = sql.find(") SELECT * FROM m ").expect("fence closes");
-        assert!(sql.contains("::jsonb[])"));
+        assert!(sql.contains("::jsonpath)"));
         assert!(!sql[..fence_end].contains("ORDER BY"));
         assert!(!sql[..fence_end].contains("LIMIT"));
         assert!(sql[fence_end..].contains("ORDER BY created_at DESC, id ASC LIMIT "));
+    }
+
+    /// Positions are fixed, values are JSON-quoted, no values match nothing,
+    /// and many values nest as a balanced tree rather than a flat chain.
+    #[test]
+    fn exact_tag_jsonpath_is_positional_quoted_and_balanced() {
+        assert_eq!(
+            exact_tag_jsonpath("a", &["30850:k:x".into()]),
+            r#"strict $[*] ? (@[0] == "a" && @[1] == "30850:k:x")"#
+        );
+        assert_eq!(
+            exact_tag_jsonpath("t", &["b".into(), "a\"\\".into(), "b".into()]),
+            r#"strict $[*] ? (@[0] == "t" && (@[1] == "a\"\\" || @[1] == "b"))"#
+        );
+        assert_eq!(
+            exact_tag_jsonpath("e", &[]),
+            r#"strict $[*] ? (@[0] == "e" && false)"#
+        );
+        let many: Vec<String> = (0..1024).map(|i| format!("{i:04}")).collect();
+        let path = exact_tag_jsonpath("e", &many);
+        let mut depth = 0usize;
+        let mut deepest = 0usize;
+        for c in path.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                _ => {}
+            }
+            deepest = deepest.max(depth);
+        }
+        assert_eq!(deepest, 11, "1024 values nest 10 deep inside the filter");
     }
 
     #[test]
@@ -3089,7 +3146,7 @@ mod postgres_tests {
             query_events_on(&mut conn, &q).await.expect("label query");
             count_events_on(&mut conn, &q).await.expect("label count");
         }
-        assert_eq!(prepared_like(&mut conn, "%tags @> ANY(%").await, 0);
+        assert_eq!(prepared_like(&mut conn, "%tags @? %").await, 0);
 
         // Control: the same query without a tag match stays a cached statement,
         // so the check above can see one.

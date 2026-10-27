@@ -414,7 +414,16 @@ async fn insert_event_on(
     ))
 }
 
-/// Append `AND (tags @> '[[name, v1]]' OR tags @> '[[name, v2]]' …)`.
+/// Append a match on any of `values` for tag `name`.
+///
+/// One value is `AND tags @> '[[name, v]]'`. Several are one jsonpath,
+/// [`tag_values_jsonpath`], meaning exactly what `tags @> '[[name, v1]]' OR
+/// tags @> '[[name, v2]]' …` means. The OR made one index probe per value,
+/// each priced high, so from about 15 values Postgres preferred reading every
+/// row of the kind and testing each OR term against its tags, unpacking a
+/// large compressed `tags` once per term: a 49-value `kind:1851` `#a` read
+/// took 20 s on production. The jsonpath is one index scan whatever the
+/// count, and a row is tested once: 39 ms (Estiva d4b53510).
 ///
 /// Served by idx_events_tags_gin (GIN, jsonb_path_ops — migrations/0004).
 /// An empty `values` matches nothing; callers normally answer that before the
@@ -425,19 +434,35 @@ fn push_tag_containment(
     name: &str,
     values: &[String],
 ) {
-    if values.is_empty() {
-        qb.push(" AND FALSE");
-        return;
-    }
-    qb.push(" AND (");
-    for (i, value) in values.iter().enumerate() {
-        if i > 0 {
-            qb.push(" OR ");
+    match values {
+        [] => {
+            qb.push(" AND FALSE");
         }
-        qb.push(format!("{col_prefix}tags @> "));
-        qb.push_bind(serde_json::json!([[name, value]]));
+        [value] => {
+            qb.push(format!(" AND {col_prefix}tags @> "));
+            qb.push_bind(serde_json::json!([[name, value]]));
+        }
+        _ => {
+            qb.push(format!(" AND {col_prefix}tags @? "));
+            qb.push_bind(tag_values_jsonpath(name, values));
+            qb.push("::jsonpath");
+        }
     }
-    qb.push(")");
+}
+
+/// `strict $[*] ? (@[*] == name && (@[*] == v1 || @[*] == v2 …))`: some tag
+/// holds `name` and one of `values`, anywhere in it — what `@>` checks for
+/// one pair. Strict, because lax mode unwraps each tag into its strings and
+/// then matches nothing. Names and values are written as JSON strings, whose
+/// escapes are all valid jsonpath string escapes.
+fn tag_values_jsonpath(name: &str, values: &[String]) -> String {
+    let quote = |s: &str| serde_json::Value::from(s).to_string();
+    let any_value = values
+        .iter()
+        .map(|value| format!("@[*] == {}", quote(value)))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    format!("strict $[*] ? (@[*] == {} && ({any_value}))", quote(name))
 }
 
 /// Whether any tag constraint on `q` is an empty set, which matches nothing.
@@ -2213,6 +2238,141 @@ mod tests {
             .expect("query empty")
             .is_empty());
         assert_eq!(count_events(&pool, &none).await.expect("count empty"), 0);
+    }
+
+    /// d4b53510: a filter naming many values is one index probe per value. It
+    /// must answer exactly what the values asked one at a time would: only
+    /// this community, only the asked kind, no deleted rows, newest first and
+    /// cut at the limit — on the plain path and on the `#p` join, where every
+    /// column is `e.`-qualified.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn many_tag_values_match_exactly_what_each_value_matches() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let other_community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let other_channel = make_test_channel(&pool, *other_community.as_uuid(), None).await;
+        let base = 1_800_000_000;
+        let reader = Keys::generate();
+        // Values the jsonpath must quote: a quote, a backslash, control
+        // characters and non-ASCII.
+        let files: Vec<String> = (0..40)
+            .map(|i| match i {
+                0 => "30851:aaaa:say \"hi\"".to_string(),
+                1 => "30851:aaaa:back\\slash".to_string(),
+                2 => "30851:aaaa:tab\tand\nline".to_string(),
+                3 => "30851:aaaa:ünïcödé 🙂".to_string(),
+                _ => format!("30851:aaaa:file-{i}"),
+            })
+            .collect();
+
+        let change_of = |kind: u16, file: &str, at: u64| {
+            EventBuilder::new(Kind::Custom(kind), "change")
+                .tags([
+                    Tag::parse(["a", file]).expect("a tag"),
+                    Tag::parse(["p", &reader.public_key().to_hex()]).expect("p tag"),
+                ])
+                .custom_created_at(nostr::Timestamp::from(at))
+                .sign_with_keys(&Keys::generate())
+                .expect("sign change")
+        };
+        // One change on each of the 40 files, newest last.
+        let mut expected = Vec::new();
+        for (i, file) in files.iter().enumerate() {
+            let ev = change_of(1851, file, base + i as u64);
+            insert_event(&pool, community, &ev, Some(channel))
+                .await
+                .expect("insert change");
+            crate::insert_mentions(&pool, community, &ev, Some(channel))
+                .await
+                .expect("index p");
+            expected.push(ev.id);
+        }
+        // Controls: a file nobody asks for, another kind, another community,
+        // and a deleted change, each on an asked file but the first.
+        let unasked = change_of(1851, "30851:aaaa:not-asked", base + 100);
+        let other_kind = change_of(1111, &files[0], base + 101);
+        let elsewhere = change_of(1851, &files[0], base + 102);
+        let deleted = change_of(1851, &files[1], base + 103);
+        // The name and an asked value in two different tags: `@>` needs both
+        // in one tag, and so must the jsonpath.
+        let split_tags = EventBuilder::new(Kind::Custom(1851), "change")
+            .tags([
+                Tag::parse(["a", "30851:aaaa:not-asked"]).expect("a tag"),
+                Tag::parse(["x", &files[5]]).expect("x tag"),
+                Tag::parse(["p", &reader.public_key().to_hex()]).expect("p tag"),
+            ])
+            .custom_created_at(nostr::Timestamp::from(base + 104))
+            .sign_with_keys(&Keys::generate())
+            .expect("sign split-tags control");
+        for ev in [&unasked, &other_kind, &deleted, &split_tags] {
+            insert_event(&pool, community, ev, Some(channel))
+                .await
+                .expect("insert control");
+            crate::insert_mentions(&pool, community, ev, Some(channel))
+                .await
+                .expect("index control p");
+        }
+        insert_event(&pool, other_community, &elsewhere, Some(other_channel))
+            .await
+            .expect("insert in another community");
+        assert!(soft_delete_event(&pool, community, deleted.id.as_bytes())
+            .await
+            .expect("delete control"));
+
+        let changes = |limit: i64, p: bool| EventQuery {
+            kinds: Some(vec![1851]),
+            a_tags: Some(files.clone()),
+            p_tag_hex: p.then(|| reader.public_key().to_hex()),
+            limit: Some(limit),
+            ..EventQuery::for_community(community)
+        };
+        expected.reverse();
+        for p in [false, true] {
+            let all: Vec<_> = query_events(&pool, &changes(100, p))
+                .await
+                .expect("query many values")
+                .into_iter()
+                .map(|se| se.event.id)
+                .collect();
+            assert_eq!(all, expected, "p join: {p}");
+            let page: Vec<_> = query_events(&pool, &changes(5, p))
+                .await
+                .expect("query a page")
+                .into_iter()
+                .map(|se| se.event.id)
+                .collect();
+            assert_eq!(page, expected[..5], "p join: {p}");
+            assert_eq!(
+                count_events(&pool, &changes(100, p))
+                    .await
+                    .expect("count many values"),
+                40,
+                "p join: {p}"
+            );
+        }
+
+        // The same answer, value by value.
+        let mut one_by_one = Vec::new();
+        for file in &files {
+            let q = EventQuery {
+                a_tags: Some(vec![file.clone()]),
+                ..changes(100, false)
+            };
+            one_by_one.extend(
+                query_events(&pool, &q)
+                    .await
+                    .expect("query one value")
+                    .into_iter()
+                    .map(|se| se.event.id),
+            );
+        }
+        one_by_one.sort();
+        let mut sorted = expected.clone();
+        sorted.sort();
+        assert_eq!(one_by_one, sorted);
     }
 
     #[tokio::test]

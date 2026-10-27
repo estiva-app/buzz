@@ -854,28 +854,12 @@ pub async fn validate_admin_event(
                     || k == "unlisted"
             });
             if has_privileged_tag {
-                let members = state.db.get_members(tenant.community(), channel_id).await?;
-                let actor_member = members.iter().find(|m| m.pubkey == actor_bytes);
-                match actor_member {
-                    Some(m) if m.role == "owner" || m.role == "admin" => Ok(()),
-                    _ => {
-                        // Allow the owning human of any active owner-role agent in the
-                        // channel, even when the human is not a channel member —
-                        // diverges from kind:9001 intentionally.
-                        if actor_owns_any_owner_agent(
-                            state,
-                            tenant.community(),
-                            &members,
-                            &actor_bytes,
-                        )
-                        .await?
-                        {
-                            return Ok(());
-                        }
-                        Err(anyhow::anyhow!(
-                            "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted changes"
-                        ))
-                    }
+                if may_change_group_settings(tenant, state, channel_id, &actor_bytes).await? {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!(
+                        "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted changes"
+                    ))
                 }
             } else {
                 // topic/purpose: any member whose role may post (never a
@@ -964,6 +948,18 @@ pub async fn validate_admin_event(
             Ok(())
         }
         9008 => {
+            // Nobody deletes a whole DM, not its members and not a relay
+            // admin: each person leaves or hides it for themselves (Decided
+            // 2026-10-27, Estiva fd9fd483, answer 4).
+            if state
+                .db
+                .channel_type_of(tenant.community(), channel_id)
+                .await?
+                .as_deref()
+                == Some(buzz_core::channel::ChannelType::Dm.as_str())
+            {
+                return Err(anyhow::anyhow!("a DM is never deleted as a whole"));
+            }
             // DELETE_GROUP: the channel's owner, the owning human of the
             // channel's agent-owner, or a community owner/admin.
             let members = state.db.get_members(tenant.community(), channel_id).await?;
@@ -1385,9 +1381,32 @@ async fn emit_addressable_discovery_event(
     Ok(())
 }
 
+/// Whether `actor` may change a group's owner/admin settings (a kind:9002
+/// name, archive or visibility): an owner or admin of the group, or the
+/// owning human of an owner-role agent in it, even when that human is not a
+/// member (diverges from kind:9001 intentionally).
+async fn may_change_group_settings(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    let members = state.db.get_members(tenant.community(), channel_id).await?;
+    if members
+        .iter()
+        .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
+    {
+        return Ok(true);
+    }
+    actor_owns_any_owner_agent(state, tenant.community(), &members, actor).await
+}
+
 /// Refuse a `kind:1852` Folder command before it is stored when it names the
-/// Folder (renaming is a 9002 for owners and admins only) or targets a DM,
-/// which is never a Folder (Estiva fd9fd483, security review 4 and 5).
+/// Folder (renaming is a 9002 for owners and admins only), targets a group
+/// that is never a Folder (a DM, a workflow or system channel), or would start
+/// a group's listing without the group's owner or admin (Estiva fd9fd483,
+/// security review 4 and 5, answer 3). Once a listing exists, any member who
+/// may write in the group organises it.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/only-owners-and-admins-rename-or-archive-a-folder.md
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-folder-is-a-group-the-relay-lists.md
 pub(crate) async fn validate_folder_command(
@@ -1395,6 +1414,7 @@ pub(crate) async fn validate_folder_command(
     event: &Event,
     state: &Arc<AppState>,
 ) -> anyhow::Result<()> {
+    use buzz_core::channel::ChannelType;
     if event.tags.iter().any(|t| t.kind().to_string() == "name") {
         anyhow::bail!("a Folder command never carries a name");
     }
@@ -1404,8 +1424,21 @@ pub(crate) async fn validate_folder_command(
         .db
         .channel_type_of(tenant.community(), channel_id)
         .await?;
-    if channel_type.as_deref() == Some(buzz_core::channel::ChannelType::Dm.as_str()) {
-        anyhow::bail!("a DM is not a Folder");
+    match channel_type.as_deref() {
+        Some(t) if t == ChannelType::Stream.as_str() || t == ChannelType::Forum.as_str() => {}
+        Some(t) if t == ChannelType::Dm.as_str() => anyhow::bail!("a DM is not a Folder"),
+        Some(t) => anyhow::bail!("a {t} channel is not a Folder"),
+        None => anyhow::bail!("channel not found"),
+    }
+    let listed = !state
+        .db
+        .query_events(&folder_state_query(tenant, channel_id))
+        .await?
+        .is_empty();
+    if !listed
+        && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
+    {
+        anyhow::bail!("only the group's owners and admins start its Folder listing");
     }
     Ok(())
 }
@@ -1510,16 +1543,21 @@ async fn load_folder_state(
 ) -> Option<buzz_core::StoredEvent> {
     state
         .db
-        .query_events(&buzz_db::event::EventQuery {
-            kinds: Some(vec![KIND_FOLDER_STATE as i32]),
-            channel_id: None,
-            d_tags: Some(vec![channel_id.to_string()]),
-            limit: Some(1),
-            ..buzz_db::event::EventQuery::for_community(tenant.community())
-        })
+        .query_events(&folder_state_query(tenant, channel_id))
         .await
         .ok()
         .and_then(|events| events.into_iter().next())
+}
+
+/// The relay-signed `kind:30890` listing of `channel_id`, if any.
+fn folder_state_query(tenant: &TenantContext, channel_id: Uuid) -> buzz_db::event::EventQuery {
+    buzz_db::event::EventQuery {
+        kinds: Some(vec![KIND_FOLDER_STATE as i32]),
+        channel_id: None,
+        d_tags: Some(vec![channel_id.to_string()]),
+        limit: Some(1),
+        ..buzz_db::event::EventQuery::for_community(tenant.community())
+    }
 }
 
 fn folder_contents_of(stored: &buzz_core::StoredEvent) -> Vec<String> {

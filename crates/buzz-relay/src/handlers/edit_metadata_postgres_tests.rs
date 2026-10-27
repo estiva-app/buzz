@@ -443,6 +443,150 @@ async fn folder_command_refuses_a_name_and_a_dm() {
     );
 }
 
+/// Accepted, or the refusal's text.
+fn outcome(
+    result: Result<crate::handlers::ingest::IngestResult, crate::handlers::ingest::IngestError>,
+) -> (bool, String) {
+    match result {
+        Ok(crate::handlers::ingest::IngestResult {
+            accepted, message, ..
+        }) => (accepted, message),
+        Err(error) => (false, format!("{error:?}")),
+    }
+}
+
+/// Only a group's owners and admins start its Folder listing; once it exists,
+/// any member organises it. A workflow channel is never a Folder (Decided
+/// 2026-10-27, Estiva fd9fd483, answer 3). Mutations: drop the
+/// no-listing-yet check from `validate_folder_command` → RED (the member's
+/// first command is accepted); let every type through → RED (workflow).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn only_owners_and_admins_start_a_folder_listing() {
+    let state = state().await;
+    let tenant = community(&state, "folder-listing-starter").await;
+    let owner = Keys::generate();
+    let member = Keys::generate();
+    let group = create_channel(&state, &tenant, &owner, &[]).await;
+    let add = EventBuilder::new(Kind::Custom(9000), "")
+        .tags([
+            Tag::parse(["h", &group.to_string()]).unwrap(),
+            Tag::public_key(member.public_key()),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign 9000");
+    let (accepted, message) = outcome(ingest_event(&state, &tenant, add, http_auth(&owner)).await);
+    assert!(accepted, "{message}");
+    let command = |channel: Uuid, signer: &Keys, d: &str| {
+        EventBuilder::new(Kind::Custom(1852), "")
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).unwrap(),
+                Tag::parse(["op", "add"]).unwrap(),
+                Tag::parse(["a", &format!("30023:00:{d}")]).unwrap(),
+            ])
+            .sign_with_keys(signer)
+            .expect("sign 1852")
+    };
+
+    let (accepted, message) = outcome(
+        ingest_event(
+            &state,
+            &tenant,
+            command(group, &member, "a"),
+            http_auth(&member),
+        )
+        .await,
+    );
+    assert!(
+        !accepted && message.contains("only the group's owners and admins start"),
+        "a member does not start the listing: {message}"
+    );
+    let (accepted, message) = outcome(
+        ingest_event(
+            &state,
+            &tenant,
+            command(group, &owner, "b"),
+            http_auth(&owner),
+        )
+        .await,
+    );
+    assert!(accepted, "the owner starts it: {message}");
+    let (accepted, message) = outcome(
+        ingest_event(
+            &state,
+            &tenant,
+            command(group, &member, "c"),
+            http_auth(&member),
+        )
+        .await,
+    );
+    assert!(accepted, "a member organises it after: {message}");
+
+    let workflow = create_channel(&state, &tenant, &owner, &[]).await;
+    sqlx::query(
+        "UPDATE channels SET channel_type = 'workflow' WHERE community_id = $1 AND id = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(workflow)
+    .execute(state.db.pool())
+    .await
+    .expect("make it a workflow channel");
+    let (accepted, message) = outcome(
+        ingest_event(
+            &state,
+            &tenant,
+            command(workflow, &owner, "d"),
+            http_auth(&owner),
+        )
+        .await,
+    );
+    assert!(
+        !accepted && message.contains("a workflow channel is not a Folder"),
+        "{message}"
+    );
+}
+
+/// Nobody deletes a whole DM, its owner included; the same delete of an empty
+/// ordinary group by its owner is accepted, so the refusal is about the DM
+/// (Decided 2026-10-27, Estiva fd9fd483, answer 4). Mutation: drop the DM
+/// check from the 9008 arm → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_dm_is_never_deleted_as_a_whole() {
+    let state = state().await;
+    let tenant = community(&state, "dm-delete").await;
+    let owner = Keys::generate();
+    let delete = |channel: Uuid| {
+        EventBuilder::new(Kind::Custom(9008), "")
+            .tags([Tag::parse(["h", &channel.to_string()]).unwrap()])
+            .sign_with_keys(&owner)
+            .expect("sign 9008")
+    };
+
+    let dm = create_channel(&state, &tenant, &owner, &[]).await;
+    sqlx::query("UPDATE channels SET channel_type = 'dm' WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(dm)
+        .execute(state.db.pool())
+        .await
+        .expect("make it a DM");
+    let (accepted, message) =
+        outcome(ingest_event(&state, &tenant, delete(dm), http_auth(&owner)).await);
+    assert!(
+        !accepted && message.contains("a DM is never deleted as a whole"),
+        "{message}"
+    );
+    assert!(state.db.get_channel(tenant.community(), dm).await.is_ok());
+
+    let group = create_channel(&state, &tenant, &owner, &[]).await;
+    let (accepted, message) =
+        outcome(ingest_event(&state, &tenant, delete(group), http_auth(&owner)).await);
+    assert!(
+        accepted,
+        "an empty group is deletable by its owner: {message}"
+    );
+}
+
 #[cfg(feature = "guest-and-unlisted")]
 #[tokio::test]
 #[ignore = "requires Postgres"]

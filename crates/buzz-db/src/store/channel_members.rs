@@ -1073,7 +1073,37 @@ pub async fn remove_member(
     .await?;
 
     if result.rows_affected() == 0 {
-        return Err(DbError::MemberNotFound(channel_id));
+        // An agent that reaches the channel only through its owner has no row
+        // to mark. Record its removal anyway, so it stays out while the owner
+        // is in; adding it back clears the row like any re-add (Decided
+        // 2026-10-27, Estiva issue fd9fd483). Same predicate as
+        // `inheriting_owner`.
+        let sql = format!(
+            "INSERT INTO channel_members \
+                 (community_id, channel_id, pubkey, role, removed_at, removed_by) \
+             SELECT u.community_id, cm.channel_id, u.pubkey, 'member', NOW(), $4 \
+             FROM users u \
+             JOIN channel_members cm \
+               ON cm.community_id = u.community_id AND cm.pubkey = u.agent_owner_pubkey AND cm.removed_at IS NULL \
+             JOIN channels c \
+               ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
+             WHERE u.community_id = $1 AND u.pubkey = $3 AND cm.channel_id = $2 \
+               AND c.channel_type <> 'dm' \
+               AND {owner_is_relay_member} \
+             ON CONFLICT (community_id, channel_id, pubkey) DO NOTHING",
+            owner_is_relay_member = owner_is_relay_member_sql("u"),
+        );
+        // Built only from constants.
+        let recorded = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(pubkey)
+            .bind(actor_pubkey)
+            .execute(tx.conn())
+            .await?;
+        if recorded.rows_affected() == 0 {
+            return Err(DbError::MemberNotFound(channel_id));
+        }
     }
 
     tx.commit().await?;
@@ -1456,10 +1486,12 @@ pub async fn get_accessible_channel_ids(
           AND c.channel_type <> 'dm'
           AND {member_types}
           AND {owner_is_relay_member}
+          AND {agent_not_removed}
         "#,
         member_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
         open_types = crate::store::channel::legacy_channel_type_sql("channel_type"),
         owner_is_relay_member = owner_is_relay_member_sql("u"),
+        agent_not_removed = agent_not_removed_sql("u", "cm.channel_id"),
     );
     // Built only from the constant type list.
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1848,6 +1880,7 @@ pub async fn get_accessible_channels(
         LEFT JOIN users au
             ON au.community_id = c.community_id AND au.pubkey = $2
            AND {owner_is_relay_member}
+           AND {agent_not_removed}
         LEFT JOIN channel_members ocm
             ON c.community_id = ocm.community_id AND c.id = ocm.channel_id
            AND ocm.pubkey = au.agent_owner_pubkey AND ocm.removed_at IS NULL
@@ -1858,6 +1891,7 @@ pub async fn get_accessible_channels(
     "#,
         legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
         owner_is_relay_member = owner_is_relay_member_sql("au"),
+        agent_not_removed = agent_not_removed_sql("au", "c.id"),
     );
 
     let sql = if visibility_filter.is_some() {
@@ -2107,9 +2141,23 @@ fn owner_is_relay_member_sql(users_alias: &str) -> String {
     )
 }
 
+/// SQL predicate: the agent `{users_alias}.pubkey` has not been removed from
+/// `{channel_col}`. A removed row outlives the owner's membership, so an agent
+/// taken out of a Folder stays out while its owner is in, until it is added
+/// back (Decided 2026-10-27, Estiva issue fd9fd483).
+fn agent_not_removed_sql(users_alias: &str, channel_col: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM channel_members ar \
+          WHERE ar.community_id = {users_alias}.community_id \
+            AND ar.channel_id = {channel_col} \
+            AND ar.pubkey = {users_alias}.pubkey AND ar.removed_at IS NOT NULL)"
+    )
+}
+
 /// The proven owner through whom `agent_pubkey` inherits `channel_id`, or
 /// `None` when the pubkey has no owner, the owner is not an active member, the
-/// owner is no longer a relay member, or the channel is a DM.
+/// owner is no longer a relay member, the channel is a DM, or the agent was
+/// removed from the channel and not added back.
 ///
 /// The write half of PEEK-173, and the counterpart to the owner arm of
 /// [`get_accessible_channel_ids`] (same predicate). The caller judges the
@@ -2137,8 +2185,10 @@ pub async fn inheriting_owner(
            ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
          WHERE u.community_id = $1 AND u.pubkey = $3 AND cm.channel_id = $2 \
            AND c.channel_type <> 'dm' \
-           AND {owner_is_relay_member}",
+           AND {owner_is_relay_member} \
+           AND {agent_not_removed}",
         owner_is_relay_member = owner_is_relay_member_sql("u"),
+        agent_not_removed = agent_not_removed_sql("u", "cm.channel_id"),
     );
     // Built only from constants.
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))

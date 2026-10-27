@@ -7972,6 +7972,104 @@ mod postgres_tests {
         );
     }
 
+    /// Removing an agent from a Folder keeps it out even while its owner is
+    /// in, for reads and writes, until it is added back (Decided 2026-10-27,
+    /// Estiva fd9fd483, answer 1). The agent was never added itself, so the
+    /// removal has no row to mark. Mutations: drop the removed-row INSERT from
+    /// `remove_member` → RED (9001 refused, member not found); drop
+    /// `agent_not_removed_sql` from `get_accessible_channel_ids` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn removing_an_inheriting_agent_keeps_it_out_until_added_back() {
+        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        let state = ingest_state().await;
+        let (tenant, owner, agent) = owned_agent_fixture(&state, "agent-removed").await;
+        let admin = nostr::Keys::generate();
+        state
+            .db
+            .ensure_user(tenant.community(), admin.public_key().as_bytes())
+            .await
+            .expect("ensure admin");
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(owner.public_key().to_hex())
+        .execute(state.db.pool())
+        .await
+        .expect("owner is a relay member");
+        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let command = |kind: u16, target: nostr::PublicKey| {
+            EventBuilder::new(Kind::Custom(kind), "")
+                .tags([
+                    nostr::Tag::parse(["h", &folder.to_string()]).unwrap(),
+                    nostr::Tag::public_key(target),
+                ])
+                .sign_with_keys(&admin)
+                .expect("sign command")
+        };
+        let added = ingest_event(
+            &state,
+            &tenant,
+            command(9000, owner.public_key()),
+            http_auth(&admin),
+        )
+        .await
+        .expect("add owner");
+        assert!(added.accepted, "{:?}", added.message);
+        let agent_bytes = agent.public_key().to_bytes();
+        let community = tenant.community();
+        let reaches = || {
+            let state = state.clone();
+            async move {
+                let reads = state
+                    .get_accessible_channel_ids_cached(community, &agent_bytes)
+                    .await
+                    .expect("agent's Folders")
+                    .contains(&folder);
+                let writes = state
+                    .db
+                    .inheriting_owner(community, folder, &agent_bytes)
+                    .await
+                    .expect("inheriting owner")
+                    .is_some()
+                    || state
+                        .db
+                        .is_member(community, folder, &agent_bytes)
+                        .await
+                        .expect("is member");
+                (reads, writes)
+            }
+        };
+        assert_eq!(reaches().await, (true, true), "inherited before");
+
+        let removed = ingest_event(
+            &state,
+            &tenant,
+            command(9001, agent.public_key()),
+            http_auth(&admin),
+        )
+        .await
+        .expect("remove agent");
+        assert!(removed.accepted, "{:?}", removed.message);
+        assert_eq!(
+            reaches().await,
+            (false, false),
+            "the removed agent stays out while its owner is in"
+        );
+
+        let readded = ingest_event(
+            &state,
+            &tenant,
+            command(9000, agent.public_key()),
+            http_auth(&admin),
+        )
+        .await
+        .expect("re-add agent");
+        assert!(readded.accepted, "{:?}", readded.message);
+        assert_eq!(reaches().await, (true, true), "adding it back lets it in");
+    }
+
     /// HTTP routes that call `enforce_relay_membership` refuse a banned member
     /// with 403 `blocked:` even on an open relay, and admit once unbanned.
     /// Mutation: drop the ban step from `enforce_relay_membership` → RED.

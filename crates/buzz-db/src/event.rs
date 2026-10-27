@@ -455,14 +455,36 @@ fn push_tag_containment(
 /// one pair. Strict, because lax mode unwraps each tag into its strings and
 /// then matches nothing. Names and values are written as JSON strings, whose
 /// escapes are all valid jsonpath string escapes.
+///
+/// The `||`s are nested as a balanced tree: Postgres evaluates a flat chain
+/// recursively, one level per value, and runs out of stack at about 15,000
+/// values, which fit in one REQ frame. Balanced, the depth is log2 of the
+/// count.
 fn tag_values_jsonpath(name: &str, values: &[String]) -> String {
     let quote = |s: &str| serde_json::Value::from(s).to_string();
-    let any_value = values
+    let mut terms: Vec<String> = values
         .iter()
         .map(|value| format!("@[*] == {}", quote(value)))
-        .collect::<Vec<_>>()
-        .join(" || ");
-    format!("strict $[*] ? (@[*] == {} && ({any_value}))", quote(name))
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
+    format!(
+        "strict $[*] ? (@[*] == {} && {})",
+        quote(name),
+        any_of(&terms)
+    )
+}
+
+/// `(t1 || t2)`, with each side split in half again until one term is left.
+fn any_of(terms: &[String]) -> String {
+    match terms {
+        [] => "false".to_string(),
+        [term] => term.clone(),
+        _ => {
+            let (left, right) = terms.split_at(terms.len() / 2);
+            format!("({} || {})", any_of(left), any_of(right))
+        }
+    }
 }
 
 /// Whether any tag constraint on `q` is an empty set, which matches nothing.
@@ -2240,8 +2262,8 @@ mod tests {
         assert_eq!(count_events(&pool, &none).await.expect("count empty"), 0);
     }
 
-    /// d4b53510: a filter naming many values is one index probe per value. It
-    /// must answer exactly what the values asked one at a time would: only
+    /// d4b53510: a filter naming many values is one jsonpath, not one `@>`
+    /// per value. It must answer exactly what the values asked one at a time would: only
     /// this community, only the asked kind, no deleted rows, newest first and
     /// cut at the limit — on the plain path and on the `#p` join, where every
     /// column is `e.`-qualified.
@@ -2373,6 +2395,39 @@ mod tests {
         let mut sorted = expected.clone();
         sorted.sort();
         assert_eq!(one_by_one, sorted);
+    }
+
+    /// d4b53510: 20,000 values fit in one REQ frame. A flat chain of `||`
+    /// ran Postgres out of stack there; the balanced tree answers.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn twenty_thousand_tag_values_still_answer() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let files: Vec<String> = (0..20_000).map(|i| format!("f-{i}")).collect();
+        let ev = EventBuilder::new(Kind::Custom(1851), "change")
+            .tags([Tag::parse(["a", &files[19_999]]).expect("a tag")])
+            .sign_with_keys(&Keys::generate())
+            .expect("sign change");
+        insert_event(&pool, community, &ev, Some(channel))
+            .await
+            .expect("insert change");
+
+        let q = EventQuery {
+            kinds: Some(vec![1851]),
+            a_tags: Some(files),
+            ..EventQuery::for_community(community)
+        };
+        let found: Vec<_> = query_events(&pool, &q)
+            .await
+            .expect("query 20,000 values")
+            .into_iter()
+            .map(|se| se.event.id)
+            .collect();
+        assert_eq!(found, vec![ev.id]);
+        assert_eq!(count_events(&pool, &q).await.expect("count 20,000"), 1);
     }
 
     #[tokio::test]

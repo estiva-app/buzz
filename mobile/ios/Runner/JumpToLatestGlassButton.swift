@@ -89,13 +89,7 @@ final class JumpToLatestGlassButtonPlatformView: NSObject, FlutterPlatformView {
     }
     configuration.cornerStyle = .capsule
     configuration.baseForegroundColor = .label
-    configuration.image = UIImage(
-      systemName: "arrow.down",
-      withConfiguration: UIImage.SymbolConfiguration(
-        pointSize: 16,
-        weight: .semibold
-      )
-    )
+    configuration.image = NativeTabler.image("arrow.down", size: 16)
     button.configuration = configuration
     button.accessibilityLabel = "Jump to latest message"
     button.translatesAutoresizingMaskIntoConstraints = false
@@ -175,6 +169,8 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
   private let channel: FlutterMethodChannel
   private let button = NavigationGlassButton(type: .system)
   private let activityIndicator = UIActivityIndicatorView(style: .medium)
+  private let swatchView = UIView()
+  private var labelForegroundColor: UIColor?
   private var buttonLabel: String?
   private var buttonIconName = "chevron.backward"
   private var contentIcon = "back"
@@ -247,6 +243,20 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
       activityIndicator.widthAnchor.constraint(equalToConstant: 24),
       activityIndicator.heightAnchor.constraint(equalToConstant: 24),
     ])
+
+    swatchView.translatesAutoresizingMaskIntoConstraints = false
+    swatchView.isUserInteractionEnabled = false
+    swatchView.isHidden = true
+    swatchView.layer.cornerCurve = .continuous
+    button.addSubview(swatchView)
+    let swatchSize = max(0, controlSize - 8)
+    NSLayoutConstraint.activate([
+      swatchView.centerXAnchor.constraint(equalTo: button.centerXAnchor),
+      swatchView.centerYAnchor.constraint(equalTo: button.centerYAnchor),
+      swatchView.widthAnchor.constraint(equalToConstant: swatchSize),
+      swatchView.heightAnchor.constraint(equalToConstant: swatchSize),
+    ])
+    swatchView.layer.cornerRadius = swatchSize / 2
 
     applyAppearance(from: args)
     channel.setMethodCallHandler { [weak self] call, result in
@@ -342,11 +352,17 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
     let enabled = arguments?["enabled"] as? Bool ?? true
     let busy = arguments?["busy"] as? Bool ?? false
     let selected = arguments?["selected"] as? Bool ?? false
+    let swatchColorValue = (arguments?["swatchColor"] as? NSNumber)?.uint32Value
 
     containerView.overrideUserInterfaceStyle = interfaceStyle
     button.overrideUserInterfaceStyle = interfaceStyle
     button.isEnabled = enabled
     button.isSelected = selected
+    // Resolve label contrast explicitly on the first selected frame as well as
+    // later selections; UIKit may retain the initial glass title foreground.
+    labelForegroundColor = selected
+      ? (interfaceStyle == .dark ? .black : .white)
+      : foregroundColor
     isBusy = busy
     if selected {
       button.accessibilityTraits.insert(.selected)
@@ -360,6 +376,9 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
       button.tintColor = foregroundColor
       button.configuration?.baseForegroundColor = foregroundColor
       activityIndicator.color = foregroundColor
+    }
+    if let swatchColorValue {
+      swatchView.backgroundColor = Self.color(from: swatchColorValue)
     }
     if #unavailable(iOS 26.0) {
       button.configuration?.baseBackgroundColor = Self.fallbackBackgroundColor(
@@ -384,11 +403,18 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
     case "camera": buttonIconName = "camera"
     case "photoLibrary": buttonIconName = "photo.on.rectangle.angled"
     case "palette": buttonIconName = "paintpalette"
+    case "droplet": buttonIconName = "drop.fill"
     case "emoji": buttonIconName = "face.smiling"
     case "person": buttonIconName = "person"
     case "frame": buttonIconName = "rectangle.stack"
     case "rotateCamera": buttonIconName = "arrow.triangle.2.circlepath.camera"
     case "shutter": buttonIconName = "circle.fill"
+    case "sun": buttonIconName = "sun.max"
+    case "moon": buttonIconName = "moon"
+    case "more": buttonIconName = "ellipsis"
+    case "reply": buttonIconName = "arrowshape.turn.up.left"
+    case "systemAppearance": buttonIconName = "circle.lefthalf.filled"
+    case "colorSwatch": buttonIconName = "circle.fill"
     default: buttonIconName = "chevron.backward"
     }
     if buttonLabel != nil {
@@ -401,8 +427,11 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
       )
       button.configuration?.titleLineBreakMode = .byClipping
       button.configuration?.titleTextAttributesTransformer =
-        UIConfigurationTextAttributesTransformer { incoming in
+        UIConfigurationTextAttributesTransformer { [weak self] incoming in
           var outgoing = incoming
+          if let foreground = self?.labelForegroundColor {
+            outgoing.foregroundColor = foreground
+          }
           let preferred = UIFont.preferredFont(forTextStyle: .subheadline)
           outgoing.font = UIFont.systemFont(
             ofSize: preferred.pointSize,
@@ -423,14 +452,8 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
       )
       let pointSize: CGFloat = icon == "shutter"
         ? controlSize * Self.shutterIconRatio
-        : 17
-      buttonImage = UIImage(
-        systemName: buttonIconName,
-        withConfiguration: UIImage.SymbolConfiguration(
-          pointSize: pointSize,
-          weight: .semibold
-        )
-      )
+        : 24
+      buttonImage = NativeTabler.image(buttonIconName, size: pointSize)
     }
     updateDisplayedContent()
     button.setNeedsUpdateConfiguration()
@@ -457,10 +480,13 @@ final class NavigationGlassButtonPlatformView: NSObject, FlutterPlatformView {
     if isBusy {
       button.configuration?.title = nil
       button.configuration?.image = nil
+      swatchView.isHidden = true
       activityIndicator.startAnimating()
     } else {
-      button.configuration?.title = buttonLabel
-      button.configuration?.image = buttonLabel == nil ? buttonImage : nil
+      let displaysSwatch = contentIcon == "colorSwatch"
+      button.configuration?.title = displaysSwatch ? nil : buttonLabel
+      button.configuration?.image = displaysSwatch || buttonLabel != nil ? nil : buttonImage
+      swatchView.isHidden = !displaysSwatch
       activityIndicator.stopAnimating()
     }
   }

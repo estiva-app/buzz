@@ -12,16 +12,52 @@ void main() {
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
       '<text x="16" y="24" text-anchor="middle">🦝</text></svg>';
 
-  Widget subject(String? imageUrl, {Color? backgroundColor}) => ProviderScope(
+  Widget subject(
+    String? imageUrl, {
+    Color? backgroundColor,
+    bool isAgent = false,
+  }) => ProviderScope(
     child: MaterialApp(
       home: AvatarImage(
         imageUrl: imageUrl,
         radius: 16,
         backgroundColor: backgroundColor,
         fallback: const Text('R'),
+        isAgent: isAgent,
       ),
     ),
   );
+
+  testWidgets('only animated agent artwork shrinks inside its unchanged frame', (
+    tester,
+  ) async {
+    const poster = 'https://relay.example/poster.png';
+    final animated =
+        '$poster#buzz-anim=${Uri.encodeComponent('https://relay.example/animation.png')}';
+    const preset =
+        'https://dwwgwmfqqjotj.cloudfront.net/avatars/20260925T154625166Z/poster/pollies/pollies-10.png';
+    for (final url in [poster, animated, preset]) {
+      await tester.pumpWidget(subject(url, isAgent: true));
+      final clip = find.byType(ClipRRect);
+      final scale = find.descendant(of: clip, matching: find.byType(Transform));
+      if (url != poster) {
+        expect(scale, findsOneWidget);
+        expect(tester.widget<Transform>(scale).transform.entry(0, 0), 0.85);
+        final content = find.byType(AvatarImageContent);
+        expect(tester.getSize(content), tester.getSize(clip));
+      } else {
+        expect(scale, findsNothing);
+      }
+    }
+  });
+
+  testWidgets('clips agents to a 30 percent squircle', (tester) async {
+    await tester.pumpWidget(subject(null, isAgent: true));
+
+    expect(find.byType(CircleAvatar), findsNothing);
+    final clip = tester.widget<ClipRRect>(find.byType(ClipRRect));
+    expect(clip.borderRadius, BorderRadius.circular(9.6));
+  });
 
   testWidgets('renders raccoon percent-encoded SVG data avatar', (
     tester,

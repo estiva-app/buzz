@@ -33,11 +33,12 @@ use std::sync::Arc;
 use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    response::Json,
+    response::{IntoResponse, Json, Response},
 };
 use buzz_core::TenantContext;
 use serde_json::{json, Value};
 
+use crate::nip_fi_http::admit_nip_fi_http_on_state;
 use crate::state::AppState;
 
 use super::{api_error, bridge, internal_error};
@@ -52,42 +53,57 @@ async fn authorize_member_read(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     path: &str,
-) -> Result<TenantContext, (StatusCode, Json<Value>)> {
-    let raw_host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-        })?;
+) -> Result<TenantContext, Response> {
+    let Some(tenant) = crate::nip_fi_shadow::bind_tenant(state, headers).await else {
+        return Err(refuse(api_error(
+            StatusCode::NOT_FOUND,
+            "relay: no community is configured for this host",
+        )));
+    };
 
     let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
-    let (pubkey, event_id_bytes) =
-        bridge::verify_bridge_auth(headers, "GET", &url, None, state.config.require_auth_token)?;
+    // NIP-98 extraction runs inside upstream's NIP-FI admission, as on every
+    // other NIP-98 route; the proven pubkey comes only from its result.
+    let admission = admit_nip_fi_http_on_state(
+        state,
+        headers,
+        bridge::make_nip98_closure_for_admission(
+            headers.clone(),
+            "GET",
+            url,
+            None,
+            state.config.require_auth_token,
+            false,
+        ),
+    )
+    .await?;
+    let pubkey = *admission.proven_pubkey();
+    let (event_id_bytes, _signed_created_at) = admission.into_extra();
     // A NIP-98 auth event is single-use. Without this, a roster read captured
     // once could be replayed indefinitely by anyone who saw the header.
-    bridge::check_nip98_replay(state, &tenant, event_id_bytes).await?;
+    bridge::check_nip98_replay(state, &tenant, event_id_bytes)
+        .await
+        .map_err(refuse)?;
 
     let sender_hex = pubkey.to_hex();
     let member = state
         .db
         .get_relay_member(tenant.community(), &sender_hex)
         .await
-        .map_err(|e| internal_error(&format!("member read role lookup: {e}")))?;
+        .map_err(|e| refuse(internal_error(&format!("member read role lookup: {e}"))))?;
     let role = member.map(|m| m.role).unwrap_or_default();
     if role != "owner" && role != "admin" {
-        return Err(api_error(
+        return Err(refuse(api_error(
             StatusCode::FORBIDDEN,
             "only relay owners and admins can read membership",
-        ));
+        )));
     }
 
     Ok(tenant)
+}
+
+fn refuse(error: (StatusCode, Json<Value>)) -> Response {
+    error.into_response()
 }
 
 /// `GET /api/members/{pubkey}` — is this pubkey admitted, and as what?
@@ -100,13 +116,13 @@ pub async fn get_member(
     State(state): State<Arc<AppState>>,
     Path(pubkey): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, Response> {
     let normalised = pubkey.trim().to_ascii_lowercase();
     if normalised.len() != 64 || !normalised.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(api_error(
+        return Err(refuse(api_error(
             StatusCode::BAD_REQUEST,
             "pubkey must be 64 lowercase hex characters",
-        ));
+        )));
     }
 
     let tenant =
@@ -116,7 +132,7 @@ pub async fn get_member(
         .db
         .get_relay_member(tenant.community(), &normalised)
         .await
-        .map_err(|e| internal_error(&format!("member lookup: {e}")))?;
+        .map_err(|e| refuse(internal_error(&format!("member lookup: {e}"))))?;
 
     Ok(Json(match member {
         Some(m) => json!({
@@ -138,14 +154,14 @@ pub async fn get_member(
 pub async fn list_members(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+) -> Result<Json<Value>, Response> {
     let tenant = authorize_member_read(&state, &headers, "/api/members").await?;
 
     let members = state
         .db
         .list_relay_members(tenant.community())
         .await
-        .map_err(|e| internal_error(&format!("member list: {e}")))?;
+        .map_err(|e| refuse(internal_error(&format!("member list: {e}"))))?;
 
     let rows: Vec<Value> = members
         .into_iter()
@@ -304,23 +320,25 @@ mod tests {
             .await
             .expect("bind community");
 
-        state
+        let _ = state
             .db
             .add_relay_member(
                 community.community(),
                 &admin.public_key().to_hex(),
                 "admin",
                 None,
+                &state.relay_keypair,
             )
             .await
             .expect("seed admin");
-        state
+        let _ = state
             .db
             .add_relay_member(
                 community.community(),
                 &member.public_key().to_hex(),
                 "member",
                 None,
+                &state.relay_keypair,
             )
             .await
             .expect("seed member");
@@ -368,13 +386,14 @@ mod tests {
             .await
             .expect("bind community");
         for (keys, role) in [(&admin, "admin"), (&member, "member")] {
-            state
+            let _ = state
                 .db
                 .add_relay_member(
                     community.community(),
                     &keys.public_key().to_hex(),
                     role,
                     None,
+                    &state.relay_keypair,
                 )
                 .await
                 .expect("seed");
@@ -401,13 +420,14 @@ mod tests {
         let community = crate::tenant::bind_community(&state.db, &host)
             .await
             .expect("bind community");
-        state
+        let _ = state
             .db
             .add_relay_member(
                 community.community(),
                 &member.public_key().to_hex(),
                 "member",
                 None,
+                &state.relay_keypair,
             )
             .await
             .expect("seed member");

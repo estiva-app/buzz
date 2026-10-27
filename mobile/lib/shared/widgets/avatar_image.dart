@@ -1,15 +1,20 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
+import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../animated_avatar.dart';
 import '../emoji/emoji_avatar.dart';
 import '../emoji/native_emoji_glyph.dart';
 import '../relay/relay.dart';
 
-/// A circular avatar that supports both remote URLs and inline image data.
+part 'avatar_image_native.dart';
+
+/// An avatar that supports both remote URLs and inline image data.
 ///
 /// Flutter's [NetworkImage] only loads network URLs, while desktop browsers also
 /// accept `data:image/*` sources directly. Agent emoji avatars are inline SVGs,
@@ -19,6 +24,7 @@ class AvatarImage extends StatelessWidget {
   final double radius;
   final Color? backgroundColor;
   final Widget fallback;
+  final bool isAgent;
 
   const AvatarImage({
     super.key,
@@ -26,33 +32,46 @@ class AvatarImage extends StatelessWidget {
     required this.radius,
     required this.fallback,
     this.backgroundColor,
+    this.isAgent = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final animatedAvatar = parseAnimatedAvatarUrl(imageUrl);
-    return CircleAvatar(
-      radius: radius,
-      // Animated avatar posters carry their own backdrop disc; preserve their
-      // transparent surroundings on static/list surfaces, matching desktop.
-      backgroundColor: animatedAvatar == null
-          ? backgroundColor
-          : Colors.transparent,
-      child: ClipOval(
-        child: SizedBox.square(
-          dimension: radius * 2,
-          child: AvatarImageContent(
-            imageUrl: animatedAvatar?.posterUrl ?? imageUrl,
-            fallback: fallback,
-          ),
-        ),
+    final color = animatedAvatar == null ? backgroundColor : Colors.transparent;
+    final content = SizedBox.square(
+      dimension: radius * 2,
+      child: AvatarImageContent(
+        imageUrl: animatedAvatar?.posterUrl ?? imageUrl,
+        fallback: fallback,
+      ),
+    );
+    if (!isAgent) {
+      return CircleAvatar(
+        radius: radius,
+        backgroundColor: color,
+        child: ClipOval(child: content),
+      );
+    }
+
+    final borderRadius = BorderRadius.circular(radius * 0.6);
+    return DecoratedBox(
+      decoration: BoxDecoration(color: color, borderRadius: borderRadius),
+      child: ClipRRect(
+        borderRadius: borderRadius,
+        child: !usesInsetAgentArtwork(imageUrl)
+            ? content
+            : Transform.scale(
+                scale: animatedAvatarArtworkScale,
+                child: content,
+              ),
       ),
     );
   }
 }
 
 /// Image content for avatar surfaces whose shape is supplied by their parent.
-class AvatarImageContent extends StatefulWidget {
+class AvatarImageContent extends ConsumerStatefulWidget {
   final String? imageUrl;
   final Widget fallback;
   final BoxFit fit;
@@ -65,10 +84,10 @@ class AvatarImageContent extends StatefulWidget {
   });
 
   @override
-  State<AvatarImageContent> createState() => _AvatarImageContentState();
+  ConsumerState<AvatarImageContent> createState() => _AvatarImageContentState();
 }
 
-class _AvatarImageContentState extends State<AvatarImageContent> {
+class _AvatarImageContentState extends ConsumerState<AvatarImageContent> {
   late _AvatarSource? _source = _AvatarSource.parse(widget.imageUrl);
 
   @override
@@ -105,10 +124,9 @@ class _AvatarImageContentState extends State<AvatarImageContent> {
         placeholderBuilder: (_) => centeredFallback,
         errorBuilder: (_, _, _) => centeredFallback,
       ),
-      _RasterDataAvatarSource(:final bytes) => Image.memory(
-        bytes,
-        fit: widget.fit,
-        errorBuilder: (_, _, _) => centeredFallback,
+      _RasterDataAvatarSource(:final bytes) => _rasterImage(
+        bytes: bytes,
+        fallback: centeredFallback,
       ),
       _NetworkAvatarSource(:final url) => MediaImage(
         url: url,
@@ -117,6 +135,14 @@ class _AvatarImageContentState extends State<AvatarImageContent> {
       ),
       null => centeredFallback,
     };
+  }
+
+  Widget _rasterImage({required Uint8List bytes, required Widget fallback}) {
+    return Image.memory(
+      bytes,
+      fit: widget.fit,
+      errorBuilder: (_, _, _) => fallback,
+    );
   }
 }
 

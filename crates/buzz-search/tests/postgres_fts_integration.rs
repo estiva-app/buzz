@@ -2106,8 +2106,8 @@ async fn profile_names(
         .collect()
 }
 
-/// Profile name search keeps the NIP-50 prefix rule (whole words in any
-/// order, last word a prefix) but only `name` and `display_name` count. An
+/// Profile name search keeps our word-start rule (every typed word starts a
+/// word, in any order) but only `name` and `display_name` count. An
 /// equal name ranks first, then a name prefix, then a later word prefix, then
 /// other matches; ties stay newest first.
 #[tokio::test]
@@ -2184,7 +2184,9 @@ async fn profile_names_match_name_words_only() {
     assert_eq!(profile_names(&pool, c, "wes", 2, 4).await, all[4..]);
     assert!(profile_names(&pool, c, "wes", 3, 4).await.is_empty());
 
-    // Word order does not matter; completed words must be whole words.
+    // Word order does not matter, and every typed word is a word start, not
+    // only the last (Estiva: our search rule, fd9fd483; upstream's Prefix mode
+    // wanted "jo" whole and found nothing for "jo wes").
     assert_eq!(
         profile_names(&pool, c, "johnson wes", 1, 100).await,
         vec![split, full]
@@ -2193,6 +2195,11 @@ async fn profile_names_match_name_words_only() {
         profile_names(&pool, c, "wes  jo", 1, 100).await,
         vec![full, split]
     );
+    let mut jo_wes = profile_names(&pool, c, "jo wes", 1, 100).await;
+    jo_wes.sort();
+    let mut both = vec![split, full];
+    both.sort();
+    assert_eq!(jo_wes, both);
     assert!(profile_names(&pool, c, "estie", 1, 100).await.is_empty());
     assert!(profile_names(&pool, c, "bestie", 1, 100).await.is_empty());
     assert!(profile_names(&pool, c, "example", 1, 100).await.is_empty());

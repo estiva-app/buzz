@@ -2744,6 +2744,16 @@ async fn ingest_event_inner(
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
 
+    // Estiva: upstream's artifacts (NIP-AR) would be a second file model, so
+    // the relay refuses them until a project adopts them by turning on the
+    // `artifacts` feature (Miky, 2026-10-27, fd9fd483). Their removals (45011)
+    // are relay-only above, so with no revision accepted none is ever written.
+    if !cfg!(feature = "artifacts") && kind_u32 == buzz_core::kind::KIND_ARTIFACT {
+        return Err(IngestError::Rejected(
+            "restricted: artifacts are not accepted on this relay".into(),
+        ));
+    }
+
     // Share the event with the verify task via Arc instead of deep-cloning it
     // (tags + up to 256 KB of content). spawn_blocking only needs 'static, not
     // ownership; once it completes its Arc is dropped, so try_unwrap returns
@@ -3230,6 +3240,11 @@ async fn ingest_event_inner(
     } else {
         if crate::handlers::side_effects::is_admin_kind(kind_u32) {
             crate::handlers::side_effects::validate_admin_event(tenant, kind_u32, &event, state)
+                .await
+                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        }
+        if kind_u32 == buzz_core::kind::KIND_FOLDER_COMMAND {
+            crate::handlers::side_effects::validate_folder_command(tenant, &event, state)
                 .await
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         }
@@ -7827,6 +7842,70 @@ mod postgres_tests {
         enforce_write_restriction(&state, &tenant, KIND_REACTION, &agent.public_key())
             .await
             .expect("unbanning the owner restores the agent");
+    }
+
+    /// An agent that reaches a private Folder through its owner loses it the
+    /// moment the owner is removed, on the cached path reads use, not up to
+    /// 10 s later when the agent's cache entry expires (Estiva fd9fd483,
+    /// security review 3). Mutation: drop `revoke_owned_agents_channel_access`
+    /// from the 9001 removal → RED (the agent's stale list still has the Folder).
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn removing_the_owner_drops_the_agents_cached_folder_at_once() {
+        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        let state = ingest_state().await;
+        let (tenant, owner, agent) = owned_agent_fixture(&state, "owner-removed").await;
+        let admin = nostr::Keys::generate();
+        state
+            .db
+            .ensure_user(tenant.community(), admin.public_key().as_bytes())
+            .await
+            .expect("ensure admin");
+        // An agent inherits only through an owner who is still a relay member.
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(owner.public_key().to_hex())
+        .execute(state.db.pool())
+        .await
+        .expect("owner is a relay member");
+        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let command = |kind: u16| {
+            EventBuilder::new(Kind::Custom(kind), "")
+                .tags([
+                    nostr::Tag::parse(["h", &folder.to_string()]).unwrap(),
+                    nostr::Tag::public_key(owner.public_key()),
+                ])
+                .sign_with_keys(&admin)
+                .expect("sign command")
+        };
+        let added = ingest_event(&state, &tenant, command(9000), http_auth(&admin))
+            .await
+            .expect("add owner");
+        assert!(added.accepted, "{:?}", added.message);
+        let agent_bytes = agent.public_key().to_bytes();
+        let reachable = state
+            .get_accessible_channel_ids_cached(tenant.community(), &agent_bytes)
+            .await
+            .expect("agent's Folders");
+        assert!(
+            reachable.contains(&folder),
+            "the agent reaches the Folder through its owner"
+        );
+
+        let removed = ingest_event(&state, &tenant, command(9001), http_auth(&admin))
+            .await
+            .expect("remove owner");
+        assert!(removed.accepted, "{:?}", removed.message);
+        let reachable = state
+            .get_accessible_channel_ids_cached(tenant.community(), &agent_bytes)
+            .await
+            .expect("agent's Folders");
+        assert!(
+            !reachable.contains(&folder),
+            "the agent lost the Folder with its owner"
+        );
     }
 
     /// HTTP routes that call `enforce_relay_membership` refuse a banned member

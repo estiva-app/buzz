@@ -1,4 +1,7 @@
 // Exercises the production HTTP router and ingest gates for artifacts.
+// Estiva: the tests that write artifacts run only with the `artifacts` feature;
+// without it the relay refuses them (fd9fd483), which the first test checks.
+#![cfg_attr(not(feature = "artifacts"), allow(dead_code))]
 use super::postgres_tests::bridge_handler_test_state;
 use super::*;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
@@ -140,6 +143,34 @@ impl Fixture {
     }
 }
 
+/// Until a project adopts artifacts the relay refuses a client's revision
+/// through the production `/events` path, while a kind:9 in the same Folder
+/// from the same person is accepted (so the refusal is about the kind).
+#[cfg(not(feature = "artifacts"))]
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifacts_are_refused_until_adopted() {
+    let f = Fixture::new().await;
+    let (status, body) = f
+        .try_publish(&f.revision(Uuid::new_v4(), "create", None))
+        .await;
+    assert_ne!(body["accepted"], true, "{status}: {body}");
+    assert!(
+        body.to_string()
+            .contains("artifacts are not accepted on this relay"),
+        "{status}: {body}"
+    );
+    let message = EventBuilder::new(Kind::Custom(9), "hello")
+        .tags([Tag::parse(["h", &f.home.to_string()]).unwrap()])
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    f.publish(&message).await;
+    let (_, stored) = f
+        .request("/query", json!([{"kinds":[45010],"#h":[f.home]}]))
+        .await;
+    assert_eq!(stored, json!([]), "{stored}");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn project_filter_survives_artifact_query_hook() {
@@ -214,6 +245,7 @@ async fn count_honors_buzz_channel_filter() {
     }
 }
 
+#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn unsupported_predicates_fail_explicitly() {
@@ -239,6 +271,7 @@ async fn unsupported_predicates_fail_explicitly() {
     }
 }
 
+#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
@@ -335,6 +368,7 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
     assert_eq!(body[0]["id"], edit.id.to_hex());
 }
 
+#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn writes_use_channel_gates_for_home_and_move_source() {
@@ -407,6 +441,7 @@ fn resign(event: &Event, key: &Keys, extra: &[[&str; 2]], created_at: u64) -> Ev
         .unwrap()
 }
 
+#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_p_reads_find_mentioned_artifacts() {
@@ -430,6 +465,7 @@ async fn generic_p_reads_find_mentioned_artifacts() {
     assert_eq!(body["count"], 1, "{body}");
 }
 
+#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_d_lookup_matches_before_limit() {

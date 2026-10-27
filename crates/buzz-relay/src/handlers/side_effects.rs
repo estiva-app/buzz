@@ -159,7 +159,51 @@ pub(crate) async fn apply_kick_live_side_effects(
             return Err(e.into());
         }
     }
+    // After the fence is committed, so its connection is back in the pool.
+    revoke_owned_agents_channel_access(tenant, state, channel_id, target_pubkey).await;
     Ok(())
+}
+
+/// An agent reaches a Folder through its owner, so when the owner leaves or is
+/// removed, each of their agents that is not itself a member loses the Folder
+/// at once too: its cached access is dropped on every pod (the owner's own
+/// drop leaves the agent's accessible-channels entry for up to 10 s), and its
+/// live subscriptions to the Folder are closed (Estiva fd9fd483, security
+/// review 3).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/someone-you-remove-loses-access-at-once.md
+async fn revoke_owned_agents_channel_access(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    owner: &[u8],
+) {
+    let agents = match state
+        .db
+        .list_agents_for_owner(tenant.community(), owner)
+        .await
+    {
+        Ok(agents) => agents,
+        Err(e) => {
+            // Without the list, drop every cached access list in the
+            // community: each is re-derived from the database on next use.
+            error!(channel = %channel_id, error = %e, "owned-agent lookup failed on removal");
+            state.invalidate_all_accessible_channels(tenant);
+            return;
+        }
+    };
+    for agent in agents {
+        state.invalidate_membership(tenant, channel_id, &agent);
+        // A failed check closes the subscriptions anyway: a direct member's
+        // client re-subscribes and is let back in.
+        let direct_member = state
+            .db
+            .is_member(tenant.community(), channel_id, &agent)
+            .await
+            .unwrap_or(false);
+        if !direct_member {
+            evict_live_channel_subscriptions(tenant, state, channel_id, &agent).await;
+        }
+    }
 }
 
 async fn evict_live_channel_subscriptions(
@@ -693,7 +737,9 @@ pub async fn validate_admin_event(
                 let name = t.kind().to_string();
                 if name == "archived" || name == "unlisted" {
                     match t.content() {
-                        Some("true") | Some("false") => {}
+                        Some("true") | Some("false") => {
+                            refuse_unshaped_folder_setting(&name, t.content())?
+                        }
                         Some(v) => {
                             return Err(anyhow::anyhow!(
                                 "invalid {name} value: {v} (must be \"true\" or \"false\")"
@@ -745,7 +791,9 @@ pub async fn validate_admin_event(
             for t in event.tags.iter() {
                 if t.kind().to_string() == "join_role" {
                     match t.content() {
-                        Some(v) if v.parse::<buzz_db::channel::ChannelJoinRole>().is_ok() => {}
+                        Some(v) if v.parse::<buzz_db::channel::ChannelJoinRole>().is_ok() => {
+                            refuse_unshaped_folder_setting("join_role", Some(v))?
+                        }
                         Some(v) => {
                             return Err(anyhow::anyhow!(
                                 "invalid join_role value: {v} (must be \"member\" or \"guest\")"
@@ -1334,6 +1382,31 @@ async fn emit_addressable_discovery_event(
     Ok(())
 }
 
+/// Refuse a `kind:1852` Folder command before it is stored when it names the
+/// Folder (renaming is a 9002 for owners and admins only) or targets a DM,
+/// which is never a Folder (Estiva fd9fd483, security review 4 and 5).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/only-owners-and-admins-rename-or-archive-a-folder.md
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-folder-is-a-group-the-relay-lists.md
+pub(crate) async fn validate_folder_command(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+) -> anyhow::Result<()> {
+    if event.tags.iter().any(|t| t.kind().to_string() == "name") {
+        anyhow::bail!("a Folder command never carries a name");
+    }
+    let channel_id =
+        extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
+    let channel_type = state
+        .db
+        .channel_type_of(tenant.community(), channel_id)
+        .await?;
+    if channel_type.as_deref() == Some(buzz_core::channel::ChannelType::Dm.as_str()) {
+        anyhow::bail!("a DM is not a Folder");
+    }
+    Ok(())
+}
+
 /// Apply a `kind:1852` Folder command and emit the new `kind:30890` state.
 ///
 /// RFC 0.4 §4.1: clients send commands, the relay validates authorization at
@@ -1403,10 +1476,9 @@ async fn handle_folder_command(
         }
     };
 
-    // A name is optional and sticky: a command that does not mention it must
-    // not blank the folder's name as a side effect of moving a file.
-    let name =
-        extract_tag_value(event, "name").or_else(|| existing.as_ref().and_then(folder_name_of));
+    // A command never names the Folder (`validate_folder_command`), so the
+    // state keeps the name it has: moving a file must not blank it.
+    let name = existing.as_ref().and_then(folder_name_of);
 
     emit_folder_state(tenant, state, channel_id, &next, name.as_deref()).await?;
     info!(channel = %channel_id, op = %op, contents = next.len(), "folder command processed");
@@ -2207,6 +2279,7 @@ async fn handle_remove_user(
     state.invalidate_membership(tenant, channel_id, &target_pubkey);
     evict_live_channel_subscriptions(tenant, state, channel_id, &target_pubkey).await;
     disable_departed_member_workflows(tenant, state, channel_id, &target_pubkey).await;
+    revoke_owned_agents_channel_access(tenant, state, channel_id, &target_pubkey).await;
 
     let actor_hex = hex::encode(&actor_bytes);
     let target_hex = hex::encode(&target_pubkey);
@@ -2514,7 +2587,26 @@ pub(crate) fn create_unlisted_from_tags(event: &Event) -> anyhow::Result<bool> {
             None => anyhow::bail!("unlisted tag must have a value"),
         };
     }
+    refuse_unshaped_folder_setting("unlisted", unlisted.then_some("true"))?;
     Ok(unlisted)
+}
+
+/// Estiva: a Folder that looks private and isn't (`unlisted`), or one whose
+/// joiners only read (`join_role` guest), waits for Folder access to be shaped
+/// in its own project, so the relay refuses both unless the
+/// `guest-and-unlisted` feature is on (Miky, 2026-10-27, fd9fd483). Turning
+/// either off (`unlisted` false, `join_role` member) stays accepted.
+pub(crate) fn refuse_unshaped_folder_setting(tag: &str, value: Option<&str>) -> anyhow::Result<()> {
+    if cfg!(feature = "guest-and-unlisted") {
+        return Ok(());
+    }
+    match (tag, value) {
+        ("unlisted", Some("true")) => anyhow::bail!("unlisted is not accepted on this relay"),
+        ("join_role", Some("guest")) => {
+            anyhow::bail!("join_role guest is not accepted on this relay")
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn handle_delete_event_side_effect(
@@ -2970,6 +3062,7 @@ async fn handle_leave_request(
     state.invalidate_membership(tenant, channel_id, &actor_bytes);
     evict_live_channel_subscriptions(tenant, state, channel_id, &actor_bytes).await;
     disable_departed_member_workflows(tenant, state, channel_id, &actor_bytes).await;
+    revoke_owned_agents_channel_access(tenant, state, channel_id, &actor_bytes).await;
 
     let actor_hex = hex::encode(&actor_bytes);
     emit_system_message(

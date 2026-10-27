@@ -37,7 +37,10 @@ pub struct RelayInfo {
     /// Opt-in, host-bound private accessory API; separate from legacy NIP-RS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_v1: Option<BuzzV1Descriptor>,
-    /// NIP-AR artifact query transport and enforced resource limits.
+    /// NIP-AR artifact query transport and enforced resource limits. Left out
+    /// unless the `artifacts` feature is on: until a project adopts them the
+    /// relay refuses artifacts, so it does not advertise them.
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub artifacts: serde_json::Value,
     /// Relay operator's public key (hex), if published.
     pub pubkey: Option<String>,
@@ -283,20 +286,24 @@ impl RelayInfo {
             icon: icon.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             read_state_snapshot: None,
             buzz_v1: None,
-            artifacts: serde_json::json!({
-                "version": 1, "revision_kind": 45010, "removal_kind": 45011,
-                "query": "/query", "count": "/count",
-                "modes": ["current", "history"],
-                "websocket_query_extensions": false,
-                "max_tags": buzz_core::artifact::MAX_TAGS,
-                "max_tag_name_bytes": buzz_core::artifact::MAX_TAG_NAME_BYTES,
-                "max_tag_value_bytes": buzz_core::artifact::MAX_TAG_VALUE_BYTES,
-                "max_tag_bytes": buzz_core::artifact::MAX_TAG_BYTES,
-                "max_predicates": buzz_core::artifact::MAX_PREDICATES,
-                "max_values": buzz_core::artifact::MAX_QUERY_VALUES,
-                "max_page_size": buzz_core::artifact::MAX_PAGE_SIZE,
-                "max_offset": buzz_core::artifact::MAX_OFFSET, "max_filters": 1, "query_timeout_ms": 2000
-            }),
+            artifacts: if cfg!(feature = "artifacts") {
+                serde_json::json!({
+                    "version": 1, "revision_kind": 45010, "removal_kind": 45011,
+                    "query": "/query", "count": "/count",
+                    "modes": ["current", "history"],
+                    "websocket_query_extensions": false,
+                    "max_tags": buzz_core::artifact::MAX_TAGS,
+                    "max_tag_name_bytes": buzz_core::artifact::MAX_TAG_NAME_BYTES,
+                    "max_tag_value_bytes": buzz_core::artifact::MAX_TAG_VALUE_BYTES,
+                    "max_tag_bytes": buzz_core::artifact::MAX_TAG_BYTES,
+                    "max_predicates": buzz_core::artifact::MAX_PREDICATES,
+                    "max_values": buzz_core::artifact::MAX_QUERY_VALUES,
+                    "max_page_size": buzz_core::artifact::MAX_PAGE_SIZE,
+                    "max_offset": buzz_core::artifact::MAX_OFFSET, "max_filters": 1, "query_timeout_ms": 2000
+                })
+            } else {
+                serde_json::Value::Null
+            },
             pubkey: None,
             contact: None,
             supported_nips,
@@ -601,6 +608,24 @@ mod tests {
             None,
         );
         assert_eq!(info.software, "https://github.com/block/buzz");
+    }
+
+    /// The relay refuses artifacts until a project adopts them (fd9fd483), so
+    /// it must not advertise them to clients either.
+    #[cfg(not(feature = "artifacts"))]
+    #[test]
+    fn artifacts_are_not_advertised() {
+        let info = RelayInfo::build(
+            None,
+            None,
+            RelayCapabilityFlags::default(),
+            DEFAULT_MAX_FRAME_BYTES,
+            None,
+            None,
+            None,
+        );
+        let json = serde_json::to_value(&info).expect("serialize");
+        assert!(json.get("artifacts").is_none(), "{json}");
     }
 
     #[test]

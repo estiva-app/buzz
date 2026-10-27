@@ -555,12 +555,14 @@ pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 
 /// Find current kind:0 profiles whose `name` or `display_name` matches `q`.
 ///
-/// Matching is the NIP-50 [`SearchMode::Prefix`] rule (every completed query
-/// word must equal a word, the last may be a prefix, in any order), applied to
-/// the two name fields only. Other profile fields, such as `picture` data URLs,
-/// `about` and `nip05`, cannot satisfy a word. The result set is therefore the
-/// prefix-mode kind:0 result set minus profiles that match only outside their
-/// names; the existing `search_tsv` index stays the access path.
+/// Matching is the [`SearchMode::WordStart`] rule every other search on this
+/// relay uses (every typed word matches the start of a word, in any order),
+/// applied to the two name fields only (Estiva: upstream used
+/// [`SearchMode::Prefix`]; Miky, 2026-10-27, fd9fd483). Other profile fields,
+/// such as `picture` data URLs, `about` and `nip05`, cannot satisfy a word. The
+/// result set is therefore the word-start kind:0 result set minus profiles that
+/// match only outside their names; the existing `search_tsv` index stays the
+/// access path.
 ///
 /// Order: a name equal to the query, then a name that starts with it, then a
 /// name with a word that starts with it, then any other match. The query and
@@ -609,7 +611,8 @@ pub async fn search_profile_names(
         ") AS tier \
          FROM events e CROSS JOIN LATERAL (SELECT ",
     );
-    push_tsquery(&mut qb, SearchMode::Prefix, &search_text);
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-matches-every-word-as-a-word-start.md
+    push_tsquery(&mut qb, SearchMode::WordStart, &search_text);
     qb.push(" AS query, ");
     qb.push(TIER_TEXT[0]);
     qb.push_bind(search_text.clone());

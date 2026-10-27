@@ -1225,6 +1225,7 @@ async fn system_channels_are_found_by_type_or_creator() {
 /// or ignore it in `NamedOnlyChannels::from_readable` → RED (the sibling of a
 /// filter that names it finds it). The branch that loads it only when named
 /// is covered in buzz-db (`an_unlisted_system_channel_is_read_only_by_name`).
+#[cfg(feature = "guest-and-unlisted")]
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn unlisted_system_channels_are_found_only_by_name() {

@@ -306,6 +306,144 @@ async fn resent_archive_and_unarchive_are_duplicates() {
 /// other settings: it is stored, and it is announced by one
 /// `join_role_changed` system message. Mutation: drop the `join_role` arm
 /// from the edit → RED (the event changes nothing).
+/// Until Folder access is shaped (fd9fd483) the owner cannot make a Folder
+/// guest-only or unlisted, by edit or at create, and nothing is stored; turning
+/// either off stays accepted, so the refusal is about the value. Mutation: drop
+/// `refuse_unshaped_folder_setting` from the 9002 validation or from
+/// `create_unlisted_from_tags` → RED.
+#[cfg(not(feature = "guest-and-unlisted"))]
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn guest_and_unlisted_are_refused_until_shaped() {
+    let state = state().await;
+    let tenant = community(&state, "edit-refuse-guest-unlisted").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let notices_before = count_kind(&state, &tenant, channel_id, 40099).await;
+
+    for (tags, refused) in [
+        (
+            &[&["join_role", "guest"][..]][..],
+            "join_role guest is not accepted",
+        ),
+        (&[&["unlisted", "true"][..]][..], "unlisted is not accepted"),
+    ] {
+        let error = edit_channel(&state, &tenant, &owner, channel_id, tags)
+            .await
+            .expect_err("refused");
+        assert!(error.contains(refused), "{error}");
+    }
+    let after = state
+        .db
+        .get_channel(tenant.community(), channel_id)
+        .await
+        .expect("channel");
+    assert_eq!(
+        (after.join_role.as_str(), after.unlisted),
+        ("member", false)
+    );
+    assert_eq!(
+        count_kind(&state, &tenant, channel_id, 40099).await,
+        notices_before,
+        "a refused edit announces nothing"
+    );
+    edit_channel(
+        &state,
+        &tenant,
+        &owner,
+        channel_id,
+        &[&["join_role", "member"], &["unlisted", "false"]],
+    )
+    .await
+    .expect("turning both off is accepted");
+
+    let unlisted_id = Uuid::new_v4();
+    let create = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &unlisted_id.to_string()]).unwrap(),
+            Tag::parse(["name", "born-unlisted"]).unwrap(),
+            Tag::parse(["unlisted", "true"]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .expect("sign 9007");
+    let created = match ingest_event(&state, &tenant, create, http_auth(&owner)).await {
+        Ok(result) => format!("accepted={} {}", result.accepted, result.message),
+        Err(error) => format!("{error:?}"),
+    };
+    assert!(created.contains("unlisted is not accepted"), "{created}");
+    assert!(state
+        .db
+        .get_channel(tenant.community(), unlisted_id)
+        .await
+        .is_err());
+}
+
+/// A kind:1852 Folder command never renames the Folder and never turns a DM
+/// into one; both are refused before storage. The same command without a name
+/// in an ordinary channel is accepted, so the refusal is about the name and
+/// the DM (Estiva fd9fd483, security review 4 and 5). Mutation: drop
+/// `validate_folder_command` from ingest → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn folder_command_refuses_a_name_and_a_dm() {
+    let state = state().await;
+    let tenant = community(&state, "folder-command-refusals").await;
+    let owner = Keys::generate();
+    let folder = create_channel(&state, &tenant, &owner, &[]).await;
+    let command = |channel: Uuid, extra: &[&str]| {
+        let mut tags = vec![
+            Tag::parse(["h", &channel.to_string()]).unwrap(),
+            Tag::parse(["op", "add"]).unwrap(),
+            Tag::parse(["a", "30023:00:doc"]).unwrap(),
+        ];
+        if !extra.is_empty() {
+            tags.push(Tag::parse(extra.iter().copied()).unwrap());
+        }
+        EventBuilder::new(Kind::Custom(1852), "")
+            .tags(tags)
+            .sign_with_keys(&owner)
+            .expect("sign 1852")
+    };
+    let outcome = |result: Result<_, _>| match result {
+        Ok(crate::handlers::ingest::IngestResult {
+            accepted, message, ..
+        }) => (accepted, message),
+        Err(error) => (false, format!("{error:?}")),
+    };
+
+    let (accepted, message) = outcome(
+        ingest_event(
+            &state,
+            &tenant,
+            command(folder, &["name", "Renamed"]),
+            http_auth(&owner),
+        )
+        .await,
+    );
+    assert!(
+        !accepted && message.contains("never carries a name"),
+        "{message}"
+    );
+    let (accepted, message) =
+        outcome(ingest_event(&state, &tenant, command(folder, &[]), http_auth(&owner)).await);
+    assert!(accepted, "{message}");
+
+    let dm = create_channel(&state, &tenant, &owner, &[]).await;
+    sqlx::query("UPDATE channels SET channel_type = 'dm' WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(dm)
+        .execute(state.db.pool())
+        .await
+        .expect("make it a DM");
+    let (accepted, message) =
+        outcome(ingest_event(&state, &tenant, command(dm, &[]), http_auth(&owner)).await);
+    assert!(
+        !accepted && message.contains("a DM is not a Folder"),
+        "{message}"
+    );
+}
+
+#[cfg(feature = "guest-and-unlisted")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn join_role_edit_is_applied_and_announced() {

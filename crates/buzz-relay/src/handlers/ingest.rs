@@ -7908,6 +7908,70 @@ mod postgres_tests {
         );
     }
 
+    /// The same, when the owner leaves the workspace rather than the Folder:
+    /// the agent keeps its own seat and can reconnect at once, so its cached
+    /// list must not still hold the Folder (fd9fd483, security re-review 1).
+    /// Mutation: drop the accessible-channels drop from
+    /// `disconnect_owned_agents` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn removing_the_owner_from_the_workspace_drops_the_agents_cached_folder() {
+        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        let state = ingest_state().await;
+        let (tenant, owner, agent) = owned_agent_fixture(&state, "owner-left").await;
+        let admin = nostr::Keys::generate();
+        state
+            .db
+            .ensure_user(tenant.community(), admin.public_key().as_bytes())
+            .await
+            .expect("ensure admin");
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(owner.public_key().to_hex())
+        .execute(state.db.pool())
+        .await
+        .expect("owner is a relay member");
+        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let add = EventBuilder::new(Kind::Custom(9000), "")
+            .tags([
+                nostr::Tag::parse(["h", &folder.to_string()]).unwrap(),
+                nostr::Tag::public_key(owner.public_key()),
+            ])
+            .sign_with_keys(&admin)
+            .expect("sign add");
+        let added = ingest_event(&state, &tenant, add, http_auth(&admin))
+            .await
+            .expect("add owner");
+        assert!(added.accepted, "{:?}", added.message);
+        let agent_bytes = agent.public_key().to_bytes();
+        let reachable = state
+            .get_accessible_channel_ids_cached(tenant.community(), &agent_bytes)
+            .await
+            .expect("agent's Folders");
+        assert!(reachable.contains(&folder), "inherited before the removal");
+
+        sqlx::query("DELETE FROM relay_members WHERE community_id = $1 AND pubkey = $2")
+            .bind(tenant.community().as_uuid())
+            .bind(owner.public_key().to_hex())
+            .execute(state.db.pool())
+            .await
+            .expect("remove owner from the workspace");
+        state
+            .revoke_live_access(&tenant, &owner.public_key().to_bytes(), "", "removed")
+            .await
+            .expect("revoke");
+        let reachable = state
+            .get_accessible_channel_ids_cached(tenant.community(), &agent_bytes)
+            .await
+            .expect("agent's Folders");
+        assert!(
+            !reachable.contains(&folder),
+            "the agent lost the Folder when its owner left the workspace"
+        );
+    }
+
     /// HTTP routes that call `enforce_relay_membership` refuse a banned member
     /// with 403 `blocked:` even on an open relay, and admit once unbanned.
     /// Mutation: drop the ban step from `enforce_relay_membership` → RED.

@@ -1672,15 +1672,10 @@ mod external_infra {
             StatusCode::FORBIDDEN
         );
         assert_eq!(f.set(&agent, "main", Some(&tag)).await.0, StatusCode::OK);
-        // Optional credential does not take direct authority away.
-        let absent_owner = Keys::generate();
-        let own_tag =
-            buzz_sdk::nip_oa::compute_auth_tag(&absent_owner, &f.owner.public_key(), "").unwrap();
-        assert_eq!(
-            f.set(&f.owner, "legacy", Some(&own_tag)).await.0,
-            StatusCode::OK
-        );
         // A human can administer a repository announced by their managed agent.
+        // Estiva fork (buzz#8): this leg runs before the `own_tag` one because
+        // an admitted caller records the owner its attestation proves, first
+        // write wins — `own_tag` would otherwise make `absent_owner` the owner.
         f.state
             .db
             .set_agent_owner(
@@ -1691,6 +1686,15 @@ mod external_infra {
             .await
             .unwrap();
         assert_eq!(f.set(&f.member, "main", None).await.0, StatusCode::OK);
+        // Optional credential does not take direct authority away, even one
+        // naming an owner other than the recorded one.
+        let absent_owner = Keys::generate();
+        let own_tag =
+            buzz_sdk::nip_oa::compute_auth_tag(&absent_owner, &f.owner.public_key(), "").unwrap();
+        assert_eq!(
+            f.set(&f.owner, "legacy", Some(&own_tag)).await.0,
+            StatusCode::OK
+        );
         f.state
             .db
             .add_member(

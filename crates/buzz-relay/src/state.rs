@@ -1975,6 +1975,13 @@ impl AppState {
         event_id: &str,
         reason: &str,
     ) -> Result<usize, String> {
+        // Estiva fork: an agent keeps its own seat when its owner goes, and its
+        // cached Folder list still holds the ones it reached through them for
+        // up to 10 s. Drop every list in the community, on every pod, before
+        // the agent can reconnect — removals are rare, and a failed lookup
+        // must not leave the lists either.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/someone-you-remove-loses-access-at-once.md
+        self.invalidate_all_accessible_channels(tenant);
         let agents = self
             .db
             .list_agents_for_owner(tenant.community(), owner)

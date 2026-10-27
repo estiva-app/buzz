@@ -156,6 +156,9 @@ pub(crate) async fn apply_kick_live_side_effects(
                 "Failed to disable departed member's workflows; \
                  kick live effects returning error so caller can retry"
             );
+            // The removal is committed: the agents lose the Folder now, not
+            // only once a retry gets past the workflows.
+            revoke_owned_agents_channel_access(tenant, state, channel_id, target_pubkey).await;
             return Err(e.into());
         }
     }

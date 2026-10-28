@@ -58,12 +58,9 @@ async fn authorize_member_read(
     headers: &HeaderMap,
     path: &str,
 ) -> Result<TenantContext, Response> {
-    let Some(tenant) = crate::nip_fi_shadow::bind_tenant(state, headers).await else {
-        return Err(refuse(api_error(
-            StatusCode::NOT_FOUND,
-            "relay: no community is configured for this host",
-        )));
-    };
+    let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
+        .await
+        .map_err(|rejection| rejection.api_response(super::no_community))?;
 
     let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
     // NIP-98 extraction runs inside upstream's NIP-FI admission, as on every

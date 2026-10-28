@@ -26,6 +26,18 @@ pub(crate) fn api_error(status: StatusCode, msg: &str) -> (StatusCode, Json<serd
     (status, Json(serde_json::json!({ "error": msg })))
 }
 
+/// The unknown-host answer of the JSON doors, kept byte for byte: only a host
+/// that maps to no community gets it (a failed lookup answers busy or 500, see
+/// [`crate::tenant::HostRejection`]).
+pub(crate) fn no_community() -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    api_error(
+        StatusCode::NOT_FOUND,
+        "relay: no community is configured for this host",
+    )
+    .into_response()
+}
+
 pub(crate) fn internal_error(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     tracing::error!("Internal error: {msg}");
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")

@@ -738,15 +738,14 @@ async fn nip11_or_ws_handler(
     // upgrades skip the tenant lookup; the `Ok(ws)` backstop runs below.
     let tenant = match crate::tenant::bind_community(&state.db, raw_host).await {
         Ok(ctx) => ctx,
-        Err(_) => {
-            // Generic rejection: do not distinguish "unmapped" from "lookup
-            // error", and never echo the host, so an unauthenticated caller
-            // cannot probe which communities exist on this deployment.
-            return (
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-                .into_response();
+        Err(error) => {
+            // Never echo the host, so an unauthenticated caller cannot probe
+            // which communities exist. A lookup that could not reach the
+            // database fails before the host is known, so it answers busy (503)
+            // without revealing anything; only an unmapped host gets the 404.
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+            return crate::tenant::HostRejection::of(&error)
+                .text_response("relay: no community is configured for this host");
         }
     };
     // The tenant lookup awaited since the community resolved; a snapshot
@@ -2255,30 +2254,56 @@ mod tests {
             .status()
     }
 
+    /// Whether this is the host lookup's busy answer (503 + `Retry-After`).
+    /// Unit tests run without Postgres, so a request the NIP-FI gate lets
+    /// through stops at the lookup with it; a gate 503 carries no
+    /// `Retry-After`.
+    fn lookup_busy(resp: &axum::response::Response) -> bool {
+        let retry_after = crate::tenant::RELAY_BUSY_RETRY_AFTER_SECS.to_string();
+        resp.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && resp.headers().get(axum::http::header::RETRY_AFTER)
+                == Some(&axum::http::HeaderValue::from_str(&retry_after).expect("digits"))
+    }
+
+    /// Whether the NIP-FI gate refused the request (401, 403 or a gate 503).
+    fn gate_denied(resp: &axum::response::Response) -> bool {
+        matches!(resp.status().as_u16(), 401 | 403 | 503) && !lookup_busy(resp)
+    }
+
     /// Off mode reads no identity header: an upgrade with no header and one
-    /// with a malformed header get the same status, outside {401, 403, 503}.
-    /// This proves the NIP-FI gate is bypassed, not that the upgrade succeeds:
-    /// without a database the request can stop later (e.g. tenant lookup 404).
+    /// with a malformed header get the same status, and neither is a gate
+    /// denial. This proves the NIP-FI gate is bypassed, not that the upgrade
+    /// succeeds: without a database the request stops later, at the tenant
+    /// lookup's busy answer.
     async fn assert_off_mode_ignores_header(path: &str, malformed: bool) {
-        let absent = nip_fi_gate_status(nip_fi_off_state().await, path, None, None).await;
-        let status = if malformed {
-            nip_fi_gate_status(
-                nip_fi_off_state().await,
-                path,
-                Some("Nostr-Federated-Identity"),
-                Some("Basic not-a-bearer-token"),
+        let absent = nip_fi_gate_response(nip_fi_off_state().await, path, None, None).await;
+        let header = if malformed {
+            Some(
+                nip_fi_gate_response(
+                    nip_fi_off_state().await,
+                    path,
+                    Some("Nostr-Federated-Identity"),
+                    Some("Basic not-a-bearer-token"),
+                )
+                .await,
             )
-            .await
         } else {
-            absent
+            None
         };
-        for s in [absent, status] {
+        for resp in std::iter::once(&absent).chain(header.as_ref()) {
             assert!(
-                !matches!(s.as_u16(), 401 | 403 | 503),
-                "Off mode must not gate {path} (malformed={malformed}); got {s}"
+                !gate_denied(resp),
+                "Off mode must not gate {path} (malformed={malformed}); got {}",
+                resp.status()
             );
         }
-        assert_eq!(status, absent, "Off mode must ignore the header on {path}");
+        if let Some(header) = header {
+            assert_eq!(
+                header.status(),
+                absent.status(),
+                "Off mode must ignore the header on {path}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2388,12 +2413,12 @@ mod tests {
     //      text/html bypasses it → the 401/503 test below returns 101 → panics.
 
     /// Drive a plain (non-WS) GET request through the built router. Returns
-    /// the HTTP status and, for NIP-11 responses, validates the JSON content.
-    async fn nip_fi_non_upgrade_status(
+    /// the full response.
+    async fn nip_fi_non_upgrade_response(
         state: Arc<AppState>,
         path: &str,
         accept: Option<&str>,
-    ) -> axum::http::StatusCode {
+    ) -> axum::response::Response {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
@@ -2407,7 +2432,6 @@ mod tests {
             .oneshot(req)
             .await
             .expect("router response")
-            .status()
     }
 
     #[tokio::test]
@@ -2416,18 +2440,13 @@ mod tests {
         // A plain GET / without WS upgrade headers is not a WebSocket upgrade.
         // In enforce mode the NIP-FI gate must NOT intercept it — the response
         // must not be a gate denial (401/503). It may be a 404 from bind_community
-        // (unseeded host) or 200 (NIP-11) with a seeded host; the gate invariant
-        // holds either way.
-        let status = nip_fi_non_upgrade_status(state, "/", None).await;
-        assert_ne!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "plain GET / in enforce mode must not be gated 401"
-        );
-        assert_ne!(
-            status,
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "plain GET / in enforce mode must not be gated 503"
+        // (unseeded host), 200 (NIP-11) with a seeded host, or the lookup's busy
+        // 503 without a database; the gate invariant holds either way.
+        let resp = nip_fi_non_upgrade_response(state, "/", None).await;
+        assert!(
+            !gate_denied(&resp),
+            "plain GET / in enforce mode must not be gated; got {}",
+            resp.status()
         );
     }
 
@@ -2436,7 +2455,9 @@ mod tests {
         let state = nip_fi_enforce_state().await;
         // application/nostr+json short-circuits before the WS check; the
         // NIP-FI gate must never intercept it regardless of mode.
-        let status = nip_fi_non_upgrade_status(state, "/", Some("application/nostr+json")).await;
+        let status = nip_fi_non_upgrade_response(state, "/", Some("application/nostr+json"))
+            .await
+            .status();
         assert_eq!(
             status,
             axum::http::StatusCode::OK,
@@ -2475,10 +2496,10 @@ mod tests {
     /// Drive a request that carries exactly `Upgrade: websocket` but no
     /// `Connection` header. Must not be gated — returns whatever the NIP-11
     /// or HTTP handler produces (not 401/503 from the NIP-FI gate).
-    async fn nip_fi_upgrade_only_status(
+    async fn nip_fi_upgrade_only_response(
         state: Arc<AppState>,
         path: &str,
-    ) -> axum::http::StatusCode {
+    ) -> axum::response::Response {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
@@ -2493,15 +2514,14 @@ mod tests {
             .oneshot(req)
             .await
             .expect("router response")
-            .status()
     }
 
     /// Drive a request that carries `Connection: Upgrade` but no `Upgrade`
     /// header. Must not be gated by the NIP-FI enforcement logic.
-    async fn nip_fi_connection_only_status(
+    async fn nip_fi_connection_only_response(
         state: Arc<AppState>,
         path: &str,
-    ) -> axum::http::StatusCode {
+    ) -> axum::response::Response {
         use axum::body::Body;
         use axum::http::Request;
         use tower::ServiceExt;
@@ -2516,7 +2536,6 @@ mod tests {
             .oneshot(req)
             .await
             .expect("router response")
-            .status()
     }
 
     #[tokio::test]
@@ -2526,16 +2545,11 @@ mod tests {
         // upgrade handshake → must NOT be denied by the NIP-FI gate.
         // The request falls through to the NIP-11 / HTTP handler, which
         // returns 200 (NIP-11 JSON) or 426 (Upgrade Required) — not 401/503.
-        let status = nip_fi_upgrade_only_status(state, "/").await;
-        assert_ne!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "B4: Upgrade-only request (no Connection header) must not be denied 401 by NIP-FI gate"
-        );
-        assert_ne!(
-            status,
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "B4: Upgrade-only request (no Connection header) must not be denied 503 by NIP-FI gate"
+        let resp = nip_fi_upgrade_only_response(state, "/").await;
+        assert!(
+            !gate_denied(&resp),
+            "B4: Upgrade-only request (no Connection header) must not be denied by NIP-FI gate; got {}",
+            resp.status()
         );
     }
 
@@ -2544,16 +2558,11 @@ mod tests {
         let state = nip_fi_enforce_state().await;
         // Connection: Upgrade present, Upgrade absent → not a valid WS
         // upgrade handshake → must NOT be denied by the NIP-FI gate.
-        let status = nip_fi_connection_only_status(state, "/").await;
-        assert_ne!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "B4: Connection-only request (no Upgrade header) must not be denied 401 by NIP-FI gate"
-        );
-        assert_ne!(
-            status,
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "B4: Connection-only request (no Upgrade header) must not be denied 503 by NIP-FI gate"
+        let resp = nip_fi_connection_only_response(state, "/").await;
+        assert!(
+            !gate_denied(&resp),
+            "B4: Connection-only request (no Upgrade header) must not be denied by NIP-FI gate; got {}",
+            resp.status()
         );
     }
 
@@ -4101,7 +4110,7 @@ mod tests {
 
         let status =
             nip_fi_gate_status(state, "/", Some("Nostr-Federated-Identity"), Some(&bearer)).await;
-        let expected = nip_fi_gate_status(
+        let expected = nip_fi_gate_response(
             Arc::new(baseline),
             "/",
             Some("Nostr-Federated-Identity"),
@@ -4109,17 +4118,20 @@ mod tests {
         )
         .await;
 
-        // Unbound host → 404; bound host → NIP-11 fallback → 200. Anything
-        // else means an upstream failure that could mask the comparison.
+        // Unbound host → 404; bound host → NIP-11 fallback → 200; no database
+        // → the lookup's busy 503. Anything else means an upstream failure
+        // that could mask the comparison.
         assert!(
             matches!(
-                expected,
+                expected.status(),
                 axum::http::StatusCode::OK | axum::http::StatusCode::NOT_FOUND
-            ),
-            "no-map baseline must be 200 or 404, got {expected}"
+            ) || lookup_busy(&expected),
+            "no-map baseline must be 200, 404 or the lookup's busy answer, got {}",
+            expected.status()
         );
         assert_eq!(
-            status, expected,
+            status,
+            expected.status(),
             "WS admission for a key NOT in the deny map must reach the no-map downstream outcome"
         );
     }
@@ -4391,11 +4403,60 @@ mod tests {
         }
     }
 
+    /// The tenant lookup's answer for `relay.example`: the exact unknown-host
+    /// 404 when the test database is up, the exact busy 503 when it is not
+    /// (unit tests run without Postgres in CI).
+    async fn is_tenant_lookup_answer(resp: axum::response::Response) -> bool {
+        let busy = resp
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .is_some();
+        match status_and_body(resp).await {
+            (axum::http::StatusCode::NOT_FOUND, body) => {
+                body == b"relay: no community is configured for this host"
+            }
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, body) => {
+                busy && body == crate::tenant::RELAY_BUSY.as_bytes()
+            }
+            _ => false,
+        }
+    }
+
+    // Pins: a WebSocket upgrade whose tenant lookup cannot reach the database
+    // answers busy — 503, `Retry-After`, a generic body — not the unknown-host
+    // 404, on the relay and the huddle-audio doors.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+    // Mutation: mapping `BindError::Lookup` back to the 404 fails this test.
+    #[tokio::test]
+    async fn unreachable_database_upgrade_is_busy_not_unknown_host() {
+        let audio = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
+        for path in ["/", audio.as_str()] {
+            let state =
+                crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none")
+                    .await;
+            let resp = nip_fi_gate_response(state, path, None, None).await;
+            let retry_after = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            assert_eq!(
+                status_and_body(resp).await,
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    crate::tenant::RELAY_BUSY.as_bytes().to_vec()
+                ),
+                "{path}"
+            );
+            assert_eq!(retry_after.as_deref(), Some("5"), "{path}");
+        }
+    }
+
     // Pins: Off mode never consults the community map. With the production
     // Off default (no communities) every NIP-FI site answers exactly as
-    // before: the upgrades reach the tenant lookup's exact 404, header or not.
+    // before: the upgrades reach the tenant lookup's answer, header or not.
     // Mutation: resolving the Host before the Off early-return turns these
-    // into 503.
+    // into 503 `authorization unavailable`.
     #[tokio::test]
     async fn nip_fi_off_unmapped_host_is_byte_identical_404() {
         let audio = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
@@ -4410,12 +4471,8 @@ mod tests {
                     token,
                 )
                 .await;
-                assert_eq!(
-                    status_and_body(resp).await,
-                    (
-                        axum::http::StatusCode::NOT_FOUND,
-                        b"relay: no community is configured for this host".to_vec()
-                    ),
+                assert!(
+                    is_tenant_lookup_answer(resp).await,
                     "{path} token={token:?}"
                 );
             }

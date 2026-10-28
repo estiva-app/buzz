@@ -92,7 +92,15 @@ pub(super) async fn authorize(
 ) -> Result<Principal, Error> {
     let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
         .await
-        .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
+        .map_err(|rejection| match rejection {
+            crate::tenant::HostRejection::Unmapped => {
+                Error::new(StatusCode::NOT_FOUND, "not_found")
+            }
+            crate::tenant::HostRejection::Busy => Error::unavailable(),
+            crate::tenant::HostRejection::Failed => {
+                Error::new(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            }
+        })?;
     let path = uri
         .path_and_query()
         .map(|p| p.as_str())

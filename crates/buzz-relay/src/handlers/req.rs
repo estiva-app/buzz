@@ -401,8 +401,9 @@ pub async fn handle_req(
     // Registration above is one uncancellable unit; the history read below is
     // read-only delivery and races gate cancellation, so expiry drops it and
     // releases the permit without sending another EVENT or EOSE. It returns
-    // whether a statement timeout ended it: retirement then runs after the
-    // race, because a dropped retirement would leak its unreleased topics.
+    // the CLOSED reason when a statement timeout or an unreachable database
+    // ended it: retirement then runs after the race, because a dropped
+    // retirement would leak its unreleased topics.
     let history = async {
         #[cfg(test)]
         crate::nip_fi_test_hooks::before_req_history(conn.tenant.community()).await;
@@ -492,10 +493,13 @@ pub async fn handle_req(
                 Err(e) => {
                     warn!(conn_id = %conn_id, sub_id = %sub_id, "Historical query failed: {e}");
                     if e.is_statement_cancelled() {
-                        return true;
+                        return Some(QUERY_TIMED_OUT_CLOSED);
+                    }
+                    if e.is_connection_unavailable() {
+                        return Some(RELAY_BUSY_CLOSED);
                     }
                     conn.send(RelayMessage::eose(&sub_id));
-                    return false;
+                    return None;
                 }
             };
 
@@ -572,7 +576,7 @@ pub async fn handle_req(
 
                 let msg = RelayMessage::event(&sub_id, &stored.event);
                 if !conn.send(msg) {
-                    return false;
+                    return None;
                 }
                 total_sent += 1;
                 if total_sent.is_multiple_of(100) {
@@ -589,13 +593,15 @@ pub async fn handle_req(
             count = total_sent,
             "EOSE sent after historical delivery"
         );
-        false
+        None
     };
     let outcome = unless_cancelled(&conn, history).await;
     drop(_req_permit);
     match outcome {
-        Some(false) => {}
-        Some(true) => close_timed_out_subscription(&sub_id, owner, &conn, &state).await,
+        Some(None) => {}
+        Some(Some(reason)) => {
+            super::close::close_if_owner(&sub_id, owner, Some(reason), &conn, &state).await;
+        }
         None => {
             super::close::close_if_owner(&sub_id, owner, None, &conn, &state).await;
         }
@@ -879,6 +885,21 @@ async fn handle_search_req(
                 Ok(r) => r,
                 Err(e) => {
                     warn!(sub_id = %sub_id, "NIP-50 search failed: {e}");
+                    let buzz_search::SearchError::Db(db) = &e;
+                    if matches!(
+                        db,
+                        sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed | sqlx::Error::Io(_)
+                    ) {
+                        super::close::close_if_owner(
+                            sub_id,
+                            owner,
+                            Some(RELAY_BUSY_CLOSED),
+                            conn,
+                            state,
+                        )
+                        .await;
+                        return;
+                    }
                     break;
                 }
             };
@@ -903,6 +924,18 @@ async fn handle_search_req(
                         // CLOSED (not EOSE) keeps partial results from reading as complete.
                         warn!(sub_id = %sub_id, "NIP-50 batch fetch timed out: {e}");
                         close_timed_out_subscription(sub_id, owner, conn, state).await;
+                        return;
+                    }
+                    Err(e) if e.is_connection_unavailable() => {
+                        warn!(sub_id = %sub_id, "NIP-50 batch fetch: database unavailable: {e}");
+                        super::close::close_if_owner(
+                            sub_id,
+                            owner,
+                            Some(RELAY_BUSY_CLOSED),
+                            conn,
+                            state,
+                        )
+                        .await;
                         return;
                     }
                     Err(e) => {
@@ -1607,11 +1640,20 @@ async fn close_timed_out_subscription(
 /// Clients match it to skip retrying the same expensive query.
 pub(crate) const QUERY_TIMED_OUT_CLOSED: &str = "error: query timed out";
 
+/// Stable CLOSED reason for a read the relay could not run because its database
+/// was unreachable (a full or closed pool, or lost I/O). Unlike a timeout, a
+/// client retries it with backoff.
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+pub(crate) const RELAY_BUSY_CLOSED: &str = "error: relay busy";
+
 /// CLOSED reason for a failed one-shot DB read (COUNT): a statement cancel gets
-/// the stable timeout reason; anything else keeps the raw error.
+/// the stable timeout reason, an unreachable database the busy reason; anything
+/// else keeps the raw error.
 pub(crate) fn db_read_closed_reason(e: &buzz_db::DbError) -> String {
     if e.is_statement_cancelled() {
         QUERY_TIMED_OUT_CLOSED.to_string()
+    } else if e.is_connection_unavailable() {
+        RELAY_BUSY_CLOSED.to_string()
     } else {
         format!("error: {e}")
     }
@@ -1970,6 +2012,54 @@ mod tests {
         assert_eq!(
             closed_frames(&mut send_rx),
             vec![format!(r#"["CLOSED","thread","{QUERY_TIMED_OUT_CLOSED}"]"#)]
+        );
+    }
+
+    /// A historical read whose database is unreachable (the pool cannot hand
+    /// out a connection) ends with `CLOSED "error: relay busy"`, never `EOSE`:
+    /// an `EOSE` reads as "that's everything" and the client draws an empty
+    /// screen. Runs the real REQ handler against a database nobody listens on.
+    ///
+    /// Mutation evidence: drop the `is_connection_unavailable` branch in the
+    /// history read → the frames end with `EOSE` and this test fails.
+    #[tokio::test]
+    async fn unreachable_database_closes_a_read_as_busy() {
+        let state =
+            crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
+        let (conn, mut send_rx) = lifecycle_conn();
+        let keys = nostr::Keys::generate();
+        *conn.auth_state.lock().expect("auth lock") =
+            AuthState::Authenticated(buzz_auth::AuthContext {
+                pubkey: keys.public_key(),
+                scopes: vec![],
+                channel_ids: None,
+                auth_method: buzz_auth::AuthMethod::Nip42,
+                agent_owner_pubkey: None,
+            });
+        let channel = uuid::Uuid::new_v4();
+        state.accessible_channels_cache.insert(
+            (
+                conn.tenant.community(),
+                keys.public_key().to_bytes().to_vec(),
+            ),
+            vec![channel],
+        );
+        let filters = vec![Filter::new()
+            .kind(nostr::Kind::TextNote)
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel.to_string())];
+
+        handle_req(
+            "busy".to_string(),
+            filters,
+            vec![],
+            Arc::new(conn),
+            Arc::clone(&state),
+        )
+        .await;
+
+        assert_eq!(
+            closed_frames(&mut send_rx),
+            vec![format!(r#"["CLOSED","busy","{RELAY_BUSY_CLOSED}"]"#)]
         );
     }
 

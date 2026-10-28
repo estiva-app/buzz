@@ -1025,10 +1025,14 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
         return CorsLayer::new();
     }
 
+    // A browser app reads `Retry-After` on a busy 503 only when it is exposed;
+    // otherwise it asks again sooner than the relay said to.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any)
+        .expose_headers([header::RETRY_AFTER])
 }
 
 #[cfg(test)]
@@ -4541,5 +4545,42 @@ mod tests {
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(verifier.calls(), 1);
+    }
+
+    // A browser app on a listed origin can read the wait a busy 503 asks for.
+    // Mutation: dropping `expose_headers` leaves the header unexposed.
+    #[tokio::test]
+    async fn listed_origin_can_read_retry_after() {
+        let router = Router::new()
+            .route(
+                "/query",
+                get(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "5")],
+                        "relay busy, retry shortly",
+                    )
+                }),
+            )
+            .layer(build_cors_layer(&["https://peek.estiva.app".to_string()]));
+        let resp = router
+            .oneshot(
+                Request::get("/query")
+                    .header(header::ORIGIN, "https://peek.estiva.app")
+                    .body(Body::empty())
+                    .expect("query request"),
+            )
+            .await
+            .expect("query response");
+        let exposed = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            exposed.split(',').any(|h| h.trim() == "retry-after"),
+            "exposed: {exposed:?}"
+        );
     }
 }

@@ -7,10 +7,137 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart' as http_testing;
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:pointycastle/digests/sha256.dart';
+import 'package:buzz/features/age_gate/age_signal_provider.dart';
+import 'package:buzz/features/channels/agent_activity/observer_subscription.dart';
+import 'package:buzz/features/channels/agent_activity/observer_models.dart';
 import 'package:buzz/shared/auth/auth_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
 void main() {
+  test(
+    'confirmed minor tears down retained relay and observer providers',
+    () async {
+      final age = _MutableAgeNotifier();
+      final sockets = <_ControlledRelaySocket>[];
+      final keychain = nostr.Keys.generate();
+      var httpCalls = 0;
+      final pendingResponse = Completer<http.Response>();
+      final session = RelaySessionNotifier(
+        httpClient: http_testing.MockClient((_) {
+          httpCalls++;
+          return pendingResponse.future;
+        }),
+        socketFactory:
+            ({
+              required wsUrl,
+              required nsec,
+              required onMessage,
+              required onConnected,
+              required onDisconnected,
+            }) {
+              final socket = _ControlledRelaySocket(
+                wsUrl: wsUrl,
+                nsec: nsec,
+                onMessage: onMessage,
+                onConnected: onConnected,
+                onDisconnected: onDisconnected,
+              );
+              sockets.add(socket);
+              return socket;
+            },
+      );
+      final container = ProviderContainer(
+        overrides: [
+          ageSignalProvider.overrideWith(() => age),
+          relaySessionProvider.overrideWith(() => session),
+          relayConfigProvider.overrideWith(
+            () => _FakeRelayConfigNotifier(
+              baseUrl: 'https://relay.example',
+              nsec: keychain.nsec,
+            ),
+          ),
+          authProvider.overrideWith(() => _AuthenticatedAuthNotifier()),
+        ],
+      );
+      addTearDown(container.dispose);
+      await container.read(authProvider.future);
+      // Keep both providers watched even after restriction, as retained caches do.
+      final relayListener = container.listen(relaySessionProvider, (_, _) {});
+      final observerListener = container.listen(
+        observerRelayProvider,
+        (_, _) {},
+      );
+      addTearDown(relayListener.close);
+      addTearDown(observerListener.close);
+      await Future<void>.delayed(Duration.zero);
+      expect(sockets, hasLength(1));
+      sockets.single.connectSuccessfully();
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        container.read(relaySessionProvider).status,
+        SessionStatus.connected,
+      );
+      expect(
+        container.read(observerRelayProvider).connection,
+        isNot(ObserverConnectionState.idle),
+      );
+
+      final pendingQuery = session.queryRelay(const [
+        NostrFilter(kinds: [1]),
+      ]);
+      final retiredQuery = expectLater(pendingQuery, throwsStateError);
+      await Future<void>.delayed(Duration.zero);
+      expect(httpCalls, 1);
+      age.setState(AgeSignalState.restricted);
+      await Future<void>.delayed(Duration.zero);
+      expect(sockets.single.disposeCalls, 1);
+      expect(
+        container.read(relaySessionProvider).status,
+        SessionStatus.disconnected,
+      );
+      expect(
+        container.read(observerRelayProvider).connection,
+        ObserverConnectionState.idle,
+      );
+      await expectLater(
+        session.queryRelay(const [
+          NostrFilter(kinds: [1]),
+        ]),
+        throwsStateError,
+      );
+      expect(httpCalls, 1);
+      pendingResponse.complete(http.Response('[]', 200));
+      await retiredQuery;
+      await session.reconnect();
+      session.onAppResumed();
+      sockets.first.disconnectWith(Exception('late old-socket callback'));
+      await Future<void>.delayed(Duration.zero);
+      expect(sockets, hasLength(1));
+      expect(
+        container.read(relaySessionProvider).status,
+        SessionStatus.disconnected,
+      );
+
+      age.setState(AgeSignalState.allowed);
+      await Future<void>.delayed(Duration.zero);
+      expect(sockets, hasLength(2));
+      final reconnectQuery = session.queryRelay(const [
+        NostrFilter(kinds: [1]),
+      ]);
+      await session.reconnect();
+      expect(await reconnectQuery, isEmpty);
+      expect(httpCalls, 2);
+      session.debugDispose();
+      await expectLater(
+        session.queryRelay(const [
+          NostrFilter(kinds: [1]),
+        ]),
+        throwsStateError,
+      );
+      expect(httpCalls, 2);
+    },
+  );
+
   test('queryRelay sends NIP-98 auth over POST /query', () async {
     final keychain = nostr.Keys.generate();
     final nsec = keychain.nsec;
@@ -22,6 +149,7 @@ void main() {
     final session = RelaySessionNotifier(httpClient: client);
     final container = ProviderContainer(
       overrides: [
+        authProvider.overrideWith(() => _PendingAuthNotifier()),
         relaySessionProvider.overrideWith(() => session),
         relayConfigProvider.overrideWith(
           () => _FakeRelayConfigNotifier(
@@ -88,6 +216,7 @@ void main() {
     );
     final container = ProviderContainer(
       overrides: [
+        authProvider.overrideWith(() => _PendingAuthNotifier()),
         relaySessionProvider.overrideWith(() => session),
         relayConfigProvider.overrideWith(
           () => _FakeRelayConfigNotifier(
@@ -116,6 +245,7 @@ void main() {
     );
     final container = ProviderContainer(
       overrides: [
+        authProvider.overrideWith(() => _PendingAuthNotifier()),
         relaySessionProvider.overrideWith(() => session),
         relayConfigProvider.overrideWith(
           () => _FakeRelayConfigNotifier(
@@ -155,6 +285,7 @@ void main() {
       );
       final container = ProviderContainer(
         overrides: [
+          authProvider.overrideWith(() => _PendingAuthNotifier()),
           relaySessionProvider.overrideWith(() => session),
           relayConfigProvider.overrideWith(
             () => _FakeRelayConfigNotifier(
@@ -377,6 +508,172 @@ void main() {
     },
   );
 
+  group('searchProfiles', () {
+    Map<String, dynamic> profileJson(int kind, String name) => {
+      'id': name.padRight(64, '0'),
+      'pubkey': 'a' * 64,
+      'created_at': 1,
+      'kind': kind,
+      'tags': <List<String>>[],
+      'content': jsonEncode({'name': name}),
+      'sig': 'b' * 128,
+    };
+
+    ({
+      ProviderContainer container,
+      List<http.Request> requests,
+      void Function(Duration) advance,
+    })
+    harness(http.Response Function(http.Request request) respond) {
+      final requests = <http.Request>[];
+      var now = DateTime(2026);
+      final session = RelaySessionNotifier(
+        httpClient: http_testing.MockClient((request) async {
+          requests.add(request);
+          return respond(request);
+        }),
+        now: () => now,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          authProvider.overrideWith(() => _PendingAuthNotifier()),
+          relaySessionProvider.overrideWith(() => session),
+          relayConfigProvider.overrideWith(
+            () => _FakeRelayConfigNotifier(
+              baseUrl: 'https://relay.example',
+              nsec: nostr.Keys.generate().nsec,
+            ),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+      return (
+        container: container,
+        requests: requests,
+        advance: (duration) => now = now.add(duration),
+      );
+    }
+
+    test('posts the name query to /profiles/search with NIP-98 auth', () async {
+      final h = harness(
+        (_) => http.Response(
+          jsonEncode([profileJson(0, 'wes'), profileJson(1, 'note')]),
+          200,
+        ),
+      );
+
+      final events = await h.container
+          .read(relaySessionProvider.notifier)
+          .searchProfiles('  wes ', limit: 8);
+
+      expect(events.map((event) => event.kind), [0]);
+      expect(h.requests, hasLength(1));
+      final request = h.requests.single;
+      expect(request.method, 'POST');
+      expect(request.url.toString(), 'https://relay.example/profiles/search');
+      expect(jsonDecode(request.body), {'query': 'wes', 'limit': 8});
+      final auth = request.headers['Authorization']!;
+      final authEvent =
+          jsonDecode(
+                utf8.decode(
+                  base64Url.decode(
+                    base64Url.normalize(auth.substring('Nostr '.length)),
+                  ),
+                ),
+              )
+              as Map<String, dynamic>;
+      expect(
+        authEvent['tags'],
+        anyElement(equals(['u', 'https://relay.example/profiles/search'])),
+      );
+    });
+
+    test(
+      'falls back to NIP-50 on 404 and retries the endpoint later',
+      () async {
+        final h = harness(
+          (request) => request.url.path == '/profiles/search'
+              ? http.Response('not found', 404)
+              : http.Response(jsonEncode([profileJson(0, 'wes')]), 200),
+        );
+        final session = h.container.read(relaySessionProvider.notifier);
+
+        final events = await session.searchProfiles('wes', limit: 8);
+        expect(events.map((event) => event.content), [
+          jsonEncode({'name': 'wes'}),
+        ]);
+        expect(h.requests.map((request) => request.url.path), [
+          '/profiles/search',
+          '/query',
+        ]);
+        expect(jsonDecode(h.requests.last.body), [
+          NostrFilters.searchUsers('wes', limit: 8).toJson(),
+        ]);
+
+        // Inside the retry window the relay is known to lack the endpoint.
+        h.requests.clear();
+        h.advance(
+          RelaySessionNotifier.profileSearchRetry - const Duration(seconds: 1),
+        );
+        await session.searchProfiles('wes', limit: 8);
+        expect(h.requests.map((request) => request.url.path), ['/query']);
+
+        h.requests.clear();
+        h.advance(const Duration(seconds: 1));
+        await session.searchProfiles('wes', limit: 8);
+        expect(h.requests.map((request) => request.url.path), [
+          '/profiles/search',
+          '/query',
+        ]);
+      },
+    );
+
+    test('falls back to NIP-50 on 405', () async {
+      final h = harness(
+        (request) => request.url.path == '/profiles/search'
+            ? http.Response('', 405)
+            : http.Response('[]', 200),
+      );
+
+      await h.container
+          .read(relaySessionProvider.notifier)
+          .searchProfiles('wes');
+
+      expect(h.requests.map((request) => request.url.path), [
+        '/profiles/search',
+        '/query',
+      ]);
+    });
+
+    test('surfaces other endpoint errors without a fallback', () async {
+      final h = harness((_) => http.Response('{"error":"boom"}', 500));
+
+      await expectLater(
+        h.container.read(relaySessionProvider.notifier).searchProfiles('wes'),
+        throwsA(
+          isA<RelayException>().having(
+            (error) => error.statusCode,
+            'statusCode',
+            500,
+          ),
+        ),
+      );
+      expect(h.requests.map((request) => request.url.path), [
+        '/profiles/search',
+      ]);
+    });
+
+    test('uses NIP-50 for a limit the endpoint does not accept', () async {
+      final h = harness((_) => http.Response('[]', 200));
+
+      await h.container
+          .read(relaySessionProvider.notifier)
+          .searchProfiles('wes', limit: 101);
+
+      expect(h.requests.map((request) => request.url.path), ['/query']);
+    });
+  });
+
   test('background disconnect rejects in-flight history', () async {
     final session = RelaySessionNotifier();
     final container = ProviderContainer(
@@ -518,7 +815,7 @@ void main() {
   });
 
   test(
-    'resume reconnects a stale connected session after a long pause',
+    'resume reconnects a stale session and holds requests until AUTH',
     () async {
       final sockets = <_ControlledRelaySocket>[];
       final keychain = nostr.Keys.generate();
@@ -571,6 +868,22 @@ void main() {
       expect(sockets, hasLength(2));
       expect(sockets.first.disposeCalls, 1);
       expect(session.state.status, SessionStatus.reconnecting);
+
+      // The relay rejects a REQ sent before AUTH, so the session holds it.
+      final history = session.fetchHistory(
+        NostrFilter(kinds: const [0], authors: [keychain.public]),
+      );
+      unawaited(session.subscribe(NostrFilter(kinds: const [9]), (_) {}));
+      await Future<void>.delayed(Duration.zero);
+      expect(sockets.last.sent, isEmpty);
+      sockets.last.connectSuccessfully();
+      final reqs = sockets.last.sent;
+      expect(reqs.map((message) => message.first), ['REQ', 'REQ']);
+      final historyReq = reqs.singleWhere(
+        (message) => (message[2] as Map)['kinds'].contains(0),
+      );
+      session.debugHandleSocketMessageForTest(['EOSE', historyReq[1]]);
+      expect(await history, isEmpty);
     },
   );
 
@@ -969,6 +1282,38 @@ void main() {
     expect(_reqs(socket).where((req) => req[1] == 'l-1'), hasLength(1));
   });
 
+  test('a deadline CLOSED retries a live sub but fails history', () async {
+    final timers = <_ManualTimer>[];
+    final socket = _RecordingRelaySocket();
+    final statuses = <RelaySubscriptionStatus>[];
+    final session = RelaySessionNotifier(
+      retryTimerFactory: (duration, callback) {
+        final timer = _ManualTimer(duration, callback);
+        timers.add(timer);
+        return timer;
+      },
+    );
+    session.debugAttachSocketForTest(socket);
+    final subscribe = session.subscribeWithStatus(
+      _channelFilter,
+      (_) {},
+      onStatusChanged: statuses.add,
+    );
+    session.debugHandleMessage(['EOSE', 'l-1']);
+    await subscribe;
+
+    session.debugHandleMessage(['CLOSED', 'l-1', 'error: query timed out']);
+    expect(statuses.last, RelaySubscriptionStatus.retrying);
+    timers.single.fire();
+    await Future<void>.delayed(Duration.zero);
+    expect(_reqs(socket).where((req) => req[1] == 'l-1'), hasLength(2));
+
+    final history = session.fetchHistory(_channelFilter);
+    final historyId = _reqs(socket).last[1] as String;
+    session.debugHandleMessage(['CLOSED', historyId, 'error: query timed out']);
+    await expectLater(history, throwsA(isA<Exception>()));
+  });
+
   test('unsubscribe and dispose cancel CLOSED retry timers', () async {
     final timers = <_ManualTimer>[];
     final socket = _RecordingRelaySocket();
@@ -1033,6 +1378,42 @@ void main() {
       inInclusiveRange(3990, 4000),
     );
     expect(gateTimers.single.duration, const Duration(seconds: 4));
+    unsubscribe();
+  });
+
+  test('rate-limited live CLOSED honors an immediate retry hint', () async {
+    final retryTimers = <_ManualTimer>[];
+    final gateTimers = <_ManualTimer>[];
+    final gate = RelayRateLimitGate(
+      timerFactory: (duration, callback) {
+        final timer = _ManualTimer(duration, callback);
+        gateTimers.add(timer);
+        return timer;
+      },
+    );
+    final session = RelaySessionNotifier(
+      rateLimitGate: gate,
+      retryTimerFactory: (duration, callback) {
+        final timer = _ManualTimer(duration, callback);
+        retryTimers.add(timer);
+        return timer;
+      },
+    );
+    final socket = _RecordingRelaySocket();
+    session.debugAttachSocketForTest(socket);
+    final subscribe = session.subscribe(_channelFilter, (_) {});
+    session.debugHandleMessage(['EOSE', 'l-1']);
+    final unsubscribe = await subscribe;
+
+    session.debugHandleMessage([
+      'CLOSED',
+      'l-1',
+      'rate-limited: quota exceeded; retry in 0s',
+    ]);
+
+    expect(retryTimers.single.duration, const Duration(seconds: 1));
+    expect(gateTimers, isEmpty);
+    expect(gate.isActive, isFalse);
     unsubscribe();
   });
 
@@ -1346,6 +1727,150 @@ void main() {
     expect(closedMessages, ['restricted: no longer valid']);
     unsubscribe();
   });
+
+  // The relay rejects an over-quota EVENT on the OK channel rather than with a
+  // bare NOTICE, because a NOTICE carries no event id and `_pendingEvents` is
+  // keyed by one — nothing settled, so the publish could only time out. The
+  // gate arming that used to depend on the NOTICE has to happen here too.
+  test(
+    'a rate-limited OK rejection fails the publish and arms the gate',
+    () async {
+      final gateTimers = <_ManualTimer>[];
+      final gate = RelayRateLimitGate(
+        now: () => DateTime(2026),
+        timerFactory: (duration, callback) {
+          final timer = _ManualTimer(duration, callback);
+          gateTimers.add(timer);
+          return timer;
+        },
+      );
+      final session = RelaySessionNotifier(rateLimitGate: gate);
+      session.debugAttachSocketForTest(_RecordingRelaySocket());
+
+      final publish = session.publish(_event());
+      session.debugHandleMessage([
+        'OK',
+        'event-1',
+        false,
+        'rate-limited: quota exceeded; retry in 4s',
+      ]);
+
+      await expectLater(publish, throwsA(isA<Exception>()));
+      expect(
+        gate.isActive,
+        isTrue,
+        reason:
+            'back-pressure now arrives on the OK channel — without arming here '
+            'the client fails the send and retries into the same quota',
+      );
+      expect(gateTimers.single.duration, const Duration(seconds: 4));
+    },
+  );
+
+  test(
+    'publish waits out the rate-limit gate before timeout registration and send',
+    () async {
+      final gateTimers = <_ManualTimer>[];
+      final gate = RelayRateLimitGate(
+        now: () => DateTime(2026),
+        timerFactory: (duration, callback) {
+          final timer = _ManualTimer(duration, callback);
+          gateTimers.add(timer);
+          return timer;
+        },
+      );
+      final socket = _RecordingRelaySocket();
+      final session = RelaySessionNotifier(rateLimitGate: gate);
+      session.debugAttachSocketForTest(socket);
+
+      final firstPublish = session.publish(_event(id: 'event-a'));
+      session.debugHandleMessage([
+        'OK',
+        'event-a',
+        false,
+        'rate-limited: quota exceeded; retry in 4s',
+      ]);
+      await expectLater(firstPublish, throwsA(isA<Exception>()));
+
+      var secondSettled = false;
+      final secondPublish = session.publish(
+        _event(id: 'event-b'),
+        timeout: Duration.zero,
+      );
+      unawaited(secondPublish.whenComplete(() => secondSettled = true));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(
+        socket.messages.where((message) => message.first == 'EVENT'),
+        hasLength(1),
+        reason: 'the next EVENT must remain unsent while the gate is active',
+      );
+      expect(
+        secondSettled,
+        isFalse,
+        reason:
+            'the publish timeout must not start until after the gate expires',
+      );
+
+      gateTimers.single.fire();
+      await Future<void>.microtask(() {});
+
+      final events = socket.messages
+          .where((message) => message.first == 'EVENT')
+          .toList();
+      expect(events, hasLength(2));
+      expect((events.last[1] as Map<String, dynamic>)['id'], 'event-b');
+      session.debugHandleMessage(['OK', 'event-b', true, '']);
+      expect((await secondPublish).id, 'event-b');
+    },
+  );
+
+  test(
+    'a gated publish is cancelled if the connection changes while waiting',
+    () async {
+      final gateTimers = <_ManualTimer>[];
+      final gate = RelayRateLimitGate(
+        now: () => DateTime(2026),
+        timerFactory: (duration, callback) {
+          final timer = _ManualTimer(duration, callback);
+          gateTimers.add(timer);
+          return timer;
+        },
+      );
+      final socket = _RecordingRelaySocket();
+      final session = RelaySessionNotifier(rateLimitGate: gate);
+      session.debugAttachSocketForTest(socket);
+      gate.activate(4);
+
+      final publish = session.publish(_event(id: 'event-b'));
+      session.debugSupersedeConnection();
+      gateTimers.single.fire();
+
+      await expectLater(publish, throwsA(isA<StateError>()));
+      expect(socket.messages, isEmpty);
+    },
+  );
+
+  test('an ordinary OK rejection does not arm the gate', () async {
+    final gate = RelayRateLimitGate(now: () => DateTime(2026));
+    final session = RelaySessionNotifier(rateLimitGate: gate);
+    session.debugAttachSocketForTest(_RecordingRelaySocket());
+
+    final publish = session.publish(_event());
+    session.debugHandleMessage([
+      'OK',
+      'event-1',
+      false,
+      'invalid: bad signature',
+    ]);
+
+    await expectLater(publish, throwsA(isA<Exception>()));
+    expect(
+      gate.isActive,
+      isFalse,
+      reason: 'only `rate-limited:` rejections signal back-pressure',
+    );
+  });
 }
 
 class _ControlledHttpClient extends http.BaseClient {
@@ -1415,6 +1940,7 @@ _QueryHarness _queryHarness({
   final session = RelaySessionNotifier(httpClient: client, rateLimitGate: gate);
   final container = ProviderContainer(
     overrides: [
+      authProvider.overrideWith(() => _PendingAuthNotifier()),
       relaySessionProvider.overrideWith(() => session),
       relayConfigProvider.overrideWith(
         () => _FakeRelayConfigNotifier(
@@ -1451,6 +1977,7 @@ class _ControlledRelaySocket extends RelaySocket {
   final void Function() _connected;
   final void Function(Object? error) _disconnected;
   int disposeCalls = 0;
+  final sent = <List<dynamic>>[];
 
   _ControlledRelaySocket({
     required super.wsUrl,
@@ -1463,6 +1990,9 @@ class _ControlledRelaySocket extends RelaySocket {
 
   @override
   Future<void> connect() async {}
+
+  @override
+  void send(List<dynamic> payload) => sent.add(payload);
 
   @override
   void dispose() {
@@ -1488,9 +2018,9 @@ class _FakeRelayConfigNotifier extends RelayConfigNotifier {
   RelayConfig build() => RelayConfig(baseUrl: _baseUrl, nsec: _nsec);
 }
 
-NostrEvent _event({int createdAt = 20}) {
+NostrEvent _event({int createdAt = 20, String id = 'event-1'}) {
   return NostrEvent(
-    id: 'event-1',
+    id: id,
     pubkey: 'alice',
     createdAt: createdAt,
     kind: EventKind.streamMessageV2,
@@ -1569,4 +2099,18 @@ class _ManualTimer implements Timer {
 
   @override
   int get tick => _active ? 0 : 1;
+}
+
+class _MutableAgeNotifier extends AgeSignalNotifier {
+  @override
+  AgeSignalState build() => AgeSignalState.allowed;
+
+  void setState(AgeSignalState value) => state = value;
+}
+
+// HTTP transport tests hold authentication steady, avoiding unrelated native
+// storage initialization and provider retirement while a query is in flight.
+class _PendingAuthNotifier extends AuthNotifier {
+  @override
+  Future<AuthState> build() => Completer<AuthState>().future;
 }

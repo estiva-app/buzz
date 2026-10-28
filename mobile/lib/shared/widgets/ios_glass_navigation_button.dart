@@ -1,3 +1,4 @@
+import 'package:buzz/shared/theme/buzz_icons.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -15,11 +16,18 @@ enum IosGlassNavigationIcon {
   camera,
   photoLibrary,
   palette,
+  droplet,
   emoji,
   person,
   frame,
   rotateCamera,
   shutter,
+  colorSwatch,
+  sun,
+  moon,
+  systemAppearance,
+  more,
+  reply,
 }
 
 /// Leading width used by iOS channel-style headers.
@@ -48,6 +56,7 @@ class IosGlassNavigationButton extends HookWidget {
     this.fillWidth = false,
     this.buttonCenterX,
     this.foregroundColor,
+    this.swatchColor,
     this.isBusy = false,
     this.isSelected = false,
     this.nativeViewSuppressed,
@@ -85,6 +94,9 @@ class IosGlassNavigationButton extends HookWidget {
   /// Optional foreground tint for the native control and Flutter fallback.
   final Color? foregroundColor;
 
+  /// Optional inset color swatch used by [IosGlassNavigationIcon.colorSwatch].
+  final Color? swatchColor;
+
   /// Whether the native control presents its busy state.
   final bool isBusy;
 
@@ -102,6 +114,7 @@ class IosGlassNavigationButton extends HookWidget {
     final brightness = context.theme.brightness.name;
     final effectiveForeground = foregroundColor ?? context.colors.primary;
     final foregroundValue = effectiveForeground.toARGB32();
+    final swatchColorValue = swatchColor?.toARGB32();
     final enabled = onPressed != null;
 
     useEffect(() {
@@ -126,6 +139,7 @@ class IosGlassNavigationButton extends HookWidget {
               'enabled': enabled,
               'busy': isBusy,
               'selected': isSelected,
+              'swatchColor': ?swatchColorValue,
             }),
           );
         }
@@ -138,6 +152,7 @@ class IosGlassNavigationButton extends HookWidget {
         enabled,
         isBusy,
         isSelected,
+        swatchColorValue,
       ],
     );
 
@@ -193,6 +208,16 @@ class IosGlassNavigationButton extends HookWidget {
                               ),
                             ),
                           )
+                        : icon == IosGlassNavigationIcon.colorSwatch
+                        ? Padding(
+                            padding: const EdgeInsets.all(4),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: swatchColor,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          )
                         : label != null
                         ? Text(
                             label!,
@@ -204,30 +229,39 @@ class IosGlassNavigationButton extends HookWidget {
                           )
                         : Icon(
                             switch (icon) {
+                              IosGlassNavigationIcon.more => BuzzIcons.ellipsis,
+                              IosGlassNavigationIcon.reply =>
+                                BuzzIcons.cornerUpLeft,
                               IosGlassNavigationIcon.back =>
-                                Icons.arrow_back_ios_new_rounded,
-                              IosGlassNavigationIcon.close =>
-                                Icons.close_rounded,
-                              IosGlassNavigationIcon.camera =>
-                                Icons.camera_alt_rounded,
+                                BuzzIcons.chevronLeft,
+                              IosGlassNavigationIcon.close => BuzzIcons.x,
+                              IosGlassNavigationIcon.camera => BuzzIcons.camera,
                               IosGlassNavigationIcon.photoLibrary =>
-                                Icons.photo_library_rounded,
+                                BuzzIcons.images,
                               IosGlassNavigationIcon.palette =>
-                                Icons.palette_rounded,
-                              IosGlassNavigationIcon.emoji =>
-                                Icons.emoji_emotions_rounded,
-                              IosGlassNavigationIcon.person =>
-                                Icons.person_rounded,
-                              IosGlassNavigationIcon.frame =>
-                                Icons.photo_size_select_actual_rounded,
+                                BuzzIcons.palette,
+                              IosGlassNavigationIcon.droplet =>
+                                BuzzIcons.droplet,
+                              IosGlassNavigationIcon.emoji => BuzzIcons.smile,
+                              IosGlassNavigationIcon.person => BuzzIcons.user,
+                              IosGlassNavigationIcon.frame => BuzzIcons.square,
                               IosGlassNavigationIcon.rotateCamera =>
-                                Icons.cameraswitch_rounded,
-                              IosGlassNavigationIcon.shutter => Icons.circle,
+                                BuzzIcons.switchCamera,
+                              IosGlassNavigationIcon.shutter =>
+                                BuzzIcons.circle,
+                              IosGlassNavigationIcon.colorSwatch =>
+                                BuzzIcons.circle,
+                              IosGlassNavigationIcon.sun => BuzzIcons.sun,
+                              IosGlassNavigationIcon.moon => BuzzIcons.moon,
+                              IosGlassNavigationIcon.systemAppearance =>
+                                BuzzIcons.sunMoon,
                             },
                             size: icon == IosGlassNavigationIcon.shutter
                                 ? controlSize * 0.72
-                                : 22,
-                            color: effectiveForeground,
+                                : 24,
+                            color: icon == IosGlassNavigationIcon.colorSwatch
+                                ? swatchColor
+                                : effectiveForeground,
                           ),
                   ),
                 ),
@@ -250,6 +284,7 @@ class IosGlassNavigationButton extends HookWidget {
         'buttonCenterX': buttonCenterX ?? width / 2,
         'hitTargetWidth': width,
         'hitTargetHeight': height,
+        'swatchColor': ?swatchColorValue,
       };
       if (label != null) creationParams['label'] = label!;
       return UiKitView(

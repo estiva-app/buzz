@@ -19,7 +19,7 @@ use std::time::Duration;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::{Html, Json},
+    response::{Html, IntoResponse, Json, Response},
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -227,33 +227,33 @@ pub async fn accept_policy(
 }
 
 /// Shared prelude: bind the tenant from the Host header and verify the NIP-98
-/// signature + replay for `path`.
+/// signature + replay for `path`. A response error, so a busy host lookup
+/// carries its `Retry-After`.
+#[allow(clippy::result_large_err)] // Response is the natural error type for axum handlers
 async fn authenticate(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     path: &str,
     body: &[u8],
-) -> Result<(buzz_core::TenantContext, nostr::PublicKey), (StatusCode, Json<Value>)> {
+) -> Result<(buzz_core::TenantContext, nostr::PublicKey), Response> {
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let tenant = crate::tenant::bind_community(&state.db, raw_host)
         .await
-        .map_err(|e| {
-            crate::tenant::HostRejection::of(&e).api_error(api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            ))
-        })?;
+        .map_err(|e| crate::tenant::HostRejection::of(&e).api_response(super::no_community))?;
 
     let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
     let bridge::VerifiedBridgeAuth {
         pubkey,
         event_id_bytes,
         ..
-    } = bridge::verify_nip98_exempt_invite_claim(headers, "POST", &url, Some(body))?;
-    bridge::check_nip98_replay(state, &tenant, event_id_bytes).await?;
+    } = bridge::verify_nip98_exempt_invite_claim(headers, "POST", &url, Some(body))
+        .map_err(IntoResponse::into_response)?;
+    bridge::check_nip98_replay(state, &tenant, event_id_bytes)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
     Ok((tenant, pubkey))
 }
@@ -429,9 +429,21 @@ pub async fn claim_invite(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (tenant, pubkey) = authenticate(&state, &headers, "/api/invites/claim", &body).await?;
+) -> Response {
+    match authenticate(&state, &headers, "/api/invites/claim", &body).await {
+        Ok((tenant, pubkey)) => claim_invite_as(state, tenant, pubkey, body)
+            .await
+            .into_response(),
+        Err(response) => response,
+    }
+}
 
+async fn claim_invite_as(
+    state: Arc<AppState>,
+    tenant: buzz_core::TenantContext,
+    pubkey: nostr::PublicKey,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     if claim_rate_limited(&state, tenant.community(), &pubkey) {
         return Err(api_error(
             StatusCode::TOO_MANY_REQUESTS,

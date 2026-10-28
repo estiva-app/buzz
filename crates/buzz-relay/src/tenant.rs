@@ -121,25 +121,6 @@ impl HostRejection {
         }
     }
 
-    /// [`Self::api_response`] for a door whose error type is a bare status and
-    /// JSON body: the same answers, without the `Retry-After` header it cannot
-    /// carry.
-    pub fn api_error(
-        self,
-        unmapped: (axum::http::StatusCode, axum::Json<serde_json::Value>),
-    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-        match self {
-            Self::Unmapped => unmapped,
-            Self::Busy => {
-                crate::api::api_error(axum::http::StatusCode::SERVICE_UNAVAILABLE, RELAY_BUSY)
-            }
-            Self::Failed => crate::api::api_error(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "internal server error",
-            ),
-        }
-    }
-
     /// The answer for a plain-text door (the WebSocket upgrade).
     pub fn text_response(self, unmapped: &'static str) -> axum::response::Response {
         use axum::http::StatusCode;

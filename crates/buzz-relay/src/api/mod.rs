@@ -49,7 +49,9 @@ pub(crate) fn internal_error(msg: &str) -> (StatusCode, Json<serde_json::Value>)
 pub(crate) const QUERY_TIMED_OUT: &str = "query timed out";
 
 /// Map a DB read failure: a statement-deadline cancel becomes a distinct
-/// 503 `query timed out`; anything else stays a generic 500.
+/// 503 `query timed out`; an unreachable database the busy 503 (without the
+/// `Retry-After` this error type cannot carry; clients decide on the status);
+/// anything else stays a generic 500.
 pub(crate) fn db_read_error(
     context: &str,
     e: &buzz_db::DbError,
@@ -57,6 +59,10 @@ pub(crate) fn db_read_error(
     if e.is_statement_cancelled() {
         tracing::warn!("{context}: {e}");
         return api_error(StatusCode::SERVICE_UNAVAILABLE, QUERY_TIMED_OUT);
+    }
+    if e.is_connection_unavailable() {
+        tracing::warn!("{context}: {e}");
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, crate::tenant::RELAY_BUSY);
     }
     internal_error(&format!("{context}: {e}"))
 }

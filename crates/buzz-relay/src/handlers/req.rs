@@ -122,7 +122,7 @@ pub async fn handle_req(
             Ok(ids) => ids,
             Err(e) => {
                 warn!(conn_id = %conn_id, "Failed to get accessible channels: {e}");
-                conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+                conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
                 return;
             }
         }
@@ -146,7 +146,7 @@ pub async fn handle_req(
         Ok(ids) => ids,
         Err(e) => {
             warn!(conn_id = %conn_id, "Failed to get readable named-only channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+            conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
             return;
         }
     };
@@ -185,7 +185,7 @@ pub async fn handle_req(
             Ok(confirmed) => confirmed,
             Err(e) => {
                 warn!(conn_id = %conn_id, "Channel membership confirmation failed: {e}");
-                conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+                conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
                 return;
             }
         };
@@ -204,7 +204,7 @@ pub async fn handle_req(
         .await
         {
             warn!(conn_id = %conn_id, "Failed to classify repaired channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+            conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
             return;
         }
     }
@@ -1479,7 +1479,7 @@ async fn handle_huddle_liveness_req(
         Ok(links) => links,
         Err(error) => {
             warn!("Huddle liveness linkage batch failed: {error}");
-            conn.send(RelayMessage::closed(sub_id, "error: database error"));
+            conn.send(RelayMessage::closed(sub_id, db_error_closed_reason(&error)));
             return;
         }
     };
@@ -1646,16 +1646,30 @@ pub(crate) const QUERY_TIMED_OUT_CLOSED: &str = "error: query timed out";
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
 pub(crate) const RELAY_BUSY_CLOSED: &str = "error: relay busy";
 
-/// CLOSED reason for a failed one-shot DB read (COUNT): a statement cancel gets
-/// the stable timeout reason, an unreachable database the busy reason; anything
-/// else keeps the raw error.
-pub(crate) fn db_read_closed_reason(e: &buzz_db::DbError) -> String {
-    if e.is_statement_cancelled() {
-        QUERY_TIMED_OUT_CLOSED.to_string()
-    } else if e.is_connection_unavailable() {
-        RELAY_BUSY_CLOSED.to_string()
+/// CLOSED reason for any other failed DB read.
+const DATABASE_ERROR_CLOSED: &str = "error: database error";
+
+/// CLOSED reason for a failed DB read before delivery (access lookups): an
+/// unreachable database gets the busy reason, so a cold-cache burst is retried
+/// instead of read as a failure; anything else the generic reason. The caller
+/// logs the real error; it never reaches the client.
+pub(crate) fn db_error_closed_reason(e: &buzz_db::DbError) -> &'static str {
+    if e.is_connection_unavailable() {
+        RELAY_BUSY_CLOSED
     } else {
-        format!("error: {e}")
+        DATABASE_ERROR_CLOSED
+    }
+}
+
+/// CLOSED reason for a failed one-shot DB read (COUNT): a statement cancel gets
+/// the stable timeout reason, otherwise as [`db_error_closed_reason`]. Logs the
+/// real error, which the client never sees.
+pub(crate) fn db_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
+    warn!("Database read failed: {e}");
+    if e.is_statement_cancelled() {
+        QUERY_TIMED_OUT_CLOSED
+    } else {
+        db_error_closed_reason(e)
     }
 }
 
@@ -2060,6 +2074,47 @@ mod tests {
         assert_eq!(
             closed_frames(&mut send_rx),
             vec![format!(r#"["CLOSED","busy","{RELAY_BUSY_CLOSED}"]"#)]
+        );
+    }
+
+    /// The cold-cache case: when several apps load at once nobody's channel
+    /// list is cached yet, so the first database read is the access lookup.
+    /// An unreachable database there also closes as busy, not as a database
+    /// error the client gives up on.
+    ///
+    /// Mutation evidence: send `DATABASE_ERROR_CLOSED` from
+    /// `db_error_closed_reason` unconditionally → this test fails.
+    #[tokio::test]
+    async fn unreachable_database_on_a_cold_access_cache_closes_as_busy() {
+        let state =
+            crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
+        let (conn, mut send_rx) = lifecycle_conn();
+        let keys = nostr::Keys::generate();
+        *conn.auth_state.lock().expect("auth lock") =
+            AuthState::Authenticated(buzz_auth::AuthContext {
+                pubkey: keys.public_key(),
+                scopes: vec![],
+                channel_ids: None,
+                auth_method: buzz_auth::AuthMethod::Nip42,
+                agent_owner_pubkey: None,
+            });
+        let filters = vec![Filter::new().kind(nostr::Kind::TextNote).custom_tag(
+            SingleLetterTag::lowercase(Alphabet::H),
+            uuid::Uuid::new_v4().to_string(),
+        )];
+
+        handle_req(
+            "cold".to_string(),
+            filters,
+            vec![],
+            Arc::new(conn),
+            Arc::clone(&state),
+        )
+        .await;
+
+        assert_eq!(
+            closed_frames(&mut send_rx),
+            vec![format!(r#"["CLOSED","cold","{RELAY_BUSY_CLOSED}"]"#)]
         );
     }
 

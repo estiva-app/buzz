@@ -245,9 +245,22 @@ impl IntoResponse for MediaError {
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }
         };
-        (status, axum::Json(serde_json::json!({"error": msg}))).into_response()
+        let body = axum::Json(serde_json::json!({"error": msg}));
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let retry_after = [(
+                axum::http::header::RETRY_AFTER,
+                SERVICE_UNAVAILABLE_RETRY_AFTER_SECS.to_string(),
+            )];
+            return (status, retry_after, body).into_response();
+        }
+        (status, body).into_response()
     }
 }
+
+/// `Retry-After` seconds sent with a 503: the relay's busy answer, so a media
+/// door tells a client when to come back like every other door.
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+pub const SERVICE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 
 #[cfg(test)]
 mod tests {
@@ -396,6 +409,28 @@ mod tests {
             MediaError::CommunityWriteFenced.into_response().status(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    /// A 503 tells the client when to come back, as the relay's busy answer
+    /// does; other failures carry no `Retry-After`.
+    #[test]
+    fn only_unavailable_answers_carry_retry_after() {
+        for error in [
+            MediaError::ServiceUnavailable,
+            MediaError::AuthorizationUnavailable,
+        ] {
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response.headers().get(axum::http::header::RETRY_AFTER),
+                Some(&axum::http::HeaderValue::from_static("5"))
+            );
+        }
+        assert!(MediaError::Internal
+            .into_response()
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .is_none());
     }
 
     #[test]

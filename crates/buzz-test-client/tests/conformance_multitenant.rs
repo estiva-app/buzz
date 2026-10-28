@@ -148,6 +148,11 @@ mod row_zero_host_binding {
             "unmapped host must fail closed with 404, not fall through to a \
              default tenant (got {unknown_status})"
         );
+        // Byte for byte: an unknown host keeps the answer it always had.
+        assert_eq!(
+            unknown_body, "relay: no community is configured for this host",
+            "the unknown-host answer must not change"
+        );
         assert_ne!(
             mapped_status,
             reqwest::StatusCode::NOT_FOUND,

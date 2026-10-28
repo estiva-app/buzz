@@ -650,6 +650,12 @@ fn rewrite_descriptor_urls_for_tenant(
     }
 }
 
+// A busy media door waits as long as every other door.
+const _: () = assert!(
+    buzz_media::error::SERVICE_UNAVAILABLE_RETRY_AFTER_SECS
+        == crate::tenant::RELAY_BUSY_RETRY_AFTER_SECS
+);
+
 async fn bind_media_read_tenant(
     state: &AppState,
     headers: &HeaderMap,

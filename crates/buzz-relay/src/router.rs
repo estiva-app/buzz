@@ -4108,8 +4108,8 @@ mod tests {
         let token = mint_deny_test_token(&clean_key.to_hex());
         let bearer = format!("Bearer {token}");
 
-        let status =
-            nip_fi_gate_status(state, "/", Some("Nostr-Federated-Identity"), Some(&bearer)).await;
+        let actual =
+            nip_fi_gate_response(state, "/", Some("Nostr-Federated-Identity"), Some(&bearer)).await;
         let expected = nip_fi_gate_response(
             Arc::new(baseline),
             "/",
@@ -4129,9 +4129,11 @@ mod tests {
             "no-map baseline must be 200, 404 or the lookup's busy answer, got {}",
             expected.status()
         );
+        // Without Postgres the baseline is the busy 503, the same status as a
+        // gate 503: compare the busy marks too, so a gate refusal cannot pass.
         assert_eq!(
-            status,
-            expected.status(),
+            (actual.status(), lookup_busy(&actual)),
+            (expected.status(), lookup_busy(&expected)),
             "WS admission for a key NOT in the deny map must reach the no-map downstream outcome"
         );
     }

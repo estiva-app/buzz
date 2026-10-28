@@ -174,20 +174,22 @@ pub(crate) async fn observe_strict_proof<E>(
 }
 
 /// Bind the request's tenant from its Host header, as every HTTP handler's
-/// row zero does. `None` means the Host bound no community; the caller keeps
-/// its own legacy rejection, and shadow records enforce's verdict first.
+/// row zero does. `Err` means the Host bound no community: the caller keeps
+/// its own legacy rejection for an unmapped host and answers busy or 500 for a
+/// failed lookup ([`crate::tenant::HostRejection`]); shadow records enforce's
+/// verdict first.
 pub(crate) async fn bind_tenant(
     state: &crate::state::AppState,
     headers: &HeaderMap,
-) -> Option<buzz_core::TenantContext> {
+) -> Result<buzz_core::TenantContext, crate::tenant::HostRejection> {
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let tenant = crate::tenant::bind_community(&state.db, raw_host)
         .await
-        .ok();
-    if tenant.is_none() {
+        .map_err(|e| crate::tenant::HostRejection::of(&e));
+    if tenant.is_err() {
         observe_unbound(state, headers).await;
     }
     tenant

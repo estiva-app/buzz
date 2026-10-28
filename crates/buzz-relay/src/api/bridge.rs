@@ -42,13 +42,7 @@ pub(crate) async fn authenticate_member_post(
 ) -> Result<(TenantContext, nostr::PublicKey), Response> {
     let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
         .await
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-            .into_response()
-        })?;
+        .map_err(|rejection| rejection.api_response(super::no_community))?;
 
     let expected_url = nip98_expected_url(&state.config.relay_url, &tenant, path);
 
@@ -970,17 +964,11 @@ pub async fn submit_event(
     use axum::response::IntoResponse as _;
     // Row zero: bind this HTTP request to its community from the request host
     // before any tenant-scoped write, identical to the WS door in `router.rs`.
-    // Unmapped host or lookup failure fails closed with a generic 404 — never a
-    // default tenant, never echoing the host.
+    // An unmapped host fails closed with a generic 404 and an unreachable
+    // database with a busy 503 — never a default tenant, never echoing the host.
     let tenant = crate::nip_fi_shadow::bind_tenant(&state, &headers)
         .await
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-            .into_response()
-        })?;
+        .map_err(|rejection| rejection.api_response(super::no_community))?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/events");
     // In NIP-FI enforce/deny-protected mode, a real NIP-98 event is mandatory —
@@ -1363,18 +1351,12 @@ pub async fn query_events(
     use axum::response::IntoResponse as _;
     // Row zero: bind this HTTP request to its community from the request host
     // before any tenant-scoped read, identical to the WS door in `router.rs`.
-    // An unmapped host or lookup failure fails closed with a generic 404 — never
-    // a default tenant, never echoing the host (so an unauthenticated caller
-    // cannot probe which communities exist on this deployment).
+    // An unmapped host fails closed with a generic 404 and an unreachable
+    // database with a busy 503 — never a default tenant, never echoing the host
+    // (so an unauthenticated caller cannot probe which communities exist).
     let tenant = crate::nip_fi_shadow::bind_tenant(&state, &headers)
         .await
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-            .into_response()
-        })?;
+        .map_err(|rejection| rejection.api_response(super::no_community))?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/query");
     // In NIP-FI enforce/deny-protected mode, a real NIP-98 event is mandatory.
@@ -2062,13 +2044,7 @@ pub async fn count_events(
     // tenant, never echoing the host.
     let tenant = crate::nip_fi_shadow::bind_tenant(&state, &headers)
         .await
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-            .into_response()
-        })?;
+        .map_err(|rejection| rejection.api_response(super::no_community))?;
 
     let url = nip98_expected_url(&state.config.relay_url, &tenant, "/count");
     // In NIP-FI enforce/deny-protected mode, a real NIP-98 event is mandatory.
@@ -2640,9 +2616,10 @@ pub async fn workflow_webhook(
     Query(query): Query<WebhookQuery>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let id = uuid::Uuid::parse_str(&id_str)
-        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid workflow UUID"))?;
+) -> Response {
+    let Ok(id) = uuid::Uuid::parse_str(&id_str) else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid workflow UUID").into_response();
+    };
 
     // Row zero: bind this webhook to its community from the request host before
     // any tenant-scoped lookup or write. The host — not the workflow row —
@@ -2651,20 +2628,48 @@ pub async fn workflow_webhook(
     // community B. Unmapped host, lookup failure, and a workflow that does not
     // exist in *this* community all fail closed with the same generic 404, so a
     // caller cannot probe which hosts or workflow ids exist on other tenants.
+    // An unreachable database is the exception: it answers busy, which it does
+    // before knowing whether the host or workflow exists, so it reveals neither.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+    let busy = || crate::tenant::HostRejection::Busy.api_response(super::no_community);
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let tenant = crate::tenant::bind_community(&state.db, raw_host)
-        .await
-        .map_err(|_| not_found("workflow not found"))?;
-    let community_id = tenant.community();
+    let tenant = match crate::tenant::bind_community(&state.db, raw_host).await {
+        Ok(tenant) => tenant,
+        Err(e) if crate::tenant::HostRejection::of(&e) == crate::tenant::HostRejection::Busy => {
+            return busy();
+        }
+        Err(_) => return not_found("workflow not found").into_response(),
+    };
 
-    let workflow = state
-        .db
-        .get_workflow(community_id, id)
+    let workflow = match state.db.get_workflow(tenant.community(), id).await {
+        Ok(workflow) => workflow,
+        Err(e) if e.is_connection_unavailable() => {
+            tracing::warn!(error = %e, "webhook: database unavailable, answering busy");
+            return busy();
+        }
+        Err(_) => return not_found("workflow not found").into_response(),
+    };
+
+    workflow_webhook_for(state, tenant, id, workflow, query, headers, body)
         .await
-        .map_err(|_| not_found("workflow not found"))?;
+        .into_response()
+}
+
+/// The webhook once its host and workflow are known: the secret check, then
+/// the run.
+async fn workflow_webhook_for(
+    state: Arc<AppState>,
+    tenant: TenantContext,
+    id: uuid::Uuid,
+    workflow: buzz_db::workflow::WorkflowRecord,
+    query: WebhookQuery,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let community_id = tenant.community();
 
     // Verify webhook secret. Prefer header (not logged by proxies); fall back to query param.
     // Until the caller proves the secret, every failure answers like a missing
@@ -2924,13 +2929,7 @@ async fn authorize_moderation_read(
 ) -> Result<TenantContext, Response> {
     let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
         .await
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "relay: no community is configured for this host",
-            )
-            .into_response()
-        })?;
+        .map_err(|rejection| rejection.api_response(super::no_community))?;
 
     let path_with_query = match raw_query {
         Some(q) if !q.is_empty() => format!("{path}?{q}"),

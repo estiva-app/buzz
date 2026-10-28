@@ -650,13 +650,23 @@ fn rewrite_descriptor_urls_for_tenant(
     }
 }
 
+// A busy media door waits as long as every other door.
+const _: () = assert!(
+    buzz_media::error::SERVICE_UNAVAILABLE_RETRY_AFTER_SECS
+        == crate::tenant::RELAY_BUSY_RETRY_AFTER_SECS
+);
+
 async fn bind_media_read_tenant(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<TenantContext, MediaError> {
     crate::nip_fi_shadow::bind_tenant(state, headers)
         .await
-        .ok_or(MediaError::NotFound)
+        .map_err(|rejection| match rejection {
+            crate::tenant::HostRejection::Unmapped => MediaError::NotFound,
+            crate::tenant::HostRejection::Busy => MediaError::ServiceUnavailable,
+            crate::tenant::HostRejection::Failed => MediaError::Internal,
+        })
 }
 
 /// Extract and signature-verify the Blossom auth event for a GET/HEAD read.

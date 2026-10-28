@@ -121,7 +121,7 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
         // `config.relay_url` and not any client-supplied community value.
         let tenant = crate::nip_fi_shadow::bind_tenant(state, &parts.headers)
             .await
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "repository not found").into_response())?;
+            .map_err(|rejection| rejection.text_response("repository not found"))?;
         let expected_url = git_expected_url(
             &state.config.relay_url,
             &tenant,

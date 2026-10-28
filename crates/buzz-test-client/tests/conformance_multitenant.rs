@@ -99,10 +99,11 @@ mod row_zero_host_binding {
     ///      why an unauthenticated NIP-11 probe cannot enumerate communities. A
     ///      future reader must not "fix" this into a 404-everywhere: that would
     ///      break the SPA fallback that legitimately serves mapped hosts here.
-    ///   2. **Generic** — the rejection body is the fixed string the relay uses
-    ///      for *both* "unmapped" and "lookup error" (`router.rs:181`); it must
-    ///      not echo the host or otherwise distinguish the failure mode, so an
-    ///      unauthenticated caller cannot probe which communities exist.
+    ///   2. **Generic** — the rejection body is the fixed unknown-host string
+    ///      (`router.rs`, `HostRejection::Unmapped`); it must not echo the host,
+    ///      so an unauthenticated caller cannot probe which communities exist.
+    ///      A lookup that cannot reach the database answers a generic busy 503
+    ///      instead: it fails before the host is known, so it reveals nothing.
     ///   3. **The WS door fails too** — a raw WebSocket handshake to the unknown
     ///      host is rejected at the upgrade (before any frame is read), not
     ///      accepted-then-bound-to-a-default.
@@ -146,6 +147,11 @@ mod row_zero_host_binding {
             reqwest::StatusCode::NOT_FOUND,
             "unmapped host must fail closed with 404, not fall through to a \
              default tenant (got {unknown_status})"
+        );
+        // Byte for byte: an unknown host keeps the answer it always had.
+        assert_eq!(
+            unknown_body, "relay: no community is configured for this host",
+            "the unknown-host answer must not change"
         );
         assert_ne!(
             mapped_status,

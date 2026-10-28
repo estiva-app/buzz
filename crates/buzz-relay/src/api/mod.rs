@@ -26,6 +26,18 @@ pub(crate) fn api_error(status: StatusCode, msg: &str) -> (StatusCode, Json<serd
     (status, Json(serde_json::json!({ "error": msg })))
 }
 
+/// The unknown-host answer of the JSON doors, kept byte for byte: only a host
+/// that maps to no community gets it (a failed lookup answers busy or 500, see
+/// [`crate::tenant::HostRejection`]).
+pub(crate) fn no_community() -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    api_error(
+        StatusCode::NOT_FOUND,
+        "relay: no community is configured for this host",
+    )
+    .into_response()
+}
+
 pub(crate) fn internal_error(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
     tracing::error!("Internal error: {msg}");
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
@@ -37,7 +49,9 @@ pub(crate) fn internal_error(msg: &str) -> (StatusCode, Json<serde_json::Value>)
 pub(crate) const QUERY_TIMED_OUT: &str = "query timed out";
 
 /// Map a DB read failure: a statement-deadline cancel becomes a distinct
-/// 503 `query timed out`; anything else stays a generic 500.
+/// 503 `query timed out`; an unreachable database the busy 503 (without the
+/// `Retry-After` this error type cannot carry; clients decide on the status);
+/// anything else stays a generic 500.
 pub(crate) fn db_read_error(
     context: &str,
     e: &buzz_db::DbError,
@@ -45,6 +59,10 @@ pub(crate) fn db_read_error(
     if e.is_statement_cancelled() {
         tracing::warn!("{context}: {e}");
         return api_error(StatusCode::SERVICE_UNAVAILABLE, QUERY_TIMED_OUT);
+    }
+    if e.is_connection_unavailable() {
+        tracing::warn!("{context}: {e}");
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, crate::tenant::RELAY_BUSY);
     }
     internal_error(&format!("{context}: {e}"))
 }

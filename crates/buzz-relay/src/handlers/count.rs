@@ -88,7 +88,10 @@ pub async fn handle_count(
         Ok(ids) => ids,
         Err(e) => {
             warn!(sub_id = %sub_id, "Failed to get accessible channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+            conn.send(RelayMessage::closed(
+                &sub_id,
+                super::req::db_error_closed_reason(&e),
+            ));
             return;
         }
     };
@@ -116,7 +119,10 @@ pub async fn handle_count(
         Ok(ids) => ids,
         Err(e) => {
             warn!(sub_id = %sub_id, "Failed to get readable named-only channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+            conn.send(RelayMessage::closed(
+                &sub_id,
+                super::req::db_error_closed_reason(&e),
+            ));
             return;
         }
     };
@@ -178,7 +184,10 @@ pub async fn handle_count(
             .await
             {
                 warn!(sub_id = %sub_id, "Channel membership confirmation failed: {e}");
-                conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+                conn.send(RelayMessage::closed(
+                    &sub_id,
+                    super::req::db_error_closed_reason(&e),
+                ));
                 return;
             }
             if let Err(e) = super::system_channels::keep_repaired_named_only_channels_named(
@@ -191,7 +200,10 @@ pub async fn handle_count(
             .await
             {
                 warn!(sub_id = %sub_id, "Failed to classify repaired channels: {e}");
-                conn.send(RelayMessage::closed(&sub_id, "error: database error"));
+                conn.send(RelayMessage::closed(
+                    &sub_id,
+                    super::req::db_error_closed_reason(&e),
+                ));
                 return;
             }
             let filter_scope = super::system_channels::filter_channel_scope(
@@ -243,7 +255,7 @@ pub async fn handle_count(
                     Err(e) => {
                         conn.send(RelayMessage::closed(
                             &sub_id,
-                            &super::req::db_read_closed_reason(&e),
+                            super::req::db_read_closed_reason(&e),
                         ));
                         return;
                     }
@@ -280,7 +292,7 @@ pub async fn handle_count(
                     Err(e) => {
                         conn.send(RelayMessage::closed(
                             &sub_id,
-                            &super::req::db_read_closed_reason(&e),
+                            super::req::db_read_closed_reason(&e),
                         ));
                         return;
                     }
@@ -330,7 +342,7 @@ pub async fn handle_count(
                     Err(e) => {
                         conn.send(RelayMessage::closed(
                             &sub_id,
-                            &super::req::db_read_closed_reason(&e),
+                            super::req::db_read_closed_reason(&e),
                         ));
                         return;
                     }
@@ -366,7 +378,7 @@ pub async fn handle_count(
                     Err(e) => {
                         conn.send(RelayMessage::closed(
                             &sub_id,
-                            &super::req::db_read_closed_reason(&e),
+                            super::req::db_read_closed_reason(&e),
                         ));
                         return;
                     }

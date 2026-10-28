@@ -49,20 +49,106 @@ pub trait HostResolver: Send + Sync {
 #[derive(Debug)]
 pub enum BindError<E> {
     /// The host did not map to any community on this deployment. Callers MUST
-    /// reject the request with a *generic* error — never echo the host back or
-    /// distinguish "unmapped" from other failures, so an unauthenticated
-    /// caller cannot probe which hosts exist.
+    /// reject the request with a *generic* error that never echoes the host,
+    /// so an unauthenticated caller cannot probe which hosts exist.
     UnmappedHost,
     /// The resolution lookup itself failed (e.g. database error). Treated as
     /// fail-closed: the request is rejected, never admitted to a default tenant.
+    /// It fails before the relay knows whether the host exists, so answering it
+    /// differently from [`BindError::UnmappedHost`] reveals nothing about hosts
+    /// (see [`HostRejection`]).
     Lookup(E),
+}
+
+/// Body of the busy answer: the relay could not reach its database (a full or
+/// closed pool, or lost I/O). Generic, never echoing the host. Clients decide
+/// on the 503 status or the `error: relay busy` CLOSED prefix, not this prose.
+pub const RELAY_BUSY: &str = "relay busy, retry shortly";
+
+/// `Retry-After` seconds sent with a busy 503.
+pub const RELAY_BUSY_RETRY_AFTER_SECS: u64 = 5;
+
+/// How a request door answers a host that bound no community.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRejection {
+    /// The host maps to no community: the door's own unknown-host answer,
+    /// byte for byte.
+    Unmapped,
+    /// The lookup could not reach the database: a 503 with `Retry-After` and
+    /// [`RELAY_BUSY`]. Retrying fixes it.
+    Busy,
+    /// Any other lookup failure: a generic 500, never the unknown-host text.
+    Failed,
+}
+
+impl HostRejection {
+    /// Classify a failed bind and log the real reason (the client never sees it).
+    pub fn of(error: &BindError<buzz_db::DbError>) -> Self {
+        match error {
+            BindError::UnmappedHost => Self::Unmapped,
+            BindError::Lookup(e) if e.is_connection_unavailable() => {
+                tracing::warn!(error = %e, "host lookup: database unavailable, answering busy");
+                Self::Busy
+            }
+            BindError::Lookup(e) => {
+                tracing::error!(error = %e, "host lookup failed");
+                Self::Failed
+            }
+        }
+    }
+
+    /// The answer for a JSON API door: `unmapped` builds the door's existing
+    /// unknown-host response; busy and failed get `{"error": …}` bodies.
+    pub fn api_response(
+        self,
+        unmapped: impl FnOnce() -> axum::response::Response,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        match self {
+            Self::Unmapped => unmapped(),
+            Self::Busy => (
+                busy_headers(),
+                crate::api::api_error(axum::http::StatusCode::SERVICE_UNAVAILABLE, RELAY_BUSY),
+            )
+                .into_response(),
+            Self::Failed => crate::api::api_error(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "internal server error",
+            )
+            .into_response(),
+        }
+    }
+
+    /// The answer for a plain-text door (the WebSocket upgrade).
+    pub fn text_response(self, unmapped: &'static str) -> axum::response::Response {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+        match self {
+            Self::Unmapped => (StatusCode::NOT_FOUND, unmapped).into_response(),
+            Self::Busy => {
+                (StatusCode::SERVICE_UNAVAILABLE, busy_headers(), RELAY_BUSY).into_response()
+            }
+            Self::Failed => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
+        }
+    }
+}
+
+fn busy_headers() -> [(axum::http::HeaderName, String); 1] {
+    [(
+        axum::http::header::RETRY_AFTER,
+        RELAY_BUSY_RETRY_AFTER_SECS.to_string(),
+    )]
 }
 
 /// Bind a raw connection host to a [`TenantContext`], failing closed.
 ///
 /// This is the single row-zero entry point. It normalizes the host with the
 /// one shared rule, resolves it, and on any non-success (unmapped *or* lookup
-/// error) returns a [`BindError`] the caller turns into a generic rejection.
+/// error) returns a [`BindError`] the caller turns into a [`HostRejection`].
 /// There is deliberately no path that yields a default or fallback community.
 ///
 /// The returned [`TenantContext`] carries the *normalized* host, so downstream
@@ -255,6 +341,79 @@ mod tests {
         };
         let err = bind_community(&r, "relay.example").await.unwrap_err();
         assert!(matches!(err, BindError::Lookup("db down")));
+    }
+
+    /// An unreachable database is busy, any other lookup failure is a generic
+    /// 500, and only an unmapped host keeps the door's unknown-host answer —
+    /// on the JSON and the plain-text doors alike.
+    #[tokio::test]
+    async fn host_rejection_answers_busy_only_for_an_unreachable_database() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse as _;
+
+        let lookup = |e: sqlx::Error| BindError::Lookup(buzz_db::DbError::Sqlx(e));
+        let io = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        let rows = [
+            (BindError::UnmappedHost, HostRejection::Unmapped),
+            (lookup(sqlx::Error::PoolTimedOut), HostRejection::Busy),
+            (lookup(sqlx::Error::PoolClosed), HostRejection::Busy),
+            (lookup(sqlx::Error::Io(io())), HostRejection::Busy),
+            (lookup(sqlx::Error::RowNotFound), HostRejection::Failed),
+        ];
+        for (error, expected) in rows {
+            assert_eq!(HostRejection::of(&error), expected, "{error:?}");
+        }
+
+        async fn answer(resp: axum::response::Response) -> (StatusCode, Option<String>, String) {
+            let status = resp.status();
+            let retry = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .map(|v| v.to_str().expect("ascii").to_owned());
+            let body = axum::body::to_bytes(resp.into_body(), 4096)
+                .await
+                .expect("body");
+            (status, retry, String::from_utf8_lossy(&body).into_owned())
+        }
+        let unmapped = || (StatusCode::NOT_FOUND, "door's own").into_response();
+        let five = Some("5".to_owned());
+
+        assert_eq!(
+            answer(HostRejection::Unmapped.api_response(unmapped)).await,
+            (StatusCode::NOT_FOUND, None, "door's own".into())
+        );
+        assert_eq!(
+            answer(HostRejection::Busy.api_response(unmapped)).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                five.clone(),
+                r#"{"error":"relay busy, retry shortly"}"#.into()
+            )
+        );
+        assert_eq!(
+            answer(HostRejection::Failed.api_response(unmapped)).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                r#"{"error":"internal server error"}"#.into()
+            )
+        );
+        assert_eq!(
+            answer(HostRejection::Unmapped.text_response("door's own")).await,
+            (StatusCode::NOT_FOUND, None, "door's own".into())
+        );
+        assert_eq!(
+            answer(HostRejection::Busy.text_response("door's own")).await,
+            (StatusCode::SERVICE_UNAVAILABLE, five, RELAY_BUSY.into())
+        );
+        assert_eq!(
+            answer(HostRejection::Failed.text_response("door's own")).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                "internal server error".into()
+            )
+        );
     }
 
     mod redteam_attack2 {

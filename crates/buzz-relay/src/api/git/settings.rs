@@ -172,7 +172,9 @@ async fn authenticate(
 ) -> Result<SettingsAuth, Response> {
     let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
         .await
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "repository not found"))?;
+        .map_err(|rejection| {
+            rejection.api_response(|| error(StatusCode::NOT_FOUND, "repository not found"))
+        })?;
     let url = bridge::nip98_expected_url(&state.config.relay_url, &tenant, path);
     let method = if body.is_some() { "POST" } else { "GET" };
     let require_payload = body.is_some();

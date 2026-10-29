@@ -29,6 +29,72 @@ pub enum ArtifactOutcome {
 /// outside every channel the sender was authorized for.
 pub const HEAD_UNAVAILABLE: &str = "artifact head unavailable";
 
+/// Refusal for a create whose identity is taken. Estiva gives a channel's id
+/// and an old-shape file's `d` the same answer as upstream's taken artifact, so
+/// a client retries every one the same way and learns nothing about which.
+pub const IDENTITY_TAKEN: &str = "artifact identity is taken";
+
+/// Old-shape file kinds whose `d` a new artifact may not take: a Peek topic, a
+/// Leaf document, a project and an issue, any author, deleted ones included.
+const OLD_FILE_KINDS: [i32; 4] = [
+    buzz_core::kind::KIND_FILE as i32,
+    buzz_core::kind::KIND_DOCUMENT as i32,
+    buzz_core::kind::KIND_LL_PROJECT as i32,
+    buzz_core::kind::KIND_LL_ISSUE as i32,
+];
+
+/// Lock `id` the way [`Db::accept_artifact`] locks an artifact's identity, so a
+/// channel and an artifact are never created on one id at once, then say
+/// whether an artifact holds it, deleted or retired included (a head stays
+/// after both). A channel create calls this inside its own transaction.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
+pub(crate) async fn lock_id_held_by_artifact(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    id: Uuid,
+) -> Result<bool> {
+    lock_identity(conn, community, id).await?;
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM artifact_heads WHERE community_id=$1 AND artifact_id=$2)",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .fetch_one(conn)
+    .await?)
+}
+
+async fn lock_identity(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    id: Uuid,
+) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("artifact:{}:{}", community.as_uuid(), id))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Whether a new artifact's `d` is a channel's id (Folders, DMs, conversation
+/// spaces, soft-deleted ones included) or an old-shape file's `d`. Read under
+/// the identity lock, so a channel created on it after this check waits.
+async fn id_held_outside_artifacts(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    id: Uuid,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE community_id=$1 AND id=$2) \
+         OR EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND kind=ANY($3) AND tags @> $4)",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .bind(OLD_FILE_KINDS.as_slice())
+    .bind(serde_json::json!([["d", id.to_string()]]))
+    .fetch_one(conn)
+    .await?)
+}
+
 fn invalid(message: &str) -> DbError {
     DbError::InvalidData(message.into())
 }
@@ -70,6 +136,30 @@ impl Db {
         .await?)
     }
 
+    /// Estiva: how many artifacts are homed in `channel`, deleted ones included
+    /// (a restore needs its home) and retired ones not (their current revision
+    /// was redacted, so nothing shows them). A Folder delete is refused while
+    /// this is above zero.
+    pub async fn count_artifacts_homed_in(
+        &self,
+        community: CommunityId,
+        channel: Uuid,
+    ) -> Result<i64> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM artifact_heads a JOIN events e ON e.community_id=a.community_id AND e.id=a.event_id \
+             WHERE a.community_id=$1 AND a.channel_id=$2 AND e.deleted_at IS NULL",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
     /// Current home channel, read before authorizing a move's source.
     pub async fn artifact_home(
         &self,
@@ -107,10 +197,7 @@ impl Db {
             .execute(tx.conn())
             .await?;
         // A coordinate lock handles the missing-row create race as well as edits.
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-            .bind(format!("artifact:{}:{}", community.as_uuid(), env.id))
-            .execute(tx.conn())
-            .await?;
+        lock_identity(tx.conn(), community, env.id).await?;
         let duplicate: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM artifact_revisions WHERE community_id=$1 AND event_id=$2)",
         )
@@ -133,10 +220,12 @@ impl Db {
             .as_ref()
             .and_then(|h| h.get::<Option<Vec<u8>>, _>("root"));
         match (&head, env.op) {
-            (Some(_), ArtifactOp::Create) => {
-                return Ok(ArtifactOutcome::Conflict("artifact identity is taken"))
+            (Some(_), ArtifactOp::Create) => return Ok(ArtifactOutcome::Conflict(IDENTITY_TAKEN)),
+            (None, ArtifactOp::Create) => {
+                if id_held_outside_artifacts(tx.conn(), community, env.id).await? {
+                    return Ok(ArtifactOutcome::Conflict(IDENTITY_TAKEN));
+                }
             }
-            (None, ArtifactOp::Create) => {}
             (None, _) => return Ok(ArtifactOutcome::Conflict(HEAD_UNAVAILABLE)),
             // The caller authorized writes only in `h`, or for a move in the
             // source it read before this transaction. A head anywhere else

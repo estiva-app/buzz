@@ -18,6 +18,12 @@ pub(crate) async fn accept(
     let env = buzz_core::artifact::validate(event)
         .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     verify_revision_auth(event)?;
+    // Estiva: a file keeps its home. Listing it in another Folder is a Folder
+    // command; who may read a moved file waits for the navigation rework.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
+    if env.op == ArtifactOp::Move {
+        return Err(IngestError::Rejected(MOVE_REFUSED.into()));
+    }
     let source = if env.op == ArtifactOp::Move {
         let source = state
             .db
@@ -67,6 +73,10 @@ pub(crate) async fn accept(
         message: String::new(),
     })
 }
+
+/// Why an artifact `move` is refused on this relay.
+pub(crate) const MOVE_REFUSED: &str =
+    "restricted: a file stays in its home Folder; list it in another Folder instead of moving it";
 
 fn head_unavailable() -> IngestError {
     IngestError::CanvasConflict(format!("conflict: {}", buzz_db::artifact::HEAD_UNAVAILABLE))

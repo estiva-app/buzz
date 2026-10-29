@@ -2744,14 +2744,13 @@ async fn ingest_event_inner(
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
 
-    // Estiva: upstream's artifacts (NIP-AR) would be a second file model, so
-    // the relay refuses them until a project adopts them by turning on the
-    // `artifacts` feature (Miky, 2026-10-27, fd9fd483). Their removals (45011)
-    // are relay-only above, so with no revision accepted none is ever written.
-    if !cfg!(feature = "artifacts") && kind_u32 == buzz_core::kind::KIND_ARTIFACT {
-        return Err(IngestError::Rejected(
-            "restricted: artifacts are not accepted on this relay".into(),
-        ));
+    // Estiva: until the move to artifacts finishes, a switch refuses the old
+    // shape of a project so nothing is written to it after its copy is taken.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
+    if state.config.refuse_old_projects {
+        if let Some(reason) = old_project_refusal(&event) {
+            return Err(IngestError::Rejected(reason.into()));
+        }
     }
 
     // Share the event with the verify task via Arc instead of deep-cloning it
@@ -3750,8 +3749,14 @@ async fn ingest_event_inner(
             .db
             .create_channel_with_event(tenant.community(), create.channel_id, channel, &event)
             .await
-            .map_err(|e| IngestError::Internal(format!("error: {e}")))?
-        {
+            .map_err(|e| match e {
+                buzz_db::DbError::AccessDenied(reason)
+                    if reason == buzz_db::channel::CHANNEL_ID_HELD_BY_FILE =>
+                {
+                    IngestError::Rejected(format!("duplicate: {reason}"))
+                }
+                e => IngestError::Internal(format!("error: {e}")),
+            })? {
             buzz_db::channel::ChannelCreate::Created(stored) => {
                 metrics::counter!(
                     "buzz_channels_created_total",
@@ -3969,6 +3974,63 @@ async fn ingest_event_inner(
         accepted: true,
         message,
     })
+}
+
+/// Why a client's event is refused while the old-shape project fence is on, or
+/// `None`. Refused: a kind:30850 project record, and anything naming one by its
+/// address in an `a` or `A` tag: a change, an issue's root, a comment, a
+/// listing. A kind:5 passes, because the move deletes the old records with it.
+/// Only the event's own tags are read, never what is stored.
+fn old_project_refusal(event: &Event) -> Option<&'static str> {
+    let kind = event_kind_u32(event);
+    if kind == KIND_DELETION {
+        return None;
+    }
+    let old_address = format!("{KIND_LL_PROJECT}:");
+    let names_old_project = event.tags.iter().any(|tag| {
+        let parts = tag.as_slice();
+        matches!(parts.first().map(String::as_str), Some("a" | "A"))
+            && parts.get(1).is_some_and(|v| v.starts_with(&old_address))
+    });
+    (kind == KIND_LL_PROJECT || names_old_project).then_some(
+        "restricted: projects are now saved in their new shape; reload the app and save again",
+    )
+}
+
+#[cfg(test)]
+mod old_project_fence_tests {
+    use super::old_project_refusal;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    fn event(kind: u16, tags: &[[&str; 2]]) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags.iter().map(|t| Tag::parse(*t).unwrap()))
+            .sign_with_keys(&Keys::generate())
+            .unwrap()
+    }
+
+    #[test]
+    fn refuses_the_old_shape_and_nothing_else() {
+        let old = "30850:aa:5f0c";
+        for (kind, tags, refused) in [
+            (30850, vec![["d", "5f0c"]], true),
+            (1851, vec![["a", old]], true),
+            (30851, vec![["a", old]], true),
+            (1111, vec![["A", old], ["a", old]], true),
+            (1852, vec![["a", old]], true),
+            (5, vec![["a", old]], false),
+            (1111, vec![["A", "30851:aa:x"]], false),
+            (1111, vec![["O", "5f0c"]], false),
+            (45010, vec![["d", "5f0c"]], false),
+            (9, vec![["e", old]], false),
+        ] {
+            assert_eq!(
+                old_project_refusal(&event(kind, &tags)).is_some(),
+                refused,
+                "kind {kind} {tags:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

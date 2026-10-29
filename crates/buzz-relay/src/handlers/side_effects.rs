@@ -1016,6 +1016,14 @@ pub async fn validate_admin_event(
                 .await
                 .map(|stored| folder_contents_of(&stored).len())
                 .unwrap_or(0);
+            // Estiva: an artifact is filed by its home `h` too. A deleted one
+            // counts, so a Folder delete never leaves it unrestorable; only an
+            // admin's separate action removes a file for good.
+            let homed = state
+                .db
+                .count_artifacts_homed_in(tenant.community(), channel_id)
+                .await?;
+            let contained = contained + homed;
             let files = contained as usize + placed;
             if files > 0 {
                 return Err(anyhow::anyhow!(
@@ -1473,23 +1481,17 @@ async fn handle_folder_command(
     let op = extract_tag_value(event, "op")
         .ok_or_else(|| anyhow::anyhow!("folder command needs an op tag: add, remove or set"))?;
 
-    // Addresses the command acts on, in the order given. A folder's order is
+    // Entries the command acts on, in the order given. A folder's order is
     // the folder's, so it is preserved rather than sorted.
-    let named: Vec<String> = event
-        .tags
-        .iter()
-        .filter(|t| t.kind().to_string() == "a")
-        .filter_map(|t| t.content().map(|v| v.to_string()))
-        .filter(|v| !v.is_empty())
-        .collect();
+    let named = folder_entries(event);
 
     // One read of the existing state, used for both the contents and the name.
     let existing = load_folder_state(tenant, state, channel_id).await;
-    let current: Vec<String> = existing
+    let current: Vec<FolderEntry> = existing
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    let next: Vec<String> = match op.as_str() {
+    let next: Vec<FolderEntry> = match op.as_str() {
         "set" => dedup_preserving_order(named),
         "add" => {
             let mut out = current.clone();
@@ -1521,8 +1523,62 @@ async fn handle_folder_command(
     Ok(())
 }
 
-fn dedup_preserving_order(addresses: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(addresses.len());
+/// One entry of a Folder's listing: `("a", <address>)` names an old-shape file
+/// by its address, `("o", <d>)` a file by its id (Estiva, record
+/// a-file-is-named-by-its-id-in-a-capital-and-small-tag). Both kinds share one
+/// order, and an entry is kept as its tag, so the state reads back as written.
+type FolderEntry = (String, String);
+
+/// The `a` and `o` entries an event names, in order, empty values skipped.
+fn folder_entries(event: &Event) -> Vec<FolderEntry> {
+    event
+        .tags
+        .iter()
+        .filter_map(|t| {
+            let name = t.kind().to_string();
+            let value = t.content()?;
+            (matches!(name.as_str(), "a" | "o") && !value.is_empty())
+                .then(|| (name, value.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod folder_entry_tests {
+    use super::folder_entries;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    #[test]
+    fn a_listing_keeps_addresses_and_ids_in_one_order() {
+        let event = EventBuilder::new(Kind::Custom(1852), "")
+            .tags(
+                [
+                    ["h", "f"],
+                    ["op", "add"],
+                    ["a", "30851:aa:x"],
+                    ["o", "5f0c"],
+                    ["o", ""],
+                    ["O", "9b1d"],
+                    ["a", "30840:aa:y"],
+                ]
+                .map(|t| Tag::parse(t).unwrap()),
+            )
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        assert_eq!(
+            folder_entries(&event),
+            vec![
+                pair("a", "30851:aa:x"),
+                pair("o", "5f0c"),
+                pair("a", "30840:aa:y")
+            ]
+        );
+    }
+}
+
+fn dedup_preserving_order(addresses: Vec<FolderEntry>) -> Vec<FolderEntry> {
+    let mut out: Vec<FolderEntry> = Vec::with_capacity(addresses.len());
     for address in addresses {
         if !out.contains(&address) {
             out.push(address);
@@ -1560,14 +1616,8 @@ fn folder_state_query(tenant: &TenantContext, channel_id: Uuid) -> buzz_db::even
     }
 }
 
-fn folder_contents_of(stored: &buzz_core::StoredEvent) -> Vec<String> {
-    stored
-        .event
-        .tags
-        .iter()
-        .filter(|t| t.kind().to_string() == "a")
-        .filter_map(|t| t.content().map(|v| v.to_string()))
-        .collect()
+fn folder_contents_of(stored: &buzz_core::StoredEvent) -> Vec<FolderEntry> {
+    folder_entries(&stored.event)
 }
 
 fn folder_name_of(stored: &buzz_core::StoredEvent) -> Option<String> {
@@ -1588,7 +1638,7 @@ async fn emit_folder_state(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
-    contents: &[String],
+    contents: &[FolderEntry],
     name: Option<&str>,
 ) -> anyhow::Result<()> {
     let folder_id = channel_id.to_string();
@@ -1596,8 +1646,8 @@ async fn emit_folder_state(
     if let Some(name) = name {
         tags.push(Tag::parse(["name", name])?);
     }
-    for address in contents {
-        tags.push(Tag::parse(["a", address])?);
+    for (tag, value) in contents {
+        tags.push(Tag::parse([tag.as_str(), value.as_str()])?);
     }
 
     // An addressable replacement must not go backwards in time, and two

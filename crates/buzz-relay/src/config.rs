@@ -306,6 +306,13 @@ pub struct Config {
     /// Default: `false`. Set via `BUZZ_ALLOW_NIP_OA_AUTH=true`.
     pub allow_nip_oa_auth: bool,
 
+    /// Estiva: refuse the old shape of a project (a kind:30850, or anything a
+    /// client signs that names one in an `a` or `A` tag, except a kind:5) while
+    /// projects move to artifacts. Advertised in NIP-11's `artifacts` block.
+    ///
+    /// Default: `false`. Set via `BUZZ_REFUSE_OLD_PROJECTS=true`.
+    pub refuse_old_projects: bool,
+
     /// Relay-owned KLIPY integration. Unset means GIF search is not advertised
     /// and its proxy routes return 404.
     pub klipy: Option<KlipyConfig>,
@@ -896,6 +903,8 @@ impl Config {
         let allow_nip_oa_auth = std::env::var("BUZZ_ALLOW_NIP_OA_AUTH")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
+
+        let refuse_old_projects = parse_bool("BUZZ_REFUSE_OLD_PROJECTS", false)?;
 
         let klipy = std::env::var("BUZZ_KLIPY_API_KEY")
             .ok()
@@ -1523,6 +1532,7 @@ impl Config {
             relay_operator_pubkeys,
             operator_listener_delivery_urls,
             allow_nip_oa_auth,
+            refuse_old_projects,
             klipy,
             media,
             media_max_concurrent_uploads,
@@ -1864,6 +1874,10 @@ mod tests {
         assert!(
             !config.allow_nip_oa_auth,
             "allow_nip_oa_auth should default to false"
+        );
+        assert!(
+            !config.refuse_old_projects,
+            "the old-shape project fence should default to off"
         );
         assert!(
             !config.serve_git_web_gui,

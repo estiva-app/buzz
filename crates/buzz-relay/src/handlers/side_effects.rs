@@ -1026,8 +1026,15 @@ pub async fn validate_admin_event(
             let contained = contained + homed;
             let files = contained as usize + placed;
             if files > 0 {
+                // A deleted file can be neither seen nor moved, so say how
+                // it goes for good: its author's or an admin's redaction.
+                let deleted = if homed > 0 {
+                    "; a deleted file counts until its author or an admin removes it for good"
+                } else {
+                    ""
+                };
                 return Err(anyhow::anyhow!(
-                    "folder holds {files} file(s) ({contained} filed in it, {placed} placed by its state); a delete would hide them all — remove them first"
+                    "folder holds {files} file(s) ({contained} filed in it, {placed} placed by its state); a delete would hide them all — remove them first{deleted}"
                 ));
             }
             Ok(())

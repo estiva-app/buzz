@@ -3993,7 +3993,7 @@ fn old_project_refusal(event: &Event) -> Option<&'static str> {
             && parts.get(1).is_some_and(|v| v.starts_with(&old_address))
     });
     (kind == KIND_LL_PROJECT || names_old_project).then_some(
-        "restricted: projects are now saved in their new shape; reload the app and save again",
+        "restricted: projects have moved to a new format; reload the app and try again",
     )
 }
 

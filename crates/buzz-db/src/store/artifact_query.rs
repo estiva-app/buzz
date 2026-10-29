@@ -28,8 +28,12 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
+        // Estiva: a list without text never reads the text either; the caller
+        // leaves the empty `content` (and the `sig` it no longer matches) out.
         let mut qb = QueryBuilder::<sqlx::Postgres>::new(if count {
             "SELECT count(*) AS count FROM events e "
+        } else if query.omit_content {
+            "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,''::text AS content,e.sig,e.received_at,e.channel_id FROM events e "
         } else {
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id FROM events e "
         });

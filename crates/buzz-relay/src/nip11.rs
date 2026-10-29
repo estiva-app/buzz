@@ -37,9 +37,9 @@ pub struct RelayInfo {
     /// Opt-in, host-bound private accessory API; separate from legacy NIP-RS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_v1: Option<BuzzV1Descriptor>,
-    /// NIP-AR artifact query transport and enforced resource limits. Left out
-    /// unless the `artifacts` feature is on: until a project adopts them the
-    /// relay refuses artifacts, so it does not advertise them.
+    /// NIP-AR artifact query transport and enforced resource limits, plus
+    /// Estiva's `omit` list option and whether the old-shape project fence is
+    /// on (`refuses_old_projects`, set per deployment by [`nip11_document`]).
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub artifacts: serde_json::Value,
     /// Relay operator's public key (hex), if published.
@@ -286,11 +286,12 @@ impl RelayInfo {
             icon: icon.filter(|s| !s.is_empty()).map(|s| s.to_string()),
             read_state_snapshot: None,
             buzz_v1: None,
-            artifacts: if cfg!(feature = "artifacts") {
+            artifacts: {
                 serde_json::json!({
                     "version": 1, "revision_kind": 45010, "removal_kind": 45011,
                     "query": "/query", "count": "/count",
                     "modes": ["current", "history"],
+                    "omit": ["content"], "moves": false, "refuses_old_projects": false,
                     "websocket_query_extensions": false,
                     "max_tags": buzz_core::artifact::MAX_TAGS,
                     "max_tag_name_bytes": buzz_core::artifact::MAX_TAG_NAME_BYTES,
@@ -301,8 +302,6 @@ impl RelayInfo {
                     "max_page_size": buzz_core::artifact::MAX_PAGE_SIZE,
                     "max_offset": buzz_core::artifact::MAX_OFFSET, "max_filters": 1, "query_timeout_ms": 2000
                 })
-            } else {
-                serde_json::Value::Null
             },
             pubkey: None,
             contact: None,
@@ -398,6 +397,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    info.artifacts["refuses_old_projects"] = state.config.refuse_old_projects.into();
     if let Ok(tenant) = crate::tenant::bind_community(&state.db, raw_host).await {
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_CHANNELS, MAX_INTENTS};
@@ -610,11 +610,10 @@ mod tests {
         assert_eq!(info.software, "https://github.com/block/buzz");
     }
 
-    /// The relay refuses artifacts until a project adopts them (fd9fd483), so
-    /// it must not advertise them to clients either.
-    #[cfg(not(feature = "artifacts"))]
+    /// Artifacts are advertised with Estiva's list option, the move refusal
+    /// and the old-shape project fence, which starts off.
     #[test]
-    fn artifacts_are_not_advertised() {
+    fn artifacts_are_advertised_with_estivas_rules() {
         let info = RelayInfo::build(
             None,
             None,
@@ -625,7 +624,11 @@ mod tests {
             None,
         );
         let json = serde_json::to_value(&info).expect("serialize");
-        assert!(json.get("artifacts").is_none(), "{json}");
+        let artifacts = &json["artifacts"];
+        assert_eq!(artifacts["revision_kind"], 45010, "{json}");
+        assert_eq!(artifacts["omit"], serde_json::json!(["content"]));
+        assert_eq!(artifacts["moves"], false);
+        assert_eq!(artifacts["refuses_old_projects"], false);
     }
 
     #[test]

@@ -65,7 +65,7 @@ async fn execute(
     }
     let events = events
         .into_iter()
-        .map(|e| serde_json::to_value(e.event))
+        .map(|e| serde_json::to_value(e.event).map(|row| list_row(row, query.omit_content)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| {
             api_error(
@@ -74,4 +74,37 @@ async fn execute(
             )
         })?;
     Ok(Json(Value::Array(events)))
+}
+
+/// A current-state row as served. Without its text, a row drops `content` and
+/// the `sig` that no longer matches, and names both in `omitted`, so nobody
+/// mistakes it for an artifact whose text is empty (never `"content": ""`).
+fn list_row(mut row: Value, omit_content: bool) -> Value {
+    if omit_content {
+        if let Some(object) = row.as_object_mut() {
+            object.remove("content");
+            object.remove("sig");
+            object.insert("omitted".into(), serde_json::json!(["content", "sig"]));
+        }
+    }
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::list_row;
+    use serde_json::json;
+
+    #[test]
+    fn a_row_without_text_says_so_and_keeps_its_id_and_tags() {
+        let event = json!({"id":"aa","pubkey":"bb","created_at":1,"kind":45010,
+            "tags":[["status","active"]],"content":"","sig":"cc"});
+        let row = list_row(event.clone(), true);
+        assert_eq!(
+            row,
+            json!({"id":"aa","pubkey":"bb","created_at":1,"kind":45010,
+                "tags":[["status","active"]],"omitted":["content","sig"]})
+        );
+        assert_eq!(list_row(event.clone(), false), event);
+    }
 }

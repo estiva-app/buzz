@@ -136,6 +136,7 @@ pub async fn create_channel(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    refuse_artifact_id(&mut tx, community_id, id).await?;
 
     sqlx::query(
         r#"
@@ -335,8 +336,28 @@ pub(crate) async fn create_channel_with_event(
     Ok(ChannelCreate::Created(Box::new(stored)))
 }
 
+/// The refusal for a channel created on an artifact's id.
+pub const CHANNEL_ID_HELD_BY_FILE: &str = "a file already has this id";
+
+/// Estiva: refuse a channel on an id an artifact holds, deleted or retired
+/// included, under the lock an artifact create takes, so a link by id always
+/// names one thing. Every channel insert runs this inside its transaction.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
+async fn refuse_artifact_id(
+    tx: &mut crate::AdmittedTx,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<()> {
+    if crate::store::artifact::lock_id_held_by_artifact(tx.conn(), community_id, channel_id).await?
+    {
+        return Err(DbError::AccessDenied(CHANNEL_ID_HELD_BY_FILE.into()));
+    }
+    Ok(())
+}
+
 /// Inserts the channel row, its owner and its initial members on `tx`.
 /// Returns `false`, having written nothing, when `channel_id` already exists.
+/// Refuses, with [`CHANNEL_ID_HELD_BY_FILE`], an id an artifact holds.
 async fn insert_channel_rows(
     tx: &mut crate::AdmittedTx,
     channel_id: Uuid,
@@ -371,6 +392,8 @@ async fn insert_channel_rows(
     if name.trim().is_empty() {
         return Err(DbError::InvalidData("channel name is required".into()));
     }
+
+    refuse_artifact_id(tx, community_id, channel_id).await?;
 
     let rows_affected = sqlx::query(
         r#"

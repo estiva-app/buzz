@@ -248,7 +248,14 @@ mod tests {
         );
         let query = parse_query(&json!({"artifact":"current","#project":["p"]})).unwrap();
         assert_eq!(query.view, ArtifactView::Current);
+        assert!(!query.omit_content);
+        let list = parse_query(&json!({"artifact":"current","omit":["content"]})).unwrap();
+        assert!(list.omit_content);
         for invalid in [
+            json!({"artifact":"current","omit":["title"]}),
+            json!({"artifact":"current","omit":"content"}),
+            json!({"artifact":"current","omit":[]}),
+            json!({"artifact":"history","#d":["x"],"omit":["content"]}),
             json!({"artifact":"lookup","#d":["x"]}),
             json!({"artifact":"history"}),
             json!({"artifact":"current","kinds":[45011]}),
@@ -289,6 +296,12 @@ pub struct ArtifactQuery {
     pub limit: i64,
     /// Bounded page offset.
     pub offset: i64,
+    /// Estiva: `"omit": ["content"]` on a current-state query. Each row then
+    /// leaves out `content` and `sig` and says so in `"omitted"`, so a list
+    /// stays the same size however long its artifacts' text grows. Such a row
+    /// is the relay's statement, not a signed event: its `id` is still the
+    /// `prev` for the next save, but a save is never made from it.
+    pub omit_content: bool,
 }
 /// Maximum artifact page offset.
 pub const MAX_OFFSET: u64 = 10000;
@@ -361,9 +374,17 @@ pub fn parse_query(value: &serde_json::Value) -> Result<ArtifactQuery, &'static 
                 parsed.push(value.into());
             }
             tags.push((name.into(), parsed));
-        } else if !["artifact", "kinds", "limit", "offset"].contains(&name.as_str()) {
+        } else if !["artifact", "kinds", "limit", "offset", "omit"].contains(&name.as_str()) {
             return Err("unsupported artifact predicate");
         }
+    }
+    let omit_content = match object.get("omit") {
+        None => false,
+        Some(omit) if omit == &serde_json::json!(["content"]) => true,
+        Some(_) => return Err("omit accepts only [\"content\"]"),
+    };
+    if omit_content && view != ArtifactView::Current {
+        return Err("omit applies only to current-state queries");
     }
     if tags.len() > MAX_PREDICATES || total > MAX_QUERY_VALUES || bytes > MAX_TAG_BYTES {
         return Err("artifact predicate limits exceeded");
@@ -388,5 +409,6 @@ pub fn parse_query(value: &serde_json::Value) -> Result<ArtifactQuery, &'static 
         tags,
         limit: limit as i64,
         offset: offset as i64,
+        omit_content,
     })
 }

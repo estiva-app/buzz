@@ -698,3 +698,153 @@ async fn head_outside_authorized_channel_matches_missing_head() {
         ArtifactOutcome::Accepted(_)
     ));
 }
+
+/// Estiva: one id names one thing. A new artifact never takes a channel's id
+/// or an old-shape file's `d`, and a new channel never takes an artifact's,
+/// deleted ones included on every side.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_id_is_never_shared_by_an_artifact_a_channel_or_an_old_file() {
+    use crate::channel::{create_channel_with_id, ChannelType, ChannelVisibility};
+    use crate::store::artifact::IDENTITY_TAKEN;
+    let f = Fixture::new().await;
+    let taken = |outcome| matches!(outcome, ArtifactOutcome::Conflict(m) if m == IDENTITY_TAKEN);
+    sqlx::query("UPDATE channels SET deleted_at=now() WHERE community_id=$1 AND id=$2")
+        .bind(f.community.as_uuid())
+        .bind(f.b)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let on_channel = f.revision(f.b, "create", f.a, None, &f.owner, vec![]);
+    assert!(taken(f.accept(&on_channel, None).await));
+    let old = Uuid::new_v4();
+    let project = EventBuilder::new(Kind::Custom(30850), "")
+        .tags([Tag::parse(["d", &old.to_string()]).unwrap()])
+        .sign_with_keys(&f.peer)
+        .unwrap();
+    f.db.insert_event(f.community, &project, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE events SET deleted_at=now() WHERE community_id=$1 AND id=$2")
+        .bind(f.community.as_uuid())
+        .bind(project.id.as_bytes().as_slice())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    let on_old = f.revision(old, "create", f.a, None, &f.owner, vec![]);
+    assert!(taken(f.accept(&on_old, None).await));
+    // A channel on an artifact's id, while it lives and after it is deleted.
+    let d = Uuid::new_v4();
+    let create = f.revision(d, "create", f.a, None, &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&create, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    let owner = f.owner.public_key().to_bytes();
+    let channel_on = |id| {
+        create_channel_with_id(
+            &f.db.pool,
+            f.community,
+            id,
+            "Taken",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+            &[],
+        )
+    };
+    let refused = |result: crate::Result<_>| matches!(result, Err(crate::DbError::AccessDenied(r)) if r == crate::channel::CHANNEL_ID_HELD_BY_FILE);
+    assert!(refused(channel_on(d).await));
+    let delete = f.revision(d, "delete", f.a, Some(&create), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&delete, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    assert!(refused(channel_on(d).await));
+    // The control: a fresh id makes a channel.
+    assert!(channel_on(Uuid::new_v4()).await.is_ok());
+    // A new old-shape file on the deleted artifact's id is refused; a
+    // replacement of one already written there (the move's old root) passes.
+    let old_shape = |kind: u16, key: &Keys, id: &str, at: u64| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::parse(["d", id]).unwrap()])
+            .custom_created_at(nostr::Timestamp::from(at))
+            .sign_with_keys(key)
+            .unwrap()
+    };
+    let d_text = d.to_string();
+    let issue = old_shape(30851, &f.peer, &d_text, 1_700_000_000);
+    let (_, inserted) =
+        f.db.replace_parameterized_event(f.community, &issue, &d_text, None)
+            .await
+            .unwrap();
+    assert!(!inserted);
+    let root = old_shape(30850, &f.owner, &d_text, 1_700_000_000);
+    f.db.insert_event(f.community, &root, None).await.unwrap();
+    let newer = old_shape(30850, &f.owner, &d_text, 1_700_000_001);
+    let (_, inserted) =
+        f.db.replace_parameterized_event(f.community, &newer, &d_text, None)
+            .await
+            .unwrap();
+    assert!(inserted);
+    // The control: a fresh id takes an old-shape file.
+    let fresh = Uuid::new_v4().to_string();
+    let issue = old_shape(30851, &f.peer, &fresh, 1_700_000_000);
+    let (_, inserted) =
+        f.db.replace_parameterized_event(f.community, &issue, &fresh, None)
+            .await
+            .unwrap();
+    assert!(inserted);
+}
+
+/// Estiva: a Folder delete counts the artifacts homed in it, deleted ones
+/// included and retired ones not; a list read leaves the text out.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn homed_artifacts_are_counted_and_listed_without_text() {
+    let f = Fixture::new().await;
+    let (live, gone) = (Uuid::new_v4(), Uuid::new_v4());
+    let live_create = f.revision(live, "create", f.a, None, &f.owner, vec![]);
+    let gone_create = f.revision(gone, "create", f.a, None, &f.owner, vec![]);
+    for e in [&live_create, &gone_create] {
+        assert!(matches!(
+            f.accept(e, None).await,
+            ArtifactOutcome::Accepted(_)
+        ));
+    }
+    let deleted = f.revision(gone, "delete", f.a, Some(&gone_create), &f.owner, vec![]);
+    assert!(matches!(
+        f.accept(&deleted, None).await,
+        ArtifactOutcome::Accepted(_)
+    ));
+    let homed = || f.db.count_artifacts_homed_in(f.community, f.a);
+    assert_eq!(homed().await.unwrap(), 2);
+    assert_eq!(
+        f.db.count_artifacts_homed_in(f.community, f.b)
+            .await
+            .unwrap(),
+        0
+    );
+    let list = |omit: bool| {
+        let mut q = serde_json::json!({"artifact":"current","#d":[live.to_string()]});
+        if omit {
+            q["omit"] = serde_json::json!(["content"]);
+        }
+        q
+    };
+    let (rows, _) = f.query(&f.owner, list(false), false).await;
+    assert_eq!(rows[0].event.content, "secret");
+    let (rows, _) = f.query(&f.owner, list(true), false).await;
+    assert_eq!(rows[0].event.id, live_create.id);
+    assert_eq!(rows[0].event.content, "");
+    // Retiring the current revision (a redaction) takes it out of the count.
+    sqlx::query("UPDATE events SET deleted_at=now() WHERE community_id=$1 AND id=$2")
+        .bind(f.community.as_uuid())
+        .bind(live_create.id.as_bytes().as_slice())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(homed().await.unwrap(), 1);
+}

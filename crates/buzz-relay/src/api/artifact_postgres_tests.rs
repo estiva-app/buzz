@@ -1,7 +1,4 @@
 // Exercises the production HTTP router and ingest gates for artifacts.
-// Estiva: the tests that write artifacts run only with the `artifacts` feature;
-// without it the relay refuses them (fd9fd483), which the first test checks.
-#![cfg_attr(not(feature = "artifacts"), allow(dead_code))]
 use super::postgres_tests::bridge_handler_test_state;
 use super::*;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
@@ -143,34 +140,6 @@ impl Fixture {
     }
 }
 
-/// Until a project adopts artifacts the relay refuses a client's revision
-/// through the production `/events` path, while a kind:9 in the same Folder
-/// from the same person is accepted (so the refusal is about the kind).
-#[cfg(not(feature = "artifacts"))]
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn artifacts_are_refused_until_adopted() {
-    let f = Fixture::new().await;
-    let (status, body) = f
-        .try_publish(&f.revision(Uuid::new_v4(), "create", None))
-        .await;
-    assert_ne!(body["accepted"], true, "{status}: {body}");
-    assert!(
-        body.to_string()
-            .contains("artifacts are not accepted on this relay"),
-        "{status}: {body}"
-    );
-    let message = EventBuilder::new(Kind::Custom(9), "hello")
-        .tags([Tag::parse(["h", &f.home.to_string()]).unwrap()])
-        .sign_with_keys(&f.owner)
-        .unwrap();
-    f.publish(&message).await;
-    let (_, stored) = f
-        .request("/query", json!([{"kinds":[45010],"#h":[f.home]}]))
-        .await;
-    assert_eq!(stored, json!([]), "{stored}");
-}
-
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn project_filter_survives_artifact_query_hook() {
@@ -245,7 +214,6 @@ async fn count_honors_buzz_channel_filter() {
     }
 }
 
-#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn unsupported_predicates_fail_explicitly() {
@@ -271,7 +239,6 @@ async fn unsupported_predicates_fail_explicitly() {
     }
 }
 
-#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
@@ -368,7 +335,6 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
     assert_eq!(body[0]["id"], edit.id.to_hex());
 }
 
-#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn writes_use_channel_gates_for_home_and_move_source() {
@@ -379,51 +345,112 @@ async fn writes_use_channel_gates_for_home_and_move_source() {
     // Open-channel nonmembers may edit, as they may post kind 9.
     let peer_edit = f.revision_as(&f.peer, f.home, d, "update", Some(&create));
     f.publish(&peer_edit).await;
+    // ...but not remove a save for good, not even their own: only an admin.
+    let redaction = EventBuilder::new(Kind::Custom(9005), "")
+        .tags([
+            Tag::parse(["e", &peer_edit.id.to_hex()]).unwrap(),
+            Tag::parse(["h", &f.home.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&f.peer)
+        .unwrap();
+    let (status, body) = f.try_publish(&redaction).await;
+    assert!(
+        body.to_string()
+            .contains(crate::handlers::side_effects::ARTIFACT_REDACTION_ADMIN_ONLY),
+        "{status}: {body}"
+    );
     let other = f.revision_as(&f.peer, f.private, Uuid::new_v4(), "create", None);
     let (status, body) = f.try_publish(&other).await;
     assert!(!status.is_success() || body["accepted"] == false, "{body}");
+    // Estiva refuses every move, even by someone who may write both Folders,
+    // and writes nothing: no removal marker, the file still current at home.
     let moved = f.revision_as(&f.owner, f.private, d, "move", Some(&peer_edit));
-    f.publish(&moved).await;
+    let (status, body) = f.try_publish(&moved).await;
+    assert_ne!(body["accepted"], true, "{status}: {body}");
+    assert!(
+        body.to_string()
+            .contains(crate::handlers::artifact::MOVE_REFUSED),
+        "{body}"
+    );
     let (_, removals) = f
         .request("/query", json!([{"kinds":[45011],"#h":[f.home]}]))
         .await;
-    assert_eq!(removals.as_array().unwrap().len(), 1, "{removals}");
-    assert!(!removals.to_string().contains(&f.private.to_string()));
-    // The marker names only the source-readable revision it replaced.
-    assert!(removals[0]["tags"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(["prev", peer_edit.id.to_hex()])));
-    // An unwritable source answers exactly like a move of a missing artifact.
-    let missing_move =
-        |key: &Keys| f.revision_as(key, f.home, Uuid::new_v4(), "move", Some(&moved));
-    let (status, body) = f.try_publish(&missing_move(&f.peer)).await;
-    let peer_missing = (status, without_event_id(body));
-    assert!(!peer_missing.0.is_success(), "{peer_missing:?}");
-    // The peer can write the destination but not the private source.
-    let back = f.revision_as(&f.peer, f.home, d, "move", Some(&moved));
-    let (status, body) = f.try_publish(&back).await;
-    assert_eq!((status, without_event_id(body)), peer_missing);
-    sqlx::query("UPDATE channels SET archived_at=now() WHERE community_id=$1 AND id=$2")
-        .bind(f.community.as_uuid())
-        .bind(f.private)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let (status, body) = f.try_publish(&missing_move(&f.owner)).await;
-    let owner_missing = (status, without_event_id(body));
-    assert!(!owner_missing.0.is_success(), "{owner_missing:?}");
-    let archived_source = f.revision_as(&f.owner, f.home, d, "move", Some(&moved));
-    let (status, body) = f.try_publish(&archived_source).await;
-    assert_eq!((status, without_event_id(body)), owner_missing);
+    assert_eq!(removals, json!([]));
+    let (_, current) = f
+        .request("/query", json!([{"artifact":"current","#d":[d]}]))
+        .await;
+    assert_eq!(current[0]["id"], peer_edit.id.to_hex(), "{current}");
 }
 
-/// Drop the per-event id so rejections of different events compare exactly.
-fn without_event_id(mut body: Value) -> Value {
-    if let Some(object) = body.as_object_mut() {
-        object.remove("event_id");
+/// A list without text: rows keep their tags and id, drop `content` and
+/// `sig`, say so, and stay the same size as the text grows.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_without_text_stays_the_same_size() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4();
+    let mut head = f.revision(d, "create", None);
+    f.publish(&head).await;
+    let list = json!([{"artifact":"current","#d":[d],"omit":["content"]}]);
+    let (status, before) = f.request("/query", list.clone()).await;
+    assert!(status.is_success(), "{before}");
+    assert_eq!(before[0]["id"], head.id.to_hex());
+    assert_eq!(before[0]["omitted"], json!(["content", "sig"]));
+    assert!(before[0].get("content").is_none() && before[0].get("sig").is_none());
+    // Every save after the first names a `prev`, so sizes compare from there.
+    let mut sizes = vec![];
+    for size in [1_000, 50_000] {
+        let next = EventBuilder::new(Kind::Custom(45010), "x".repeat(size))
+            .tags(f.revision(d, "update", Some(&head)).tags.iter().cloned())
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        f.publish(&next).await;
+        head = next;
+        let (_, after) = f.request("/query", list.clone()).await;
+        assert_eq!(after[0]["id"], head.id.to_hex());
+        sizes.push(after.to_string().len());
     }
-    body
+    assert_eq!(sizes[0], sizes[1], "{sizes:?}");
+}
+
+/// Estiva: one id names one thing. A new artifact cannot take a channel's id
+/// or an old-shape file's `d`, and a new channel cannot take an artifact's.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_file_id_is_never_shared_with_a_channel_or_an_old_file() {
+    let f = Fixture::new().await;
+    let on_channel = f.revision(f.private, "create", None);
+    let (_, body) = f.try_publish(&on_channel).await;
+    assert!(
+        body.to_string().contains("artifact identity is taken"),
+        "{body}"
+    );
+    let old = Uuid::new_v4();
+    let project = EventBuilder::new(Kind::Custom(30850), "")
+        .tags([Tag::parse(["d", &old.to_string()]).unwrap()])
+        .sign_with_keys(&f.peer)
+        .unwrap();
+    f.publish(&project).await;
+    let (_, body) = f.try_publish(&f.revision(old, "create", None)).await;
+    assert!(
+        body.to_string().contains("artifact identity is taken"),
+        "{body}"
+    );
+    let d = Uuid::new_v4();
+    f.publish(&f.revision(d, "create", None)).await;
+    let folder = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &d.to_string()]).unwrap(),
+            Tag::parse(["name", "Taken"]).unwrap(),
+        ])
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    let (_, body) = f.try_publish(&folder).await;
+    assert!(
+        body.to_string()
+            .contains(buzz_db::channel::CHANNEL_ID_HELD_BY_FILE),
+        "{body}"
+    );
 }
 
 /// Re-sign an artifact revision with extra tags and an explicit timestamp.
@@ -441,7 +468,6 @@ fn resign(event: &Event, key: &Keys, extra: &[[&str; 2]], created_at: u64) -> Ev
         .unwrap()
 }
 
-#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_p_reads_find_mentioned_artifacts() {
@@ -465,7 +491,6 @@ async fn generic_p_reads_find_mentioned_artifacts() {
     assert_eq!(body["count"], 1, "{body}");
 }
 
-#[cfg(feature = "artifacts")]
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_d_lookup_matches_before_limit() {

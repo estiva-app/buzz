@@ -1028,11 +1028,13 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
     // A browser app reads `Retry-After` on a busy 503 only when it is exposed;
     // otherwise it asks again sooner than the relay said to.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
+    // `Date` is the relay's clock: an app compares it with its own before
+    // signing, to say "your clock is wrong" instead of taking a refusal.
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any)
-        .expose_headers([header::RETRY_AFTER])
+        .expose_headers([header::RETRY_AFTER, header::DATE])
 }
 
 #[cfg(test)]
@@ -4580,6 +4582,35 @@ mod tests {
             .to_ascii_lowercase();
         assert!(
             exposed.split(',').any(|h| h.trim() == "retry-after"),
+            "exposed: {exposed:?}"
+        );
+    }
+
+    // A browser app on a listed origin can read the relay's clock, so it can
+    // name a wrong local clock before signing. Mutation: dropping `DATE` from
+    // `expose_headers` fails this.
+    #[tokio::test]
+    async fn listed_origin_can_read_date() {
+        let router = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(build_cors_layer(&["https://ship.estiva.app".to_string()]));
+        let resp = router
+            .oneshot(
+                Request::get("/")
+                    .header(header::ORIGIN, "https://ship.estiva.app")
+                    .body(Body::empty())
+                    .expect("root request"),
+            )
+            .await
+            .expect("root response");
+        let exposed = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        assert!(
+            exposed.split(',').any(|h| h.trim() == "date"),
             "exposed: {exposed:?}"
         );
     }

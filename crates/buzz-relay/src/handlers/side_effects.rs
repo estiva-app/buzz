@@ -1027,9 +1027,9 @@ pub async fn validate_admin_event(
             let files = contained as usize + placed;
             if files > 0 {
                 // A deleted file can be neither seen nor moved, so say how
-                // it goes for good: its author's or an admin's redaction.
+                // it goes for good: an admin's redaction (D3).
                 let deleted = if homed > 0 {
-                    "; a deleted file counts until its author or an admin removes it for good"
+                    "; a deleted file counts until an admin removes it for good"
                 } else {
                     ""
                 };

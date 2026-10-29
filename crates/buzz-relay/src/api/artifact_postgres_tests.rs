@@ -345,6 +345,20 @@ async fn writes_use_channel_gates_for_home_and_move_source() {
     // Open-channel nonmembers may edit, as they may post kind 9.
     let peer_edit = f.revision_as(&f.peer, f.home, d, "update", Some(&create));
     f.publish(&peer_edit).await;
+    // ...but not remove a save for good, not even their own: only an admin.
+    let redaction = EventBuilder::new(Kind::Custom(9005), "")
+        .tags([
+            Tag::parse(["e", &peer_edit.id.to_hex()]).unwrap(),
+            Tag::parse(["h", &f.home.to_string()]).unwrap(),
+        ])
+        .sign_with_keys(&f.peer)
+        .unwrap();
+    let (status, body) = f.try_publish(&redaction).await;
+    assert!(
+        body.to_string()
+            .contains(crate::handlers::side_effects::ARTIFACT_REDACTION_ADMIN_ONLY),
+        "{status}: {body}"
+    );
     let other = f.revision_as(&f.peer, f.private, Uuid::new_v4(), "create", None);
     let (status, body) = f.try_publish(&other).await;
     assert!(!status.is_success() || body["accepted"] == false, "{body}");

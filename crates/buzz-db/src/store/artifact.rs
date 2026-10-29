@@ -36,7 +36,7 @@ pub const IDENTITY_TAKEN: &str = "artifact identity is taken";
 
 /// Old-shape file kinds whose `d` a new artifact may not take: a Peek topic, a
 /// Leaf document, a project and an issue, any author, deleted ones included.
-const OLD_FILE_KINDS: [i32; 4] = [
+pub(crate) const OLD_FILE_KINDS: [i32; 4] = [
     buzz_core::kind::KIND_FILE as i32,
     buzz_core::kind::KIND_DOCUMENT as i32,
     buzz_core::kind::KIND_LL_PROJECT as i32,

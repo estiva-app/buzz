@@ -173,6 +173,10 @@ async fn persist_command_event(
             ParameterizedReplaceStatus::RevisionMismatch => Err(IngestError::Rejected(
                 "conflict: workflow changed since it was loaded".into(),
             )),
+            ParameterizedReplaceStatus::IdHeldByArtifact => Err(IngestError::Rejected(format!(
+                "duplicate: {}",
+                buzz_db::channel::CHANNEL_ID_HELD_BY_FILE
+            ))),
             ParameterizedReplaceStatus::ReplayOnlyMiss => match revision_error {
                 Some(error) => Err(error),
                 None => Err(IngestError::Internal(

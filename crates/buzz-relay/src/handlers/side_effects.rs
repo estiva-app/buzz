@@ -940,12 +940,17 @@ pub async fn validate_admin_event(
             {
                 return Err(denied());
             }
-            if target_event.event.kind.as_u16() == 45011 {
-                return Err(anyhow::anyhow!(
-                    "artifact removal markers cannot be deleted"
-                ));
+            let target_kind = target_event.event.kind.as_u16();
+            let actor_is_admin = target_kind == 45010
+                && (actor_is_channel_owner_or_admin(
+                    &state.db.get_members(tenant.community(), channel_id).await?,
+                    &actor_bytes,
+                ) || actor_is_community_steward(state, tenant.community(), &actor_bytes)
+                    .await?);
+            match artifact_redaction_refusal(target_kind, actor_is_admin) {
+                Some(reason) => Err(anyhow::anyhow!(reason)),
+                None => Ok(()),
             }
-            Ok(())
         }
         9008 => {
             // Nobody deletes a whole DM, not its members and not a relay
@@ -3631,6 +3636,24 @@ fn author_delete_can_use_self_delete_path(author: &[u8], actor: &[u8], event: &E
     author == actor && !has_moderation_delete_metadata(event)
 }
 
+/// Refusal for a kind 9005 on an artifact save by anyone but an admin.
+pub(crate) const ARTIFACT_REDACTION_ADMIN_ONLY: &str =
+    "only an admin removes a file's save for good; to hide the file, save it as deleted";
+
+/// Why a kind 9005 may not remove an event of `target_kind`, if it may not:
+/// an artifact removal marker never, and an artifact save only by the home's
+/// owner or admin or a community steward (`actor_is_admin`). Upstream lets the
+/// save's author redact it too, and redacting the current save retires the
+/// file: nobody could restore it and a Folder delete would stop counting it.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
+fn artifact_redaction_refusal(target_kind: u16, actor_is_admin: bool) -> Option<&'static str> {
+    match target_kind {
+        45011 => Some("artifact removal markers cannot be deleted"),
+        45010 if !actor_is_admin => Some(ARTIFACT_REDACTION_ADMIN_ONLY),
+        _ => None,
+    }
+}
+
 fn actor_is_channel_owner_or_admin(members: &[MemberRecord], actor: &[u8]) -> bool {
     members
         .iter()
@@ -4930,5 +4953,27 @@ mod tests {
         }];
 
         assert!(actor_is_channel_owner_or_admin(&members, &actor));
+    }
+
+    /// Estiva: a save's author may not redact it; only an admin removes a
+    /// save for good, and a removal marker never goes.
+    #[test]
+    fn only_an_admin_redacts_an_artifact_save() {
+        for (kind, admin, refused) in [
+            (45010, false, Some(ARTIFACT_REDACTION_ADMIN_ONLY)),
+            (45010, true, None),
+            (
+                45011,
+                true,
+                Some("artifact removal markers cannot be deleted"),
+            ),
+            (9, false, None),
+        ] {
+            assert_eq!(
+                artifact_redaction_refusal(kind, admin),
+                refused,
+                "{kind} {admin}"
+            );
+        }
     }
 }

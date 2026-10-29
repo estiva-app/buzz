@@ -765,6 +765,38 @@ async fn an_id_is_never_shared_by_an_artifact_a_channel_or_an_old_file() {
     assert!(refused(channel_on(d).await));
     // The control: a fresh id makes a channel.
     assert!(channel_on(Uuid::new_v4()).await.is_ok());
+    // A new old-shape file on the deleted artifact's id is refused; a
+    // replacement of one already written there (the move's old root) passes.
+    let old_shape = |kind: u16, key: &Keys, id: &str, at: u64| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags([Tag::parse(["d", id]).unwrap()])
+            .custom_created_at(nostr::Timestamp::from(at))
+            .sign_with_keys(key)
+            .unwrap()
+    };
+    let d_text = d.to_string();
+    let issue = old_shape(30851, &f.peer, &d_text, 1_700_000_000);
+    let (_, inserted) =
+        f.db.replace_parameterized_event(f.community, &issue, &d_text, None)
+            .await
+            .unwrap();
+    assert!(!inserted);
+    let root = old_shape(30850, &f.owner, &d_text, 1_700_000_000);
+    f.db.insert_event(f.community, &root, None).await.unwrap();
+    let newer = old_shape(30850, &f.owner, &d_text, 1_700_000_001);
+    let (_, inserted) =
+        f.db.replace_parameterized_event(f.community, &newer, &d_text, None)
+            .await
+            .unwrap();
+    assert!(inserted);
+    // The control: a fresh id takes an old-shape file.
+    let fresh = Uuid::new_v4().to_string();
+    let issue = old_shape(30851, &f.peer, &fresh, 1_700_000_000);
+    let (_, inserted) =
+        f.db.replace_parameterized_event(f.community, &issue, &fresh, None)
+            .await
+            .unwrap();
+    assert!(inserted);
 }
 
 /// Estiva: a Folder delete counts the artifacts homed in it, deleted ones

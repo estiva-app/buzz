@@ -24,6 +24,8 @@ pub enum ParameterizedReplaceStatus {
     RevisionMismatch,
     /// An exact replay was required, but the event is not the live head.
     ReplayOnlyMiss,
+    /// Estiva: a new old-shape file's `d` is an artifact's id.
+    IdHeldByArtifact,
 }
 
 /// Structural precondition for a parameterized-replaceable write.
@@ -94,6 +96,39 @@ pub(crate) fn event_replacement_lock_key(
         }
     }
     hash as i64
+}
+
+/// Estiva: whether `d_tag` is an artifact's id, deleted or retired included,
+/// and `(kind, pubkey, d_tag)` was never written before, deleted versions
+/// included. A replacement of an old-shape file passes; a new one on an
+/// artifact's id does not. Takes the artifact identity lock, so an artifact
+/// created on the id meanwhile is seen and one created after waits and sees
+/// this file.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
+async fn new_old_file_on_artifact_id(
+    tx: &mut AdmittedTx,
+    kind: i32,
+    pubkey: &[u8],
+    d_tag: &str,
+) -> Result<bool> {
+    let Ok(id) = Uuid::parse_str(d_tag) else {
+        return Ok(false);
+    };
+    let community_id = tx.community();
+    if !crate::store::artifact::lock_id_held_by_artifact(tx.conn(), community_id, id).await? {
+        return Ok(false);
+    }
+    let written: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4)",
+    )
+    .bind(community_id.as_uuid())
+    .bind(kind)
+    .bind(pubkey)
+    .bind(d_tag)
+    .fetch_one(tx.conn())
+    .await?;
+    Ok(!written)
 }
 
 /// Replace a parameterized event in a caller-owned transaction.
@@ -248,6 +283,18 @@ async fn replace_parameterized_event_in_transaction_impl(
             received_at,
             channel_id,
             ParameterizedReplaceStatus::Superseded,
+        ));
+    }
+
+    if existing.is_none()
+        && crate::store::artifact::OLD_FILE_KINDS.contains(&kind_i32)
+        && new_old_file_on_artifact_id(tx, kind_i32, pubkey_bytes.as_slice(), d_tag).await?
+    {
+        return Ok(ParameterizedReplaceResult::new(
+            event,
+            received_at,
+            channel_id,
+            ParameterizedReplaceStatus::IdHeldByArtifact,
         ));
     }
 

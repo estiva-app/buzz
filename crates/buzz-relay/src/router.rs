@@ -1025,11 +1025,12 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
         return CorsLayer::new();
     }
 
+    // `Date` is the relay's clock: an app compares it with its own before
+    // signing, to say "your clock is wrong" instead of taking a refusal.
+    //
     // A browser app reads `Retry-After` on a busy 503 only when it is exposed;
     // otherwise it asks again sooner than the relay said to.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-busy-relay-says-it-is-busy.md
-    // `Date` is the relay's clock: an app compares it with its own before
-    // signing, to say "your clock is wrong" instead of taking a refusal.
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods(tower_http::cors::Any)

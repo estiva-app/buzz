@@ -24,6 +24,14 @@ pub(crate) async fn accept(
     if env.op == ArtifactOp::Move {
         return Err(IngestError::Rejected(MOVE_REFUSED.into()));
     }
+    // Estiva: search reads a project's text by the format its save names, and
+    // never guesses one from the body (SPEC §13.4).
+    if buzz_core::artifact_search::text_format_missing(event, &env) {
+        return Err(IngestError::Rejected(format!(
+            "invalid: {}",
+            buzz_core::artifact_search::TEXT_FORMAT_MISSING
+        )));
+    }
     let source = if env.op == ArtifactOp::Move {
         let source = state
             .db

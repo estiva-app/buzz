@@ -251,7 +251,14 @@ mod tests {
         assert!(!query.omit_content);
         let list = parse_query(&json!({"artifact":"current","omit":["content"]})).unwrap();
         assert!(list.omit_content);
+        assert_eq!(list.search, None);
+        let found = parse_query(&json!({"artifact":"current","search":"launch -draft","#type":["osnova.project"],"omit":["content"]})).unwrap();
+        assert_eq!(found.search.as_deref(), Some("launch -draft"));
         for invalid in [
+            json!({"artifact":"history","#d":["x"],"search":"x"}),
+            json!({"artifact":"current","search":"  "}),
+            json!({"artifact":"current","search":["x"]}),
+            json!({"artifact":"current","search":"x".repeat(MAX_SEARCH_BYTES + 1)}),
             json!({"artifact":"current","omit":["title"]}),
             json!({"artifact":"current","omit":"content"}),
             json!({"artifact":"current","omit":[]}),
@@ -259,7 +266,6 @@ mod tests {
             json!({"artifact":"lookup","#d":["x"]}),
             json!({"artifact":"history"}),
             json!({"artifact":"current","kinds":[45011]}),
-            json!({"artifact":"current","search":"x"}),
             json!({"artifact":"current","limit":1001}),
             json!({"artifact":"current","#assignee":[]}),
             json!({"artifact":"history","#d":[]}),
@@ -302,7 +308,13 @@ pub struct ArtifactQuery {
     /// is the relay's statement, not a signed event: its `id` is still the
     /// `prev` for the next save, but a save is never made from it.
     pub omit_content: bool,
+    /// Estiva: a person's typing (SPEC §5.2) on a current-state query. It
+    /// matches the words of each current save, and its rows come best first,
+    /// each saying which field matched.
+    pub search: Option<String>,
 }
+/// Maximum UTF-8 bytes of an artifact query's `search`.
+pub const MAX_SEARCH_BYTES: usize = 4096;
 /// Maximum artifact page offset.
 pub const MAX_OFFSET: u64 = 10000;
 /// How a raw REQ/COUNT filter must be served.
@@ -374,7 +386,9 @@ pub fn parse_query(value: &serde_json::Value) -> Result<ArtifactQuery, &'static 
                 parsed.push(value.into());
             }
             tags.push((name.into(), parsed));
-        } else if !["artifact", "kinds", "limit", "offset", "omit"].contains(&name.as_str()) {
+        } else if !["artifact", "kinds", "limit", "offset", "omit", "search"]
+            .contains(&name.as_str())
+        {
             return Err("unsupported artifact predicate");
         }
     }
@@ -385,6 +399,19 @@ pub fn parse_query(value: &serde_json::Value) -> Result<ArtifactQuery, &'static 
     };
     if omit_content && view != ArtifactView::Current {
         return Err("omit applies only to current-state queries");
+    }
+    let search = match object.get("search") {
+        None => None,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => {
+            return Err("search must be a non-empty string")
+        }
+        Some(serde_json::Value::String(s)) if s.len() <= MAX_SEARCH_BYTES => Some(s.clone()),
+        Some(serde_json::Value::String(_)) => return Err("search too long"),
+        Some(_) => return Err("search must be a non-empty string"),
+    };
+    // Search covers each file's current version only.
+    if search.is_some() && view != ArtifactView::Current {
+        return Err("search applies only to current-state queries");
     }
     if tags.len() > MAX_PREDICATES || total > MAX_QUERY_VALUES || bytes > MAX_TAG_BYTES {
         return Err("artifact predicate limits exceeded");
@@ -410,5 +437,6 @@ pub fn parse_query(value: &serde_json::Value) -> Result<ArtifactQuery, &'static 
         limit: limit as i64,
         offset: offset as i64,
         omit_content,
+        search,
     })
 }

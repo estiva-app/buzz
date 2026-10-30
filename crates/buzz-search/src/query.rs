@@ -330,9 +330,9 @@ fn push_word_start_tsquery(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]
     }
 }
 
-/// How many typed words appear as whole words, for ranking: "Leaf 1" lists
-/// "Leaf 1" above "Leaf probe 123830".
-fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) {
+/// How many typed words appear as whole words of `column`, for ranking:
+/// "Leaf 1" lists "Leaf 1" above "Leaf probe 123830".
+fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, column: &str, terms: &[Term]) {
     let words: Vec<&String> = terms
         .iter()
         .filter_map(|t| match t {
@@ -349,11 +349,36 @@ fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) 
         if i > 0 {
             qb.push(" + ");
         }
-        qb.push("(search_tsv @@ plainto_tsquery('simple', ");
+        qb.push(format!("({column} @@ plainto_tsquery('simple', "));
         qb.push_bind(word.clone());
         qb.push("))::int");
     }
     qb.push(")");
+}
+
+/// Estiva: the [`SearchMode::WordStart`] rule as SQL for the artifact query
+/// (`search` on `{"artifact": "current"}`), so both searches read typing alike.
+#[derive(Debug)]
+pub struct WordStartSql {
+    terms: Vec<Term>,
+}
+
+impl WordStartSql {
+    /// The typed text's terms; `None` when it names no word to find, which
+    /// matches nothing (an exclusion-only query included).
+    pub fn new(text: &str) -> Option<Self> {
+        let terms = parse_word_start(&normalized_search_text(text)?);
+        has_positive_term(&terms).then_some(Self { terms })
+    }
+}
+
+impl buzz_db::artifact_query::SearchSql for WordStartSql {
+    fn push_tsquery(&self, qb: &mut QueryBuilder<sqlx::Postgres>) {
+        push_word_start_tsquery(qb, &self.terms);
+    }
+    fn push_whole_words(&self, qb: &mut QueryBuilder<sqlx::Postgres>, column: &str) {
+        push_whole_word_count(qb, column, &self.terms);
+    }
 }
 fn normalized_search_text(q: &str) -> Option<String> {
     let trimmed = q.trim();
@@ -439,17 +464,26 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
     );
     if let Some(terms) = &word_start_terms {
         qb.push(", ");
-        push_whole_word_count(&mut qb, terms);
+        push_whole_word_count(&mut qb, "search_tsv", terms);
         qb.push(" AS whole_words");
     }
-    qb.push(" FROM events CROSS JOIN LATERAL (SELECT ");
+    // Search is a current-state surface; old artifact snapshots cannot match.
+    // Estiva: an artifact is found by the words of its current save, kept on
+    // its head (SPEC §6.13), never by its event's own `search_tsv`. Each branch
+    // of the union keeps its own index: the planner pushes every predicate
+    // below into both.
+    qb.push(
+        " FROM (SELECT community_id, id, kind, pubkey, channel_id, created_at, deleted_at, search_tsv \
+           FROM events WHERE kind <> 45010 \
+         UNION ALL SELECT e.community_id, e.id, e.kind, e.pubkey, e.channel_id, e.created_at, e.deleted_at, ah.search_tsv \
+           FROM artifact_heads ah JOIN events e ON e.community_id = ah.community_id AND e.id = ah.event_id \
+           WHERE NOT ah.deleted) AS events \
+         CROSS JOIN LATERAL (SELECT ",
+    );
     push_tsquery(&mut qb, query.mode, &search_text);
     qb.push(" AS query) AS search_query WHERE community_id = ");
     qb.push_bind(*query.community.as_uuid());
     qb.push(" AND deleted_at IS NULL AND search_tsv @@ search_query.query");
-
-    // Search is a current-state surface; old artifact snapshots cannot match.
-    qb.push(" AND (events.kind <> 45010 OR EXISTS (SELECT 1 FROM artifact_heads ah WHERE ah.community_id=events.community_id AND ah.event_id=events.id AND NOT ah.deleted))");
 
     // Channel scope — see `ChannelScope` doc for the four-case mapping. The
     // emitted SQL fragments are identical to the legacy 2x2 tuple for the

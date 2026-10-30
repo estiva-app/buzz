@@ -80,7 +80,8 @@ pub mod workflow;
 /// NIP-AR artifact lifecycle and durable delivery.
 pub mod artifact;
 
-mod artifact_query;
+/// Permission-scoped NIP-AR queries, Estiva's search among them.
+pub mod artifact_query;
 
 #[cfg(test)]
 mod artifact_postgres_tests;

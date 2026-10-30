@@ -2021,65 +2021,359 @@ async fn word_start_mode_matches_every_word_as_a_word_start() {
     teardown(pool, &schema).await;
 }
 
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn artifact_search_uses_only_live_current_head() {
-    let (pool, schema) = setup().await;
-    let community = mk_community(&pool, "artifact-search.example").await;
-    let pk = rand_bytes32();
-    let old = rand_bytes32();
-    let head = rand_bytes32();
-    let artifact = Uuid::new_v4();
-    insert_event(
-        &pool,
-        community,
-        old,
-        pk,
-        45010,
-        "artifactneedle old",
-        None,
-        1700000000,
-    )
-    .await;
-    insert_event(
-        &pool,
-        community,
-        head,
-        pk,
-        45010,
-        "artifactneedle current",
-        None,
-        1700000001,
-    )
-    .await;
-    sqlx::query("INSERT INTO artifact_heads(community_id,artifact_id,event_id,channel_id,artifact_type) VALUES($1,$2,$3,$4,'buzz.task')")
-        .bind(community.as_uuid()).bind(artifact).bind(head.as_slice()).bind(Uuid::new_v4()).execute(&pool).await.unwrap();
-    let svc = SearchService::new(pool.clone());
-    let query = SearchQuery {
-        community,
-        q: "artifactneedle".into(),
-        channel_scope: ChannelScope::Any,
-        kinds: Some(vec![45010]),
-        authors: None,
-        since: None,
-        until: None,
-        page: 1,
-        per_page: 10,
-        mode: buzz_search::SearchMode::FullText,
-        sort: buzz_search::SearchSort::Relevance,
-    };
-    let result = svc.search(&query).await.unwrap();
-    assert_eq!(result.hits.len(), 1);
-    assert_eq!(result.hits[0].event_id, head);
-    sqlx::query("UPDATE artifact_heads SET deleted=true WHERE community_id=$1 AND artifact_id=$2")
-        .bind(community.as_uuid())
-        .bind(artifact)
-        .execute(&pool)
-        .await
-        .unwrap();
-    let result = svc.search(&query).await.unwrap();
-    assert!(result.hits.is_empty());
-    teardown(pool, &schema).await;
+/// Estiva (ALO-3, SPEC §5.2 and §6.13): an artifact is found by the words of
+/// its current save only — title, summary, a project's key, and the words of
+/// its labelled text, never the raw JSON — through both the artifact query's
+/// `search` and the ordinary search. Saves go through `Db::accept_artifact`,
+/// the relay's own transaction.
+mod artifact_search {
+    use super::*;
+    use buzz_core::artifact;
+    use buzz_db::{artifact::ArtifactOutcome, artifact_query::SearchSql, Db};
+    use nostr::{Event, EventBuilder, Keys, Kind, Tag};
+    use serde_json::json;
+
+    struct World {
+        pool: PgPool,
+        db: Db,
+        community: CommunityId,
+        open: Uuid,
+        private: Uuid,
+        owner: Keys,
+        peer: Keys,
+        relay: Keys,
+    }
+
+    fn blocks(text: &str) -> String {
+        json!({"type":"doc","content":[{"type":"paragraph","id":"p1","content":[{"type":"text","text":text}]}]}).to_string()
+    }
+
+    impl World {
+        async fn new() -> Self {
+            let (pool, _) = setup().await;
+            let db = Db::from_pool(pool.clone());
+            db.maintain_partitions(
+                1,
+                buzz_db::partition::PartitionMaintenancePolicy {
+                    create_enabled: true,
+                    advance_enabled: false,
+                },
+            )
+            .await
+            .unwrap();
+            let community = mk_community(&pool, &format!("alo3-{}.test", Uuid::new_v4())).await;
+            let owner = Keys::generate();
+            let (open, private) = (Uuid::new_v4(), Uuid::new_v4());
+            for (id, visibility) in [(open, "open"), (private, "private")] {
+                sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by) VALUES($1,$2,$3,$4::channel_visibility,'stream',$5)")
+                    .bind(community.as_uuid()).bind(id).bind(id.to_string()).bind(visibility).bind(owner.public_key().to_bytes().as_slice()).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'owner')")
+                    .bind(community.as_uuid()).bind(id).bind(owner.public_key().to_bytes().as_slice()).execute(&pool).await.unwrap();
+            }
+            Self {
+                pool,
+                db,
+                community,
+                open,
+                private,
+                owner,
+                peer: Keys::generate(),
+                relay: Keys::generate(),
+            }
+        }
+
+        /// Accept one save; `tags` follow the envelope.
+        #[allow(clippy::too_many_arguments)]
+        async fn save(
+            &self,
+            d: Uuid,
+            op: &str,
+            home: Uuid,
+            prev: Option<&Event>,
+            ty: &str,
+            tags: &[[&str; 2]],
+            content: &str,
+        ) -> Event {
+            let mut all = vec![
+                vec!["ar".to_string(), "1".into()],
+                vec!["d".into(), d.to_string()],
+                vec!["h".into(), home.to_string()],
+                vec!["type".into(), ty.into()],
+                vec!["op".into(), op.into()],
+            ];
+            if let Some(prev) = prev {
+                all.push(vec!["prev".into(), prev.id.to_hex()]);
+            }
+            all.extend(tags.iter().map(|t| t.map(str::to_owned).to_vec()));
+            let event = EventBuilder::new(Kind::Custom(45010), content)
+                .tags(all.into_iter().map(|t| Tag::parse(t).unwrap()))
+                .sign_with_keys(&self.owner)
+                .unwrap();
+            let env = artifact::validate(&event).unwrap();
+            let outcome = self
+                .db
+                .accept_artifact(self.community, &event, &env, None, &self.relay)
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, ArtifactOutcome::Accepted(_)),
+                "{outcome:?}"
+            );
+            event
+        }
+
+        /// A project save with its text labelled as a block document.
+        async fn project(
+            &self,
+            d: Uuid,
+            op: &str,
+            home: Uuid,
+            prev: Option<&Event>,
+            title: &str,
+            text: &str,
+        ) -> Event {
+            let tags = [
+                ["title", title],
+                ["summary", "Quarterly rollout"],
+                ["key", "LPX"],
+                ["status", "active"],
+                ["content-format", "estiva-blocks-1"],
+            ];
+            let tags = if op == "delete" { &[][..] } else { &tags[..] };
+            let content = if op == "delete" {
+                String::new()
+            } else {
+                blocks(text)
+            };
+            self.save(d, op, home, prev, "osnova.project", tags, &content)
+                .await
+        }
+
+        /// The artifact query's search: (id, field, words) per row, best first.
+        async fn find(
+            &self,
+            reader: &Keys,
+            q: &str,
+            extra: serde_json::Value,
+        ) -> Vec<(String, &'static str, Option<String>)> {
+            let mut filter =
+                json!({"artifact":"current","kinds":[45010],"search":q,"omit":["content"]});
+            filter
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let query = artifact::parse_query(&filter).unwrap();
+            let words = buzz_search::WordStartSql::new(q);
+            let (rows, _) = self
+                .db
+                .query_artifacts(
+                    self.community,
+                    &reader.public_key().to_bytes(),
+                    &query,
+                    words.as_ref().map(|w| w as &dyn SearchSql),
+                    false,
+                )
+                .await
+                .unwrap();
+            rows.into_iter()
+                .map(|r| {
+                    let m = r.matched.expect("a search row says why it matched");
+                    (r.event.event.id.to_hex(), m.field, m.words)
+                })
+                .collect()
+        }
+
+        fn ids(&self, rows: &[(String, &'static str, Option<String>)]) -> Vec<String> {
+            rows.iter().map(|r| r.0.clone()).collect()
+        }
+
+        /// The ordinary search over every kind, as a relay REQ runs it.
+        async fn ordinary(&self, q: &str) -> Vec<String> {
+            search_ids(
+                &self.pool,
+                self.community,
+                q,
+                ChannelScope::Any,
+                buzz_search::SearchMode::WordStart,
+            )
+            .await
+            .into_iter()
+            .map(|id| id.iter().map(|b| format!("{b:02x}")).collect())
+            .collect()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_file_is_found_by_the_words_of_its_current_save_only() {
+        let w = World::new().await;
+        let (p, q) = (Uuid::new_v4(), Uuid::new_v4());
+        let p1 = w
+            .project(
+                p,
+                "create",
+                w.open,
+                None,
+                "Launch plan",
+                "The rollout mentions zebrafish once, in the middle of a long sentence.",
+            )
+            .await;
+
+        let hit = w.find(&w.peer, "zebra", json!({})).await;
+        assert_eq!(
+            w.ids(&hit),
+            [p1.id.to_hex()],
+            "a word start in the text finds the save"
+        );
+        assert_eq!(hit[0].1, "text");
+        assert!(
+            hit[0].2.as_deref().unwrap().contains("zebrafish"),
+            "{hit:?}"
+        );
+        assert_eq!(
+            w.ordinary("zebra").await,
+            [p1.id.to_hex()],
+            "the ordinary search finds the save too"
+        );
+        assert!(
+            w.find(&w.peer, "ebrafish", json!({})).await.is_empty(),
+            "the middle of a word finds nothing"
+        );
+        assert_eq!(w.find(&w.peer, "quarter", json!({})).await[0].1, "summary");
+        assert_eq!(w.find(&w.peer, "lpx", json!({})).await[0].1, "key");
+        assert_eq!(w.find(&w.peer, "launch", json!({})).await[0].1, "title");
+        assert_eq!(
+            w.find(&w.peer, "launch zebra", json!({})).await[0].1,
+            "several"
+        );
+        for raw in ["paragraph", "doc", "p1", "content", "type"] {
+            assert!(
+                w.find(&w.peer, raw, json!({})).await.is_empty(),
+                "the block JSON's {raw} is not a word"
+            );
+            assert!(
+                w.ordinary(raw).await.is_empty(),
+                "nor for the ordinary search: {raw}"
+            );
+        }
+
+        // A later save without the word: the old save is never found.
+        let p2 = w
+            .project(
+                p,
+                "update",
+                w.open,
+                Some(&p1),
+                "Launch plan",
+                "Now it names a giraffe instead.",
+            )
+            .await;
+        assert!(w.find(&w.peer, "zebra", json!({})).await.is_empty());
+        assert!(w.ordinary("zebra").await.is_empty());
+        assert_eq!(
+            w.ids(&w.find(&w.peer, "giraffe", json!({})).await),
+            [p2.id.to_hex()]
+        );
+
+        // A title match comes above a text match, whichever is newer.
+        let q1 = w
+            .project(q, "create", w.open, None, "Giraffe notes", "Nothing else.")
+            .await;
+        let ranked = w.find(&w.peer, "giraffe", json!({})).await;
+        assert_eq!(w.ids(&ranked), [q1.id.to_hex(), p2.id.to_hex()]);
+        assert_eq!((ranked[0].1, ranked[0].2.is_none()), ("title", true));
+        assert_eq!(
+            w.find(
+                &w.peer,
+                "giraffe",
+                json!({"#type":["osnova.project"],"#h":[w.open.to_string()],"limit":1})
+            )
+            .await
+            .len(),
+            1
+        );
+        assert!(w
+            .find(&w.peer, "giraffe", json!({"#h":[w.private.to_string()]}))
+            .await
+            .is_empty());
+        assert!(
+            w.find(&w.peer, "-giraffe", json!({})).await.is_empty(),
+            "leaving out only finds nothing"
+        );
+
+        // Deleted: not found; restored: found again.
+        let p3 = w.project(p, "delete", w.open, Some(&p2), "", "").await;
+        assert_eq!(
+            w.ids(&w.find(&w.peer, "giraffe", json!({})).await),
+            [q1.id.to_hex()]
+        );
+        assert_eq!(w.ordinary("giraffe").await, [q1.id.to_hex()]);
+        let p4 = w
+            .project(
+                p,
+                "restore",
+                w.open,
+                Some(&p3),
+                "Launch plan",
+                "Back with a giraffe.",
+            )
+            .await;
+        assert_eq!(
+            w.ids(&w.find(&w.peer, "giraffe", json!({})).await),
+            [q1.id.to_hex(), p4.id.to_hex()]
+        );
+
+        // Removed for good (a redaction marks the current save's event deleted).
+        sqlx::query("UPDATE events SET deleted_at=now() WHERE community_id=$1 AND id=$2")
+            .bind(w.community.as_uuid())
+            .bind(q1.id.as_bytes().as_slice())
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            w.ids(&w.find(&w.peer, "giraffe", json!({})).await),
+            [p4.id.to_hex()]
+        );
+        assert_eq!(w.ordinary("giraffe").await, [p4.id.to_hex()]);
+
+        // A private home: its members find it, nobody else does.
+        let r = w
+            .project(
+                Uuid::new_v4(),
+                "create",
+                w.private,
+                None,
+                "Hidden",
+                "The okapi plan.",
+            )
+            .await;
+        assert_eq!(
+            w.ids(&w.find(&w.owner, "okapi", json!({})).await),
+            [r.id.to_hex()]
+        );
+        assert!(w.find(&w.peer, "okapi", json!({})).await.is_empty());
+        assert!(w
+            .find(&w.peer, "okapi", json!({"#h":[w.private.to_string()]}))
+            .await
+            .is_empty());
+
+        // Another type: no key searched, and unlabelled text is never read.
+        let note = [["title", "Plain note"], ["key", "NOTEKEY"]];
+        w.save(
+            Uuid::new_v4(),
+            "create",
+            w.open,
+            None,
+            "acme.note",
+            &note,
+            &blocks("wombat"),
+        )
+        .await;
+        assert!(w.find(&w.peer, "wombat", json!({})).await.is_empty());
+        assert!(w.find(&w.peer, "notekey", json!({})).await.is_empty());
+        assert_eq!(w.find(&w.peer, "plain", json!({})).await.len(), 1);
+        teardown(w.pool, "").await;
+    }
 }
 
 /// Insert a current kind:0 profile; returns its event id.

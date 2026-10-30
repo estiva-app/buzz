@@ -281,8 +281,32 @@ impl Db {
         .bind(env.id)
         .execute(tx.conn())
         .await?;
-        sqlx::query("INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted")
-            .bind(community.as_uuid()).bind(env.id).bind(event.id.as_bytes().as_slice()).bind(env.home).bind(&env.artifact_type).bind(&env.root).bind(env.op == ArtifactOp::Delete).execute(tx.conn()).await?;
+        // Estiva: the head carries the words of this save and no other, so a
+        // search never finds a file by an old version's words (SPEC §5.2).
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
+        let words = buzz_core::artifact_search::search_fields(event, env);
+        sqlx::query(
+            "INSERT INTO artifact_heads (community_id,artifact_id,event_id,channel_id,artifact_type,root,deleted,search_tsv,search_text) \
+             SELECT $1,$2,$3,$4,$5,$6,$7, \
+               CASE WHEN $8 THEN setweight(to_tsvector('simple',$9),'A') || setweight(to_tsvector('simple',$10),'B') \
+                 || setweight(to_tsvector('simple',$11),'C') || setweight(to_tsvector('simple',$12),'D') END, \
+               CASE WHEN $8 THEN $12 END \
+             ON CONFLICT (community_id,artifact_id) DO UPDATE SET event_id=EXCLUDED.event_id,channel_id=EXCLUDED.channel_id,root=EXCLUDED.root,deleted=EXCLUDED.deleted,search_tsv=EXCLUDED.search_tsv,search_text=EXCLUDED.search_text",
+        )
+        .bind(community.as_uuid())
+        .bind(env.id)
+        .bind(event.id.as_bytes().as_slice())
+        .bind(env.home)
+        .bind(&env.artifact_type)
+        .bind(&env.root)
+        .bind(env.op == ArtifactOp::Delete)
+        .bind(words.is_some())
+        .bind(words.as_ref().map_or("", |w| w.title.as_str()))
+        .bind(words.as_ref().map_or("", |w| w.summary.as_str()))
+        .bind(words.as_ref().map_or("", |w| w.key.as_str()))
+        .bind(words.as_ref().map_or("", |w| w.text.as_str()))
+        .execute(tx.conn())
+        .await?;
         let (stored, _) =
             crate::event::insert_event_in_transaction(&mut tx, event, Some(env.home)).await?;
         crate::insert_mentions_in_transaction(&mut tx, event, Some(env.home)).await?;

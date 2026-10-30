@@ -110,15 +110,18 @@ impl Fixture {
         value: serde_json::Value,
         count: bool,
     ) -> (Vec<buzz_core::StoredEvent>, i64) {
-        self.db
+        let (rows, n) = self
+            .db
             .query_artifacts(
                 self.community,
                 key.public_key().as_bytes(),
                 &artifact::parse_query(&value).unwrap(),
+                None,
                 count,
             )
             .await
-            .unwrap()
+            .unwrap();
+        (rows.into_iter().map(|r| r.event).collect(), n)
     }
 }
 #[tokio::test]

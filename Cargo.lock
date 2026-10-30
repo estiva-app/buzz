@@ -1540,6 +1540,7 @@ dependencies = [
  "buzz-datastore-tracing",
  "buzz-db",
  "metrics",
+ "nostr 0.44.7",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",

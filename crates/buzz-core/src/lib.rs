@@ -84,3 +84,5 @@ pub mod test_helpers {
 
 /// NIP-AR channel artifact envelope and limits.
 pub mod artifact;
+/// Estiva: what search reads of an artifact's current save.
+pub mod artifact_search;

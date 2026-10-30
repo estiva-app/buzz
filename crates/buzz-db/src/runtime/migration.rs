@@ -772,9 +772,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // Upstream's 1..=73, then the Estiva fork's 1001 and 1002 (see
+        // Upstream's 1..=73, then the Estiva fork's 1001 to 1003 (see
         // migrations/FORK.md), which sort last.
-        assert_eq!(migrations.len(), 75);
+        assert_eq!(migrations.len(), 76);
+        assert_eq!(migrations[75].version, 1003);
         assert_eq!(migrations[74].version, 1002);
         assert_eq!(migrations[73].version, 1001);
         assert_eq!(migrations[72].version, 73);
@@ -2958,6 +2959,7 @@ mod postgres_tests {
             "entity_deletion_approvals",
             "entity_deletion_requests",
             "entity_deletion_stage_history",
+            "artifact_heads",
         ] {
             assert_eq!(
                 columns(&desired, table).await,

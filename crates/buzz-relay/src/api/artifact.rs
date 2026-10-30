@@ -49,10 +49,23 @@ async fn execute(
     }
     let query = buzz_core::artifact::parse_query(&filters[0])
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, e))?;
+    // Estiva: typing that names no word to find matches nothing.
+    let words = query
+        .search
+        .as_deref()
+        .and_then(buzz_search::WordStartSql::new);
     // The query's statement_timeout is the enforced execution budget.
-    let (events, n) = state
+    let (rows, n) = state
         .db
-        .query_artifacts(tenant.community(), reader.as_bytes(), &query, count)
+        .query_artifacts(
+            tenant.community(),
+            reader.as_bytes(),
+            &query,
+            words
+                .as_ref()
+                .map(|w| w as &dyn buzz_db::artifact_query::SearchSql),
+            count,
+        )
         .await
         .map_err(|_| {
             api_error(
@@ -63,9 +76,12 @@ async fn execute(
     if count {
         return Ok(Json(serde_json::json!({"count":n})));
     }
-    let events = events
+    let events = rows
         .into_iter()
-        .map(|e| serde_json::to_value(e.event).map(|row| list_row(row, query.omit_content)))
+        .map(|r| {
+            serde_json::to_value(r.event.event)
+                .map(|row| search_row(list_row(row, query.omit_content), r.matched))
+        })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| {
             api_error(
@@ -90,10 +106,48 @@ fn list_row(mut row: Value, omit_content: bool) -> Value {
     row
 }
 
+/// Estiva: a search hit says why it is there, in `"match"`: the field that
+/// holds every typed word and, when that is not the title, summary or key
+/// alone, the words around the match in the text. Like `omitted`, it is the
+/// relay's statement beside the event, never part of what was signed.
+fn search_row(mut row: Value, matched: Option<buzz_db::artifact_query::SearchMatch>) -> Value {
+    if let (Some(matched), Some(object)) = (matched, row.as_object_mut()) {
+        let mut why = serde_json::json!({"field": matched.field});
+        if let Some(words) = matched.words {
+            why["words"] = words.into();
+        }
+        object.insert("match".into(), why);
+    }
+    row
+}
+
 #[cfg(test)]
 mod tests {
-    use super::list_row;
+    use super::{list_row, search_row};
+    use buzz_db::artifact_query::SearchMatch;
     use serde_json::json;
+
+    #[test]
+    fn a_search_hit_says_which_field_matched_and_the_words_around_it() {
+        let row = json!({"id":"aa","tags":[]});
+        let text = SearchMatch {
+            field: "text",
+            words: Some("plan mentions zebra once".into()),
+        };
+        assert_eq!(
+            search_row(row.clone(), Some(text)),
+            json!({"id":"aa","tags":[],"match":{"field":"text","words":"plan mentions zebra once"}})
+        );
+        let title = SearchMatch {
+            field: "title",
+            words: None,
+        };
+        assert_eq!(
+            search_row(row.clone(), Some(title)),
+            json!({"id":"aa","tags":[],"match":{"field":"title"}})
+        );
+        assert_eq!(search_row(row.clone(), None), row);
+    }
 
     #[test]
     fn a_row_without_text_says_so_and_keeps_its_id_and_tags() {

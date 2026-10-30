@@ -2044,6 +2044,8 @@ mod artifact_search {
         relay: Keys,
     }
 
+    type Hit = (String, Vec<&'static str>, Option<String>);
+
     fn blocks(text: &str) -> String {
         json!({"type":"doc","content":[{"type":"paragraph","id":"p1","content":[{"type":"text","text":text}]}]}).to_string()
     }
@@ -2149,13 +2151,8 @@ mod artifact_search {
                 .await
         }
 
-        /// The artifact query's search: (id, field, words) per row, best first.
-        async fn find(
-            &self,
-            reader: &Keys,
-            q: &str,
-            extra: serde_json::Value,
-        ) -> Vec<(String, &'static str, Option<String>)> {
+        /// The artifact query's search: (id, fields, words) per row, best first.
+        async fn find(&self, reader: &Keys, q: &str, extra: serde_json::Value) -> Vec<Hit> {
             let mut filter =
                 json!({"artifact":"current","kinds":[45010],"search":q,"omit":["content"]});
             filter
@@ -2178,12 +2175,12 @@ mod artifact_search {
             rows.into_iter()
                 .map(|r| {
                     let m = r.matched.expect("a search row says why it matched");
-                    (r.event.event.id.to_hex(), m.field, m.words)
+                    (r.event.event.id.to_hex(), m.fields, m.words)
                 })
                 .collect()
         }
 
-        fn ids(&self, rows: &[(String, &'static str, Option<String>)]) -> Vec<String> {
+        fn ids(&self, rows: &[Hit]) -> Vec<String> {
             rows.iter().map(|r| r.0.clone()).collect()
         }
 
@@ -2225,7 +2222,7 @@ mod artifact_search {
             [p1.id.to_hex()],
             "a word start in the text finds the save"
         );
-        assert_eq!(hit[0].1, "text");
+        assert_eq!(hit[0].1, ["text"]);
         assert!(
             hit[0].2.as_deref().unwrap().contains("zebrafish"),
             "{hit:?}"
@@ -2239,12 +2236,26 @@ mod artifact_search {
             w.find(&w.peer, "ebrafish", json!({})).await.is_empty(),
             "the middle of a word finds nothing"
         );
-        assert_eq!(w.find(&w.peer, "quarter", json!({})).await[0].1, "summary");
-        assert_eq!(w.find(&w.peer, "lpx", json!({})).await[0].1, "key");
-        assert_eq!(w.find(&w.peer, "launch", json!({})).await[0].1, "title");
         assert_eq!(
-            w.find(&w.peer, "launch zebra", json!({})).await[0].1,
-            "several"
+            w.find(&w.peer, "quarter", json!({})).await[0].1,
+            ["summary"]
+        );
+        assert_eq!(w.find(&w.peer, "lpx", json!({})).await[0].1, ["key"]);
+        // Words over several fields: every field holding one, best first, and
+        // the words around the text's match; none when the text holds none.
+        let spread = w.find(&w.peer, "zebra launch", json!({})).await;
+        assert_eq!(spread[0].1, ["title", "text"]);
+        assert!(spread[0].2.as_deref().unwrap().contains("zebrafish"));
+        let fields = w.find(&w.peer, "launch quarter", json!({})).await;
+        assert_eq!(
+            (fields[0].1.clone(), fields[0].2.clone()),
+            (vec!["title", "summary"], None),
+            "no words around a match the text does not hold"
+        );
+        assert_eq!(
+            w.find(&w.peer, "launch -zebra", json!({})).await.len(),
+            0,
+            "leaving a word out still leaves the save out"
         );
         for raw in ["paragraph", "doc", "p1", "content", "type"] {
             assert!(
@@ -2281,7 +2292,10 @@ mod artifact_search {
             .await;
         let ranked = w.find(&w.peer, "giraffe", json!({})).await;
         assert_eq!(w.ids(&ranked), [q1.id.to_hex(), p2.id.to_hex()]);
-        assert_eq!((ranked[0].1, ranked[0].2.is_none()), ("title", true));
+        assert_eq!(
+            (ranked[0].1.clone(), ranked[0].2.is_none()),
+            (vec!["title"], true)
+        );
         assert_eq!(
             w.find(
                 &w.peer,
@@ -2372,6 +2386,61 @@ mod artifact_search {
         assert!(w.find(&w.peer, "wombat", json!({})).await.is_empty());
         assert!(w.find(&w.peer, "notekey", json!({})).await.is_empty());
         assert_eq!(w.find(&w.peer, "plain", json!({})).await.len(), 1);
+
+        // Summary and key rank together: here the whole word in a key comes
+        // above a word start in a newer summary.
+        let in_key = [
+            ["title", "Herd"],
+            ["key", "KUDU"],
+            ["content-format", "estiva-blocks-1"],
+        ];
+        let k = w
+            .save(
+                Uuid::new_v4(),
+                "create",
+                w.open,
+                None,
+                "osnova.project",
+                &in_key,
+                &blocks("a"),
+            )
+            .await;
+        let in_summary = [
+            ["title", "Herd"],
+            ["summary", "Kudus at dusk"],
+            ["content-format", "estiva-blocks-1"],
+        ];
+        let s = w
+            .save(
+                Uuid::new_v4(),
+                "create",
+                w.open,
+                None,
+                "osnova.project",
+                &in_summary,
+                &blocks("a"),
+            )
+            .await;
+        assert_eq!(
+            w.ids(&w.find(&w.peer, "kudu", json!({})).await),
+            [k.id.to_hex(), s.id.to_hex()]
+        );
+
+        // A NUL in the text is no word and does not refuse the save.
+        let nul = w
+            .project(
+                Uuid::new_v4(),
+                "create",
+                w.open,
+                None,
+                "Nul",
+                "tapir\u{0}s roam",
+            )
+            .await;
+        assert_eq!(
+            w.ids(&w.find(&w.peer, "tapirs", json!({})).await),
+            [nul.id.to_hex()]
+        );
         teardown(w.pool, "").await;
     }
 }

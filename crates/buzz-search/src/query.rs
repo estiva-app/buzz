@@ -376,6 +376,27 @@ impl buzz_db::artifact_query::SearchSql for WordStartSql {
     fn push_tsquery(&self, qb: &mut QueryBuilder<sqlx::Postgres>) {
         push_word_start_tsquery(qb, &self.terms);
     }
+    fn push_any_tsquery(&self, qb: &mut QueryBuilder<sqlx::Postgres>) {
+        // `new` keeps only typing with a word or phrase, so this is never empty.
+        let positive = self
+            .terms
+            .iter()
+            .filter(|t| matches!(t, Term::Word(_) | Term::Phrase(_)));
+        for (i, term) in positive.enumerate() {
+            if i > 0 {
+                qb.push(" || ");
+            }
+            match term {
+                Term::Word(word) => push_prefix_lexemes(qb, word),
+                Term::Phrase(phrase) => {
+                    qb.push("phraseto_tsquery('simple', ");
+                    qb.push_bind(phrase.clone());
+                    qb.push(")");
+                }
+                Term::Exclude(_) | Term::ExcludePhrase(_) => {}
+            }
+        }
+    }
     fn push_whole_words(&self, qb: &mut QueryBuilder<sqlx::Postgres>, column: &str) {
         push_whole_word_count(qb, column, &self.terms);
     }

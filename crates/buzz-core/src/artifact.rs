@@ -254,11 +254,17 @@ mod tests {
         assert_eq!(list.search, None);
         let found = parse_query(&json!({"artifact":"current","search":"launch -draft","#type":["osnova.project"],"omit":["content"]})).unwrap();
         assert_eq!(found.search.as_deref(), Some("launch -draft"));
+        assert_eq!(found.limit, MAX_SEARCH_PAGE_SIZE as i64);
+        assert!(parse_query(
+            &json!({"artifact":"current","search":"x","limit":MAX_SEARCH_PAGE_SIZE})
+        )
+        .is_ok());
         for invalid in [
             json!({"artifact":"history","#d":["x"],"search":"x"}),
             json!({"artifact":"current","search":"  "}),
             json!({"artifact":"current","search":["x"]}),
             json!({"artifact":"current","search":"x".repeat(MAX_SEARCH_BYTES + 1)}),
+            json!({"artifact":"current","search":"x","limit":MAX_SEARCH_PAGE_SIZE + 1}),
             json!({"artifact":"current","omit":["title"]}),
             json!({"artifact":"current","omit":"content"}),
             json!({"artifact":"current","omit":[]}),
@@ -315,6 +321,10 @@ pub struct ArtifactQuery {
 }
 /// Maximum UTF-8 bytes of an artifact query's `search`.
 pub const MAX_SEARCH_BYTES: usize = 4096;
+/// Estiva: most rows of a page with `search` (and its default): each row's
+/// words around the match cost up to ~20 ms on a quarter megabyte of text, so
+/// a full page stays well inside the query's 2 s budget.
+pub const MAX_SEARCH_PAGE_SIZE: u64 = 20;
 /// Maximum artifact page offset.
 pub const MAX_OFFSET: u64 = 10000;
 /// How a raw REQ/COUNT filter must be served.
@@ -423,9 +433,16 @@ pub fn parse_query(value: &serde_json::Value) -> Result<ArtifactQuery, &'static 
             .transpose()
             .map(|v| v.unwrap_or(default))
     };
-    let limit = number("limit", 100)?;
+    // A search page is ranked and each hit gets the words around its match,
+    // which costs per row: its page is smaller.
+    let max_limit = if search.is_some() {
+        MAX_SEARCH_PAGE_SIZE
+    } else {
+        MAX_PAGE_SIZE as u64
+    };
+    let limit = number("limit", max_limit.min(100))?;
     let offset = number("offset", 0)?;
-    if limit == 0 || limit > MAX_PAGE_SIZE as u64 || offset > MAX_OFFSET {
+    if limit == 0 || limit > max_limit || offset > MAX_OFFSET {
         return Err("artifact page limit exceeded");
     }
     if view == ArtifactView::History && !tags.iter().any(|(n, _)| n == "d") {

@@ -106,13 +106,13 @@ fn list_row(mut row: Value, omit_content: bool) -> Value {
     row
 }
 
-/// Estiva: a search hit says why it is there, in `"match"`: the field that
-/// holds every typed word and, when that is not the title, summary or key
-/// alone, the words around the match in the text. Like `omitted`, it is the
-/// relay's statement beside the event, never part of what was signed.
+/// Estiva: a search hit says why it is there, in `"match"`: every field that
+/// holds a typed word, best first, and, when the text holds one, the words
+/// around it. Like `omitted`, it is the relay's statement beside the event,
+/// never part of what was signed.
 fn search_row(mut row: Value, matched: Option<buzz_db::artifact_query::SearchMatch>) -> Value {
     if let (Some(matched), Some(object)) = (matched, row.as_object_mut()) {
-        let mut why = serde_json::json!({"field": matched.field});
+        let mut why = serde_json::json!({"fields": matched.fields});
         if let Some(words) = matched.words {
             why["words"] = words.into();
         }
@@ -130,21 +130,21 @@ mod tests {
     #[test]
     fn a_search_hit_says_which_field_matched_and_the_words_around_it() {
         let row = json!({"id":"aa","tags":[]});
-        let text = SearchMatch {
-            field: "text",
+        let spread = SearchMatch {
+            fields: vec!["title", "text"],
             words: Some("plan mentions zebra once".into()),
         };
         assert_eq!(
-            search_row(row.clone(), Some(text)),
-            json!({"id":"aa","tags":[],"match":{"field":"text","words":"plan mentions zebra once"}})
+            search_row(row.clone(), Some(spread)),
+            json!({"id":"aa","tags":[],"match":{"fields":["title","text"],"words":"plan mentions zebra once"}})
         );
         let title = SearchMatch {
-            field: "title",
+            fields: vec!["title"],
             words: None,
         };
         assert_eq!(
             search_row(row.clone(), Some(title)),
-            json!({"id":"aa","tags":[],"match":{"field":"title"}})
+            json!({"id":"aa","tags":[],"match":{"fields":["title"]}})
         );
         assert_eq!(search_row(row.clone(), None), row);
     }

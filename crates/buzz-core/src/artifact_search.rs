@@ -23,7 +23,7 @@ pub const TEXT_FORMAT_MISSING: &str =
     "a project's text must name its format in a content-format tag";
 
 /// The words of one save, by field. Search ranks a hit by the best field that
-/// holds every typed word: title, then summary and key, then text.
+/// holds a typed word: title, then summary and key, then text.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SearchFields {
     /// The `title` tag.
@@ -62,7 +62,7 @@ pub fn search_fields(event: &Event, env: &ArtifactEnvelope) -> Option<SearchFiel
         Some(BLOCKS_FORMAT) => block_text(&event.content),
         _ => String::new(),
     };
-    let field = |name| tag(event, name).unwrap_or_default().to_owned();
+    let field = |name| words(tag(event, name).unwrap_or_default());
     Some(SearchFields {
         title: field("title"),
         summary: field("summary"),
@@ -71,8 +71,14 @@ pub fn search_fields(event: &Event, env: &ArtifactEnvelope) -> Option<SearchFiel
         } else {
             String::new()
         },
-        text,
+        text: words(&text),
     })
+}
+
+/// A field as Postgres can store it: a NUL (`\u0000` in JSON) is no word, and
+/// Postgres text refuses it, which would refuse the save.
+fn words(field: &str) -> String {
+    field.replace('\0', "")
 }
 
 /// The text of a §13.3 block document: each text run's words, every attribute
@@ -225,6 +231,19 @@ mod tests {
         );
         assert_eq!(search_fields(&e, &env).unwrap().text, "");
         assert!(!text_format_missing(&e, &env));
+        // A NUL is dropped from every field: Postgres text cannot hold one.
+        let nul = json!({"type":"doc","content":[{"type":"paragraph","id":"p","content":[{"type":"text","text":"ze\u{0}bra"}]}]}).to_string();
+        let (e, env) = save(
+            "create",
+            PROJECT_TYPE,
+            &[["content-format", BLOCKS_FORMAT], ["summary", "a\0b"]],
+            &nul,
+        );
+        let fields = search_fields(&e, &env).unwrap();
+        assert_eq!(
+            (fields.summary.as_str(), fields.text.as_str()),
+            ("ab", "zebra")
+        );
     }
 
     #[test]

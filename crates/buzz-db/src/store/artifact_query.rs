@@ -11,21 +11,30 @@ use sqlx::{Postgres, QueryBuilder, Row};
 pub trait SearchSql: Sync {
     /// Push the tsquery the typed words make.
     fn push_tsquery(&self, qb: &mut QueryBuilder<Postgres>);
+    /// Push a tsquery that matches any one typed word or phrase, leaving out
+    /// the exclusions: what a single field must hold to have matched.
+    fn push_any_tsquery(&self, qb: &mut QueryBuilder<Postgres>);
     /// Push an integer: how many typed words are whole words of `column`.
     fn push_whole_words(&self, qb: &mut QueryBuilder<Postgres>, column: &str);
 }
 
-/// Which field of a current save holds every typed word, best first.
-pub const MATCH_FIELDS: [&str; 5] = ["title", "summary", "key", "several", "text"];
+/// The fields of a current save that search reads, best first, each with its
+/// weight in `artifact_heads.search_tsv` (migration 1003).
+pub const MATCH_FIELDS: [(&str, char); 4] = [
+    ("title", 'a'),
+    ("summary", 'b'),
+    ("key", 'c'),
+    ("text", 'd'),
+];
 
 /// Why a search hit is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchMatch {
-    /// The best of [`MATCH_FIELDS`]: the first field that holds every typed
-    /// word, or `several` when they are spread over more than one.
-    pub field: &'static str,
-    /// The words around the match in the text, when the title, summary and
-    /// key do not hold it alone.
+    /// Every field of [`MATCH_FIELDS`] that holds a typed word, best first;
+    /// the hit ranks by the first.
+    pub fields: Vec<&'static str>,
+    /// The words around the match in the text, when the text holds a typed
+    /// word.
     pub words: Option<String>,
 }
 
@@ -70,11 +79,21 @@ impl Db {
         sqlx::query("SET LOCAL statement_timeout='2s'")
             .execute(&mut *tx)
             .await?;
-        // Estiva: a search page is ranked inside, and only its own rows get
-        // the words around their match, outside.
+        // Estiva: a search page is ranked inside; only its own rows read their
+        // head's words again, outside, for the fields that matched and the
+        // words around a text match. The text itself never leaves the query.
         let mut qb = QueryBuilder::<Postgres>::new("");
         if words.is_some() && !count {
-            qb.push("SELECT hits.*, CASE WHEN match_tier >= 3 THEN ts_headline('simple', search_text, search_query, ")
+            qb.push("SELECT hits.id,hits.pubkey,hits.created_at,hits.kind,hits.tags,hits.content,hits.sig,hits.received_at,hits.channel_id,ARRAY[");
+            for (i, (_, weight)) in MATCH_FIELDS.iter().enumerate() {
+                if i > 0 {
+                    qb.push(",");
+                }
+                qb.push(format!(
+                    "ts_filter(h.search_tsv,'{{{weight}}}') @@ hits.match_any"
+                ));
+            }
+            qb.push("] AS match_in,CASE WHEN ts_filter(h.search_tsv,'{d}') @@ hits.match_any THEN ts_headline('simple',h.search_text,hits.match_any,")
                 .push_bind(HEADLINE_OPTIONS)
                 .push(") END AS match_words FROM (");
         }
@@ -88,15 +107,11 @@ impl Db {
             "SELECT e.id,e.pubkey,e.created_at,e.kind,e.tags,e.content,e.sig,e.received_at,e.channel_id"
         });
         if let (Some(words), false) = (words, count) {
-            qb.push(",a.search_text,sq.query AS search_query,ts_rank_cd(a.search_tsv,sq.query) AS match_rank,");
+            // A hit ranks by the best field holding a typed word: title, then
+            // summary and key together, then text.
+            qb.push(",sq.any_query AS match_any,ts_rank_cd(a.search_tsv,sq.query) AS match_rank,");
             words.push_whole_words(&mut qb, "a.search_tsv");
-            qb.push(" AS match_whole_words,CASE");
-            for (tier, weight) in ["a", "b", "c"].iter().enumerate() {
-                qb.push(format!(
-                    " WHEN ts_filter(a.search_tsv,'{{{weight}}}') @@ sq.query THEN {tier}"
-                ));
-            }
-            qb.push(" WHEN NOT ts_filter(a.search_tsv,'{d}') @@ sq.query THEN 3 ELSE 4 END AS match_tier");
+            qb.push(" AS match_whole_words,CASE WHEN ts_filter(a.search_tsv,'{a}') @@ sq.any_query THEN 0 WHEN ts_filter(a.search_tsv,'{b,c}') @@ sq.any_query THEN 1 ELSE 2 END AS match_tier");
         }
         qb.push(" FROM events e ");
         if query.view == ArtifactView::Current {
@@ -105,7 +120,9 @@ impl Db {
         if let Some(words) = words {
             qb.push("CROSS JOIN LATERAL (SELECT ");
             words.push_tsquery(&mut qb);
-            qb.push(" AS query) sq ");
+            qb.push(" AS query,");
+            words.push_any_tsquery(&mut qb);
+            qb.push(" AS any_query) sq ");
         }
         // A system channel, or an unlisted open channel the reader is not a
         // member of, is read only by a query whose `#h` names it (NIP-CL);
@@ -152,20 +169,21 @@ impl Db {
             tx.commit().await?;
             return Ok((vec![], n));
         }
-        // Estiva: a search answers best first (SPEC §5.2): the field that holds
-        // the words, then how many are whole words, then how closely.
-        let order = if words.is_some() {
-            " ORDER BY match_tier,match_whole_words DESC,match_rank DESC,received_at DESC,id ASC"
+        // Estiva: a search answers best first (SPEC §5.2): the best field that
+        // holds a typed word, then how many are whole words, then how closely.
+        qb.push(if words.is_some() {
+            " ORDER BY match_tier,match_whole_words DESC,match_rank DESC,e.received_at DESC,e.id ASC"
         } else {
             " ORDER BY e.received_at DESC,e.id ASC"
-        };
-        qb.push(order)
-            .push(" LIMIT ")
-            .push_bind(query.limit)
-            .push(" OFFSET ")
-            .push_bind(query.offset);
+        })
+        .push(" LIMIT ")
+        .push_bind(query.limit)
+        .push(" OFFSET ")
+        .push_bind(query.offset);
         if words.is_some() {
-            qb.push(") hits").push(order);
+            qb.push(") hits JOIN artifact_heads h ON h.community_id=")
+                .push_bind(community.as_uuid())
+                .push(" AND h.event_id=hits.id ORDER BY hits.match_tier,hits.match_whole_words DESC,hits.match_rank DESC,hits.received_at DESC,hits.id ASC");
         }
         let rows = qb.build().fetch_all(&mut *tx).await?;
         let mut events = vec![];
@@ -173,9 +191,13 @@ impl Db {
             let matched = match words {
                 None => None,
                 Some(_) => {
-                    let tier: i32 = row.try_get("match_tier")?;
+                    let found: Vec<bool> = row.try_get("match_in")?;
                     Some(SearchMatch {
-                        field: MATCH_FIELDS[usize::try_from(tier).unwrap_or(4).min(4)],
+                        fields: MATCH_FIELDS
+                            .iter()
+                            .zip(found)
+                            .filter_map(|((field, _), found)| found.then_some(*field))
+                            .collect(),
                         words: row
                             .try_get::<Option<String>, _>("match_words")?
                             .filter(|w| !w.trim().is_empty()),

@@ -293,8 +293,9 @@ impl RelayInfo {
                     "modes": ["current", "history"],
                     "omit": ["content"], "moves": false, "refuses_old_projects": false,
                     // Estiva: `search` on a current-state query, and the text
-                    // formats whose words it reads (ALO-3).
-                    "search": {"formats": [buzz_core::artifact_search::BLOCKS_FORMAT]},
+                    // formats whose words it reads, and its smaller page (ALO-3).
+                    "search": {"formats": [buzz_core::artifact_search::BLOCKS_FORMAT],
+                        "max_page_size": buzz_core::artifact::MAX_SEARCH_PAGE_SIZE},
                     "websocket_query_extensions": false,
                     "max_tags": buzz_core::artifact::MAX_TAGS,
                     "max_tag_name_bytes": buzz_core::artifact::MAX_TAG_NAME_BYTES,
@@ -634,7 +635,7 @@ mod tests {
         assert_eq!(artifacts["refuses_old_projects"], false);
         assert_eq!(
             artifacts["search"],
-            serde_json::json!({"formats": ["estiva-blocks-1"]})
+            serde_json::json!({"formats": ["estiva-blocks-1"], "max_page_size": 20})
         );
     }
 

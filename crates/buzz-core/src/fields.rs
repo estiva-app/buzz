@@ -347,7 +347,7 @@ pub fn check_prevs(
         }
         if change.key() <= (head.ms, head.id.as_str()) {
             return Err(format!(
-                "conflict: {} does not sort after its prev {}; stamp it at least 1 ms later with ts",
+                "conflict: {} does not sort after its prev {}; stamp it at least 1 ms later, ts and created_at agreeing",
                 field.name, head.id
             ));
         }

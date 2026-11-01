@@ -142,8 +142,9 @@ async fn load_changes(
            WHERE NOT (f.field LIKE 'member:%' AND c.value = 'false' \
                       AND f.field <> 'member:' || encode(c.pubkey, 'hex')) \
            ORDER BY c.a, c.h, f.field, \
-             CASE WHEN c.ts ~ '^[+-]?[0-9]{{1,18}}$' AND floor(c.ts::numeric / 1000) = c.secs \
-               THEN c.ts::bigint ELSE c.secs * 1000 END DESC, \
+             COALESCE(CASE WHEN c.ts ~ '^[+-]?0*[0-9]{{1,18}}$' THEN \
+               CASE WHEN floor(c.ts::numeric / 1000) = c.secs THEN c.ts::bigint END END, \
+               c.secs * 1000) DESC, \
              c.id DESC \
          ) \
          SELECT DISTINCT e.id, e.created_at, {LIGHT_TAGS} FROM ranked r \
@@ -178,25 +179,31 @@ async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
 /// A change filed in another Folder than its file's is answered as if the file
 /// were not stored, so it learns nothing about a file in a Folder its author
 /// may not read: not that it exists, nor its current changes. A reader never
-/// folds such a change (§6.2). On a fenced file it is refused with the words
-/// an absent first record gets.
+/// folds such a change (§6.2), and it learns none of the file's current
+/// changes. Fenced, it is refused with an absent first record's words. A
+/// missing first record is refused only on a project (§6.2), so under the
+/// fence a change from another Folder still tells a stored file of another
+/// type apart from a missing one; with the fence off, nothing does.
 fn refusal(
     change: &Change,
     root: Option<&Root>,
     stored: &[Change],
     fence: &FilesFence,
 ) -> Option<String> {
-    let Some(root) = root.filter(|root| fields::folds_into(change, root)) else {
-        let fenced = root.is_some_and(|root| fence.covers(root.folder.as_deref()));
-        if fenced {
-            return fields::fence_refusal(change, None).or_else(|| {
-                Some("invalid: the file's first record is not on this relay".to_owned())
-            });
-        }
+    let Some(stored_root) = root else {
         return fence
-            .covers(None)
+            .covers(change.folder.as_deref())
             .then(|| fields::fence_refusal(change, None))
             .flatten();
+    };
+    let Some(root) = Some(stored_root).filter(|root| fields::folds_into(change, root)) else {
+        let fenced =
+            fence.covers(change.folder.as_deref()) || fence.covers(stored_root.folder.as_deref());
+        return fenced.then(|| {
+            fields::fence_refusal(change, None).unwrap_or_else(|| {
+                "invalid: the file's first record is not on this relay".to_owned()
+            })
+        });
     };
     if fence.covers(root.folder.as_deref()) {
         if let Some(refusal) = fields::fence_refusal(change, Some(root)) {
@@ -252,9 +259,13 @@ pub(crate) async fn insert_change_checked(
     }
 
     let root = load_root(tx.conn(), community, &change.file).await?;
+    // Only a change that folds is checked against the file's changes, so one
+    // from another Folder costs the same as one naming an absent file.
     let changes = match &root {
-        Some(_) => load_changes(tx.conn(), community, &[change.file.to_tag_value()]).await?,
-        None => Vec::new(),
+        Some(root) if fields::folds_into(change, root) => {
+            load_changes(tx.conn(), community, &[change.file.to_tag_value()]).await?
+        }
+        _ => Vec::new(),
     };
     if let Some(reason) = refusal(change, root.as_ref(), &changes, fence) {
         tx.rollback().await?;

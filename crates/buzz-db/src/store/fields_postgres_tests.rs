@@ -336,7 +336,7 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
         &d,
         T0 + 62,
         "another-folder",
-        &[("status", "x", None)],
+        &[("title", "x", None)],
     );
     for e in [&text, &member, &elsewhere] {
         assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
@@ -367,9 +367,44 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
     assert_eq!(
         newest.ids,
         vec![prev.id.to_hex()],
-        "50 title changes, one returned"
+        "50 title changes, one returned; a newer title from another Folder does not hide it"
     );
     assert_eq!(newest.deleted, None);
+
+    // Inside one second, a trusted `ts` orders, not the id; a `ts` that
+    // disagrees with `created_at` is not trusted.
+    let stamped = |ms: u64, at: u64| {
+        let a = format!("30850:{}:{d}", root.pubkey.to_hex());
+        Fixture::sign(
+            &f.qa1,
+            1851,
+            at,
+            vec![
+                vec!["a".into(), a],
+                vec!["O".into(), d.clone()],
+                vec!["h".into(), FOLDER.into()],
+                vec!["field".into(), "summary".into()],
+                vec!["value".into(), ms.to_string()],
+                vec!["ts".into(), ms.to_string()],
+            ],
+        )
+    };
+    let second = T0 + 80;
+    let (later, earlier) = (0..)
+        .map(|n| {
+            (
+                stamped(second * 1000 + 500 + n, second),
+                stamped(second * 1000 + 100, second),
+            )
+        })
+        .find(|(later, earlier)| later.id < earlier.id)
+        .unwrap();
+    let untrusted = stamped((second + 1) * 1000 + 999, second);
+    for e in [&later, &earlier, &untrusted] {
+        assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
+    }
+    let newest = f.newest(&root, &d).await;
+    assert!(newest.ids.contains(&later.id.to_hex()), "{:?}", newest.ids);
 
     // A several-field change with the text comes whole; deleted is named.
     let both = Fixture::change(
@@ -385,7 +420,7 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
     );
     assert_eq!(f.write(&both, &off).await, ChangeWriteStatus::Inserted);
     let newest = f.newest(&root, &d).await;
-    let mut expected = vec![prev.id.to_hex(), both.id.to_hex()];
+    let mut expected = vec![prev.id.to_hex(), both.id.to_hex(), later.id.to_hex()];
     expected.sort();
     assert_eq!(newest.ids, expected);
     assert_eq!(newest.deleted, Some(both.id.to_hex()));
@@ -421,6 +456,20 @@ async fn the_fence_applies_only_to_fenced_folders() {
     assert!(invalid(&f.write(&no_prev, &fenced).await, "prev"));
     // In the words an absent first record gets, so it says nothing of the file.
     assert!(invalid(&f.write(&wrong_h, &fenced).await, "first record"));
+    // The absent control: under `all`, a change from another Folder and one
+    // naming no stored file get the same answer, so it tells nothing apart.
+    let absent = Fixture::change(
+        &f.qa1,
+        &root,
+        &Uuid::new_v4().to_string(),
+        T0 + 2,
+        "another-folder",
+        &[("title", "B", Some(&root))],
+    );
+    assert_eq!(
+        f.write(&wrong_h, &FilesFence::All).await,
+        f.write(&absent, &FilesFence::All).await
+    );
     assert_eq!(f.write(&member, &fenced).await, ChangeWriteStatus::Inserted);
 
     // The negative control: the same writes on an unfenced Folder land

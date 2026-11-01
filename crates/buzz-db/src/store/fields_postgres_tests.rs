@@ -1,0 +1,475 @@
+//! PostgreSQL regression tests for a file's fields kept in order: the checked
+//! change insert, the list's newest changes, the fence, and one id per file.
+use super::fields::ChangeWriteStatus;
+use super::replaceable::ParameterizedReplaceStatus;
+use crate::Db;
+use buzz_core::fields::{self, FilesFence};
+use buzz_core::CommunityId;
+use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const FOLDER: &str = "a78e60b1-a41f-48c9-bcb0-6ceacdee8c69";
+const T0: u64 = 1_800_000_000;
+
+struct Fixture {
+    db: Db,
+    community: CommunityId,
+    qa1: Keys,
+    qa2: Keys,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let pool = PgPool::connect(&crate::test_support::database_url())
+            .await
+            .unwrap();
+        if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
+            crate::migration::run_migrations(&pool).await.unwrap();
+        }
+        let db = Db::from_pool(pool);
+        db.maintain_partitions(
+            1,
+            crate::partition::PartitionMaintenancePolicy {
+                create_enabled: true,
+                advance_enabled: false,
+            },
+        )
+        .await
+        .unwrap();
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
+            .bind(community.as_uuid())
+            .bind(format!("fields-{}.test", community.as_uuid()))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        Self {
+            db,
+            community,
+            qa1: Keys::generate(),
+            qa2: Keys::generate(),
+        }
+    }
+
+    fn sign(key: &Keys, kind: u16, at: u64, tags: Vec<Vec<String>>) -> Event {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+            .custom_created_at(Timestamp::from(at))
+            .sign_with_keys(key)
+            .unwrap()
+    }
+
+    /// A project's first record by QA-1, placed in the QA Folder.
+    async fn project(&self, d: &str) -> Event {
+        let root = Self::sign(
+            &self.qa1,
+            30850,
+            T0,
+            vec![
+                vec!["d".into(), d.into()],
+                vec!["title".into(), "P".into()],
+                vec!["buzz-channel".into(), FOLDER.into()],
+            ],
+        );
+        let result = self
+            .db
+            .replace_parameterized_event_with_status(self.community, &root, d, None)
+            .await
+            .unwrap();
+        assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
+        root
+    }
+
+    fn change(
+        key: &Keys,
+        root: &Event,
+        d: &str,
+        at: u64,
+        h: &str,
+        sets: &[(&str, &str, Option<&Event>)],
+    ) -> Event {
+        let a = format!("30850:{}:{d}", root.pubkey.to_hex());
+        let mut tags = vec![vec!["a".into(), a], vec!["O".into(), d.into()]];
+        if let [(field, value, prev)] = sets {
+            tags.push(vec!["field".into(), (*field).into()]);
+            tags.push(vec!["value".into(), (*value).into()]);
+            tags.push(vec!["h".into(), h.into()]);
+            if let Some(prev) = prev {
+                tags.push(vec!["prev".into(), prev.id.to_hex()]);
+            }
+        } else {
+            tags.push(vec!["h".into(), h.into()]);
+            for (field, value, prev) in sets {
+                let mut set = vec!["set".into(), (*field).into(), (*value).into()];
+                if let Some(prev) = prev {
+                    set.push(prev.id.to_hex());
+                }
+                tags.push(set);
+            }
+        }
+        Self::sign(key, 1851, at, tags)
+    }
+
+    async fn write(&self, event: &Event, fence: &FilesFence) -> ChangeWriteStatus {
+        let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        let change =
+            fields::parse_change(&event.id.to_hex(), event.created_at.as_secs() as i64, &tags)
+                .unwrap()
+                .unwrap();
+        self.db
+            .insert_change_checked(self.community, event, &change, None, None, fence)
+            .await
+            .unwrap()
+            .1
+    }
+
+    async fn stored(&self, event: &Event) -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(self.community.as_uuid())
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn newest(&self, root: &Event, d: &str) -> super::fields::NewestChanges {
+        let file = fields::FileAddress {
+            kind: 30850,
+            pubkey: root.pubkey.to_hex(),
+            d: d.into(),
+        };
+        let listed = super::fields::ListedRoot {
+            file: file.clone(),
+            root: fields::Root {
+                id: root.id.to_hex(),
+                created_at: root.created_at.as_secs() as i64,
+                folder: Some(FOLDER.into()),
+            },
+        };
+        self.db
+            .newest_changes(self.community, &[listed])
+            .await
+            .unwrap()
+            .remove(&file)
+            .unwrap()
+    }
+}
+
+fn conflict(status: &ChangeWriteStatus, needle: &str) -> bool {
+    matches!(status, ChangeWriteStatus::Refused(r) if r.starts_with("conflict:") && r.contains(needle))
+}
+
+fn invalid(status: &ChangeWriteStatus, needle: &str) -> bool {
+    matches!(status, ChangeWriteStatus::Refused(r) if r.starts_with("invalid:") && r.contains(needle))
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_change_must_follow_its_fields_current_change() {
+    let f = Fixture::new().await;
+    let off = FilesFence::Off;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+
+    // QA-1 and QA-2 change different fields from the same copy: both land.
+    let title = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 1,
+        FOLDER,
+        &[("title", "A", Some(&root))],
+    );
+    let status = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 1,
+        FOLDER,
+        &[("status", "done", Some(&root))],
+    );
+    assert_eq!(f.write(&title, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&status, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&title, &off).await, ChangeWriteStatus::Duplicate);
+
+    // Both change the same field: the second is refused, naming the current change.
+    let stale = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 2,
+        FOLDER,
+        &[("title", "B", Some(&root))],
+    );
+    let refused = f.write(&stale, &off).await;
+    assert!(
+        conflict(&refused, &format!("title follows {}", title.id.to_hex())),
+        "{refused:?}"
+    );
+    assert!(!f.stored(&stale).await);
+
+    // A several-field change with one stale prev is refused whole.
+    let several = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 3,
+        FOLDER,
+        &[
+            ("assignee", "qa2", Some(&root)),
+            ("title", "C", Some(&root)),
+        ],
+    );
+    assert!(conflict(&f.write(&several, &off).await, "title follows"));
+    assert!(!f.stored(&several).await);
+    assert!(f
+        .newest(&root, &d)
+        .await
+        .ids
+        .iter()
+        .all(|id| *id != several.id.to_hex()));
+
+    // A change that does not sort after its prev.
+    let early = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0,
+        FOLDER,
+        &[("title", "D", Some(&title))],
+    );
+    assert!(conflict(
+        &f.write(&early, &off).await,
+        "does not sort after"
+    ));
+
+    // A prev on a file whose first record is not here.
+    let missing = Uuid::new_v4().to_string();
+    let orphan = Fixture::change(
+        &f.qa1,
+        &root,
+        &missing,
+        T0 + 4,
+        FOLDER,
+        &[("title", "E", Some(&root))],
+    );
+    assert!(invalid(&f.write(&orphan, &off).await, "first record"));
+
+    // The control: a change naming the current change lands.
+    let next = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 5,
+        FOLDER,
+        &[("title", "F", Some(&title))],
+    );
+    assert_eq!(f.write(&next, &off).await, ChangeWriteStatus::Inserted);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_returns_each_fields_newest_change_without_the_text() {
+    let f = Fixture::new().await;
+    let off = FilesFence::Off;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let mut prev = root.clone();
+    for i in 0..50 {
+        let next = Fixture::change(
+            &f.qa1,
+            &root,
+            &d,
+            T0 + 1 + i,
+            FOLDER,
+            &[("title", "t", Some(&prev))],
+        );
+        assert_eq!(f.write(&next, &off).await, ChangeWriteStatus::Inserted);
+        prev = next;
+    }
+    let text = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 60,
+        FOLDER,
+        &[("description", "words", None)],
+    );
+    let member = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 61,
+        FOLDER,
+        &[(
+            &format!("member:{}", f.qa2.public_key().to_hex()),
+            "true",
+            None,
+        )],
+    );
+    let elsewhere = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 62,
+        "another-folder",
+        &[("status", "x", None)],
+    );
+    for e in [&text, &member, &elsewhere] {
+        assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
+    }
+    let newest = f.newest(&root, &d).await;
+    assert_eq!(
+        newest.ids,
+        vec![prev.id.to_hex()],
+        "50 title changes, one returned"
+    );
+    assert_eq!(newest.deleted, None);
+
+    // A several-field change with the text comes whole; deleted is named.
+    let both = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 70,
+        FOLDER,
+        &[
+            ("deleted", "true", Some(&root)),
+            ("description", "more", Some(&text)),
+        ],
+    );
+    assert_eq!(f.write(&both, &off).await, ChangeWriteStatus::Inserted);
+    let newest = f.newest(&root, &d).await;
+    let mut expected = vec![prev.id.to_hex(), both.id.to_hex()];
+    expected.sort();
+    assert_eq!(newest.ids, expected);
+    assert_eq!(newest.deleted, Some(both.id.to_hex()));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_fence_applies_only_to_fenced_folders() {
+    let f = Fixture::new().await;
+    let fenced = FilesFence::parse(FOLDER);
+    let other = FilesFence::parse("some-other-folder");
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let member_field = format!("member:{}", f.qa2.public_key().to_hex());
+
+    let no_prev = Fixture::change(&f.qa1, &root, &d, T0 + 1, FOLDER, &[("title", "A", None)]);
+    let wrong_h = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 2,
+        "another-folder",
+        &[("title", "B", Some(&root))],
+    );
+    let member = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 3,
+        FOLDER,
+        &[(&member_field, "true", None)],
+    );
+    assert!(invalid(&f.write(&no_prev, &fenced).await, "prev"));
+    assert!(invalid(&f.write(&wrong_h, &fenced).await, "Folder"));
+    assert_eq!(f.write(&member, &fenced).await, ChangeWriteStatus::Inserted);
+
+    // The negative control: the same writes on an unfenced Folder land
+    // (`wrong_h` first, while the first record is still the title's current).
+    assert_eq!(f.write(&wrong_h, &other).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&no_prev, &other).await, ChangeWriteStatus::Inserted);
+
+    // A republished first record and a kind:5 on a project are read here.
+    let file = fields::FileAddress {
+        kind: 30850,
+        pubkey: root.pubkey.to_hex(),
+        d: d.clone(),
+    };
+    assert_eq!(
+        f.db.first_record_elsewhere(f.community, &file, Uuid::new_v4().as_bytes())
+            .await
+            .unwrap(),
+        Some(Some(FOLDER.to_owned()))
+    );
+    assert_eq!(
+        f.db.first_record_elsewhere(f.community, &file, root.id.as_bytes())
+            .await
+            .unwrap(),
+        None
+    );
+    let named =
+        f.db.project_folders_named(f.community, &[no_prev.id.as_bytes().to_vec()], &[])
+            .await
+            .unwrap();
+    assert_eq!(named, vec![Some(FOLDER.to_owned())]);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_second_first_record_on_a_held_id_is_refused() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    // Another kind, another author: refused.
+    for (key, kind) in [(&f.qa2, 30851), (&f.qa1, 30842), (&f.qa2, 30850)] {
+        let second = Fixture::sign(key, kind, T0 + 1, vec![vec!["d".into(), d.clone()]]);
+        let result =
+            f.db.replace_parameterized_event_with_status(f.community, &second, &d, None)
+                .await
+                .unwrap();
+        assert_eq!(
+            result.status,
+            ParameterizedReplaceStatus::IdHeld,
+            "kind {kind}"
+        );
+    }
+    // The author's own replacement passes (the fence refuses it, not this).
+    let newer = Fixture::sign(
+        &f.qa1,
+        30850,
+        T0 + 2,
+        vec![
+            vec!["d".into(), d.clone()],
+            vec!["buzz-channel".into(), FOLDER.into()],
+        ],
+    );
+    let result =
+        f.db.replace_parameterized_event_with_status(f.community, &newer, &d, None)
+            .await
+            .unwrap();
+    assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
+    assert_ne!(newer.id, root.id);
+
+    // A Folder on a file's id is refused; a fresh id makes one.
+    let owner = f.qa1.public_key().to_bytes();
+    let channel_on = |id| {
+        crate::channel::create_channel_with_id(
+            &f.db.pool,
+            f.community,
+            id,
+            "Taken",
+            crate::channel::ChannelType::Stream,
+            crate::channel::ChannelVisibility::Open,
+            None,
+            &owner,
+            None,
+            &[],
+        )
+    };
+    let refused = |result: crate::Result<_>| matches!(result, Err(crate::DbError::AccessDenied(r)) if r == crate::channel::CHANNEL_ID_HELD_BY_FILE);
+    assert!(refused(channel_on(Uuid::parse_str(&d).unwrap()).await));
+    let fresh = Uuid::new_v4();
+    assert!(channel_on(fresh).await.is_ok());
+    // And a first record on a channel's id is refused.
+    let on_channel = Fixture::sign(&f.qa1, 30851, T0, vec![vec!["d".into(), fresh.to_string()]]);
+    let result = f
+        .db
+        .replace_parameterized_event_with_status(f.community, &on_channel, &fresh.to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(result.status, ParameterizedReplaceStatus::IdHeld);
+}

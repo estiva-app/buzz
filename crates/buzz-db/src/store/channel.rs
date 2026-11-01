@@ -336,20 +336,20 @@ pub(crate) async fn create_channel_with_event(
     Ok(ChannelCreate::Created(Box::new(stored)))
 }
 
-/// The refusal for a channel created on an artifact's id.
+/// The refusal for a channel or a first record created on an id a file holds.
 pub const CHANNEL_ID_HELD_BY_FILE: &str = "a file already has this id";
 
-/// Estiva: refuse a channel on an id an artifact holds, deleted or retired
-/// included, under the lock an artifact create takes, so a link by id always
-/// names one thing. Every channel insert runs this inside its transaction.
+/// Estiva: refuse a channel on an id a file holds (an artifact or a first
+/// record of any file kind, deleted ones included), under the lock a file
+/// create takes, so a link by id always names one thing. Every channel insert
+/// runs this inside its transaction.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
 async fn refuse_artifact_id(
     tx: &mut crate::AdmittedTx,
     community_id: CommunityId,
     channel_id: Uuid,
 ) -> Result<()> {
-    if crate::store::artifact::lock_id_held_by_artifact(tx.conn(), community_id, channel_id).await?
-    {
+    if crate::store::artifact::lock_id_held_by_file(tx.conn(), community_id, channel_id).await? {
         return Err(DbError::AccessDenied(CHANNEL_ID_HELD_BY_FILE.into()));
     }
     Ok(())

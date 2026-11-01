@@ -1,0 +1,662 @@
+//! Estiva: a file's fields, each kept in order by the relay (SPEC §6.2, §6.3,
+//! §6.13). A `kind:1851` change names its file by `a` (and `O`), sets one field
+//! (`field`/`value`/`prev`) or several (`set`), and names the change it follows
+//! for each field by `prev`. The relay folds the stored changes of one file the
+//! way a reader does and refuses a change that does not follow a field's
+//! current change. Nothing here touches storage, so the rules are tested alone.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/one-change-may-set-several-fields-taken-whole-or-refused-whole.md
+
+use std::collections::{HashMap, HashSet};
+
+use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT};
+
+/// First-record kinds whose fields a `kind:1851` changes: a Peek topic, a Leaf
+/// document, a project and an issue. `30852` stays refused for now.
+pub const FILE_KINDS: [u32; 4] = [KIND_FILE, KIND_DOCUMENT, KIND_LL_PROJECT, KIND_LL_ISSUE];
+
+/// The field that holds a file's text. A list never returns a change that sets
+/// only this field (§6.13).
+pub const TEXT_FIELD: &str = "description";
+
+/// The field whose `true` takes a file off a list (§6.5).
+pub const DELETED_FIELD: &str = "deleted";
+
+/// Who is on a file is kept beside it (§11.8): never in a `set`, never needs a
+/// `prev`, never a field's current change.
+pub fn is_member_field(name: &str) -> bool {
+    name.starts_with("member:")
+}
+
+/// The file a change's `a` names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FileAddress {
+    /// One of [`FILE_KINDS`].
+    pub kind: u32,
+    /// The first record's author, lowercase hex as written in the `a`.
+    pub pubkey: String,
+    /// The file's id.
+    pub d: String,
+}
+
+impl FileAddress {
+    /// `kind:pubkey:d`, as an `a` tag carries it.
+    pub fn to_tag_value(&self) -> String {
+        format!("{}:{}:{}", self.kind, self.pubkey, self.d)
+    }
+}
+
+/// Parse `kind:pubkey:d` when the kind is one of [`FILE_KINDS`].
+pub fn parse_file_address(value: &str) -> Option<FileAddress> {
+    let mut parts = value.splitn(3, ':');
+    let kind: u32 = parts.next()?.parse().ok()?;
+    let pubkey = parts.next()?;
+    let d = parts.next()?;
+    if !FILE_KINDS.contains(&kind) || pubkey.is_empty() || d.is_empty() {
+        return None;
+    }
+    Some(FileAddress {
+        kind,
+        pubkey: pubkey.to_owned(),
+        d: d.to_owned(),
+    })
+}
+
+/// One field a change sets, and the change it says it follows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldSet {
+    /// The field's name.
+    pub name: String,
+    /// The `prev` event id, lowercase hex, when written.
+    pub prev: Option<String>,
+}
+
+/// A parsed `kind:1851` change to a file. Values are not kept: nothing the
+/// relay checks reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    /// The change's own event id, lowercase hex.
+    pub id: String,
+    /// The file its `a` names.
+    pub file: FileAddress,
+    /// Its first `h` with a value: the Folder it is filed in.
+    pub folder: Option<String>,
+    /// Its time in ms: a trusted `ts`, else `created_at` × 1000 (§6.2).
+    pub ms: i64,
+    /// The fields it sets, in tag order.
+    pub fields: Vec<FieldSet>,
+    /// Whether it uses the several-field (`set`) form.
+    pub several: bool,
+}
+
+impl Change {
+    /// Whether this change sets only the text, which a list leaves out.
+    pub fn is_text_only(&self) -> bool {
+        !self.several && self.fields.len() == 1 && self.fields[0].name == TEXT_FIELD
+    }
+
+    fn key(&self) -> (i64, &str) {
+        (self.ms, self.id.as_str())
+    }
+}
+
+/// `ts` when it agrees with `created_at` to the second, exactly; otherwise
+/// `created_at` in ms (§6.2, "agrees to the second").
+pub fn trusted_ms(ts: Option<&str>, created_at: i64) -> i64 {
+    ts.and_then(|ts| ts.parse::<i64>().ok())
+        .filter(|ts| ts.div_euclid(1000) == created_at)
+        .unwrap_or(created_at.saturating_mul(1000))
+}
+
+fn first_value<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
+    tags.iter()
+        .find(|t| t.first().is_some_and(|n| n == name) && t.get(1).is_some_and(|v| !v.is_empty()))
+        .and_then(|t| t.get(1))
+        .map(String::as_str)
+}
+
+fn valid_event_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn invalid(reason: &str) -> String {
+    format!("invalid: {reason}")
+}
+
+/// Parse a `kind:1851` change from its tags. `Ok(None)` when its first `a` does
+/// not name a file of [`FILE_KINDS`], which this module does not keep. `Err`
+/// carries an `invalid:` refusal for a change shaped against §6.2: both forms,
+/// a field named twice, `member:<P>` in a `set`, a `set` with no `O`, an `O`
+/// that is not the `a`'s file, or a malformed `prev`.
+///
+/// The same parse reads a stored change's light tags (no `value`), so a `set`
+/// may carry an empty value.
+pub fn parse_change(
+    id: &str,
+    created_at: i64,
+    tags: &[Vec<String>],
+) -> Result<Option<Change>, String> {
+    let Some(file) = first_value(tags, "a").and_then(parse_file_address) else {
+        return Ok(None);
+    };
+    let named = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+    };
+    let o = first_value(tags, "O");
+    if o.is_some_and(|o| o != file.d) {
+        return Err(invalid("a and O name different files"));
+    }
+    let field_tags: Vec<&Vec<String>> = named("field").collect();
+    let set_tags: Vec<&Vec<String>> = named("set").collect();
+    let prev_tags: Vec<&Vec<String>> = named("prev").collect();
+    if !field_tags.is_empty() && !set_tags.is_empty() {
+        return Err(invalid("a change sets one field or several, not both"));
+    }
+    let check_prev = |prev: Option<&String>| -> Result<Option<String>, String> {
+        match prev {
+            None => Ok(None),
+            Some(p) if valid_event_id(p) => Ok(Some(p.clone())),
+            Some(_) => Err(invalid("prev is not an event id")),
+        }
+    };
+    let several = !set_tags.is_empty();
+    let fields = if several {
+        if o.is_none() {
+            return Err(invalid("a change setting several fields needs O"));
+        }
+        if !prev_tags.is_empty() {
+            return Err(invalid(
+                "a change setting several fields carries prev in each set",
+            ));
+        }
+        let mut fields = Vec::with_capacity(set_tags.len());
+        for tag in set_tags {
+            let name = tag
+                .get(1)
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| invalid("set names no field"))?;
+            if is_member_field(name) {
+                return Err(invalid("member: is never in a set"));
+            }
+            if tag.len() < 3 {
+                return Err(invalid("set carries no value"));
+            }
+            fields.push(FieldSet {
+                name: name.clone(),
+                prev: check_prev(tag.get(3))?,
+            });
+        }
+        fields
+    } else {
+        if field_tags.len() > 1 || prev_tags.len() > 1 {
+            return Err(invalid("a one-field change carries one field and one prev"));
+        }
+        let prev = check_prev(prev_tags.first().and_then(|t| t.get(1)))?;
+        match field_tags
+            .first()
+            .and_then(|t| t.get(1))
+            .filter(|n| !n.is_empty())
+        {
+            Some(name) => vec![FieldSet {
+                name: name.clone(),
+                prev,
+            }],
+            None if prev.is_some() => return Err(invalid("prev names no field")),
+            None => Vec::new(),
+        }
+    };
+    let mut seen = HashSet::new();
+    if !fields.iter().all(|f| seen.insert(f.name.as_str())) {
+        return Err(invalid("a change names a field twice"));
+    }
+    Ok(Some(Change {
+        id: id.to_owned(),
+        file,
+        folder: first_value(tags, "h").map(str::to_owned),
+        ms: trusted_ms(first_value(tags, "ts"), created_at),
+        fields,
+        several,
+    }))
+}
+
+/// The value a whole change sets for `field`, in either form.
+pub fn value_of<'a>(tags: &'a [Vec<String>], field: &str) -> Option<&'a str> {
+    if first_value(tags, "field") == Some(field) {
+        return tags
+            .iter()
+            .find(|t| t.first().is_some_and(|n| n == "value"))
+            .and_then(|t| t.get(1))
+            .map(String::as_str);
+    }
+    tags.iter()
+        .find(|t| t.first().is_some_and(|n| n == "set") && t.get(1).is_some_and(|n| n == field))
+        .and_then(|t| t.get(2))
+        .map(String::as_str)
+}
+
+/// A file's first record, as the fold needs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    /// Its event id, lowercase hex: every field's first `prev`.
+    pub id: String,
+    /// Its `created_at`, in seconds.
+    pub created_at: i64,
+    /// The Folder it is filed in: its first `h`, else its `buzz-channel` (§6.2).
+    pub folder: Option<String>,
+}
+
+impl Root {
+    /// Read a first record's Folder from its tags.
+    pub fn folder_of(tags: &[Vec<String>]) -> Option<String> {
+        first_value(tags, "h")
+            .or_else(|| first_value(tags, "buzz-channel"))
+            .map(str::to_owned)
+    }
+
+    fn ms(&self) -> i64 {
+        self.created_at.saturating_mul(1000)
+    }
+}
+
+/// A field's current change: the newest a reader folds, or the first record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Head {
+    /// The current change's id, or the first record's when no change applies.
+    pub id: String,
+    /// Its time in ms.
+    pub ms: i64,
+    /// Whether `id` is the first record rather than a change.
+    pub is_root: bool,
+}
+
+/// Whether a reader folds `change` into `root` (§6.2): filed in the root's
+/// Folder (a root that names none folds every change), and not a `member:<P>`
+/// field, which is read beside the file instead.
+fn folds_into(change: &Change, root: &Root) -> bool {
+    match (&root.folder, &change.folder) {
+        (None, _) => true,
+        (Some(root), Some(change)) => root == change,
+        (Some(_), None) => false,
+    }
+}
+
+/// Each field's current change: per field, the newest by (ms, then the higher
+/// id) of the changes a reader folds (§6.3). `member:<P>` fields are left out.
+/// A field with no change has none here; [`head_of`] gives its first record.
+pub fn fold_heads<'a>(
+    root: &Root,
+    changes: impl IntoIterator<Item = &'a Change>,
+) -> HashMap<String, Head> {
+    let mut heads: HashMap<String, (&'a Change, Head)> = HashMap::new();
+    for change in changes {
+        if !folds_into(change, root) {
+            continue;
+        }
+        for field in change.fields.iter().filter(|f| !is_member_field(&f.name)) {
+            let newer = heads
+                .get(&field.name)
+                .is_none_or(|(current, _)| change.key() > current.key());
+            if newer {
+                let head = Head {
+                    id: change.id.clone(),
+                    ms: change.ms,
+                    is_root: false,
+                };
+                heads.insert(field.name.clone(), (change, head));
+            }
+        }
+    }
+    heads
+        .into_iter()
+        .map(|(name, (_, head))| (name, head))
+        .collect()
+}
+
+/// A field's current change, falling back to the first record.
+pub fn head_of(heads: &HashMap<String, Head>, root: &Root, field: &str) -> Head {
+    heads.get(field).cloned().unwrap_or_else(|| Head {
+        id: root.id.clone(),
+        ms: root.ms(),
+        is_root: true,
+    })
+}
+
+/// Check every field of `change` that carries a `prev` against that field's
+/// current change: `prev` must be it, and the change must sort after it
+/// (§6.2). A change setting several fields is refused whole on the first
+/// failure. The message starts `conflict:` and names the current change, so an
+/// app can read it and send again.
+pub fn check_prevs(
+    change: &Change,
+    root: &Root,
+    heads: &HashMap<String, Head>,
+) -> Result<(), String> {
+    for field in &change.fields {
+        let Some(prev) = &field.prev else {
+            continue;
+        };
+        let head = head_of(heads, root, &field.name);
+        if *prev != head.id {
+            return Err(format!("conflict: {} follows {}", field.name, head.id));
+        }
+        if change.key() <= (head.ms, head.id.as_str()) {
+            return Err(format!(
+                "conflict: {} does not sort after its prev {}",
+                field.name, head.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the changes a list returns for one file (§6.13): each field's
+/// current change, once, except a change that sets only the text. First
+/// records are not included.
+pub fn listed_change_ids<'a>(
+    heads: &HashMap<String, Head>,
+    changes: impl IntoIterator<Item = &'a Change>,
+) -> Vec<String> {
+    let text_only: HashSet<&str> = changes
+        .into_iter()
+        .filter(|c| c.is_text_only())
+        .map(|c| c.id.as_str())
+        .collect();
+    let mut ids: Vec<String> = heads
+        .values()
+        .filter(|h| !h.is_root && !text_only.contains(h.id.as_str()))
+        .map(|h| h.id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// `BUZZ_FILES_FENCE`: SPEC §6.13's switch set, for testing on chosen Folders
+/// before a relay advertises `files`. Never advertised.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FilesFence {
+    /// No Folder is fenced (the default).
+    #[default]
+    Off,
+    /// Every Folder is fenced.
+    All,
+    /// Only these Folder ids are fenced.
+    Folders(HashSet<String>),
+}
+
+impl FilesFence {
+    /// Parse `off`, `all`, or comma-separated Folder ids. Empty is `off`.
+    pub fn parse(value: &str) -> Self {
+        let value = value.trim();
+        match value {
+            "" | "off" => Self::Off,
+            "all" => Self::All,
+            ids => Self::Folders(
+                ids.split(',')
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Whether a file filed in `folder` is fenced. A file whose Folder is not
+    /// known is fenced only by `all`.
+    pub fn covers(&self, folder: Option<&str>) -> bool {
+        match self {
+            Self::Off => false,
+            Self::All => true,
+            Self::Folders(ids) => folder.is_some_and(|f| ids.contains(f)),
+        }
+    }
+
+    /// Whether any Folder is fenced.
+    pub fn is_on(&self) -> bool {
+        *self != Self::Off
+    }
+}
+
+/// The fence's refusals of a change to a fenced file (§6.13): one filed in
+/// another Folder, and on a project one with no `prev` on a field other than
+/// `member:<P>`. `root` is `None` when the first record is not stored.
+pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
+    let Some(root) = root else {
+        return (change.file.kind == KIND_LL_PROJECT)
+            .then(|| invalid("the project's first record is not on this relay"));
+    };
+    if root.folder.is_some() && change.folder != root.folder {
+        return Some(invalid("a change is filed in its file's Folder"));
+    }
+    if change.file.kind == KIND_LL_PROJECT
+        && change
+            .fields
+            .iter()
+            .any(|f| f.prev.is_none() && !is_member_field(&f.name))
+    {
+        return Some(invalid(
+            "a project change names the change it follows in prev",
+        ));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PK: &str = "c562b90f00000000000000000000000000000000000000000000000000000000";
+    const D: &str = "a78e60b1-0000-4000-8000-000000000001";
+    const FOLDER: &str = "folder-1";
+
+    fn id(n: u8) -> String {
+        format!("{n:02x}").repeat(32)
+    }
+
+    fn tags(list: &[&[&str]]) -> Vec<Vec<String>> {
+        list.iter()
+            .map(|t| t.iter().map(|s| (*s).to_owned()).collect())
+            .collect()
+    }
+
+    fn addr() -> String {
+        format!("30850:{PK}:{D}")
+    }
+
+    fn root() -> Root {
+        Root {
+            id: id(1),
+            created_at: 100,
+            folder: Some(FOLDER.into()),
+        }
+    }
+
+    fn one(n: u8, created_at: i64, field: &str, prev: Option<String>) -> Change {
+        let a = addr();
+        let mut t = vec![
+            vec!["a".into(), a],
+            vec!["O".into(), D.into()],
+            vec!["field".into(), field.into()],
+            vec!["value".into(), "v".into()],
+            vec!["h".into(), FOLDER.into()],
+        ];
+        if let Some(prev) = prev {
+            t.push(vec!["prev".into(), prev]);
+        }
+        parse_change(&id(n), created_at, &t).unwrap().unwrap()
+    }
+
+    #[test]
+    fn parse_refuses_malformed_shapes() {
+        let a = addr();
+        let cases: Vec<(Vec<Vec<String>>, &str)> = vec![
+            (
+                tags(&[
+                    &["a", &a],
+                    &["O", D],
+                    &["field", "title"],
+                    &["set", "status", "x", &id(1)],
+                ]),
+                "both",
+            ),
+            (
+                tags(&[
+                    &["a", &a],
+                    &["O", D],
+                    &["set", "title", "x"],
+                    &["set", "title", "y"],
+                ]),
+                "twice",
+            ),
+            (
+                tags(&[&["a", &a], &["O", D], &["set", "member:ab", "true"]]),
+                "member: is never",
+            ),
+            (tags(&[&["a", &a], &["set", "title", "x"]]), "needs O"),
+            (
+                tags(&[&["a", &a], &["O", "other"], &["field", "title"]]),
+                "different files",
+            ),
+            (
+                tags(&[&["a", &a], &["field", "title"], &["prev", "nothex"]]),
+                "not an event id",
+            ),
+        ];
+        for (t, expect) in cases {
+            let err = parse_change(&id(9), 1, &t).unwrap_err();
+            assert!(
+                err.starts_with("invalid:") && err.contains(expect),
+                "{err} / {expect}"
+            );
+        }
+        // Not a file kind: not ours.
+        let other = tags(&[&["a", &format!("30023:{PK}:x")], &["field", "title"]]);
+        assert_eq!(parse_change(&id(9), 1, &other).unwrap(), None);
+    }
+
+    #[test]
+    fn trusted_ms_requires_the_same_second() {
+        assert_eq!(trusted_ms(Some("100999"), 100), 100_999);
+        assert_eq!(trusted_ms(Some("101000"), 100), 100_000);
+        assert_eq!(trusted_ms(Some("99999"), 100), 100_000);
+        assert_eq!(trusted_ms(None, 100), 100_000);
+    }
+
+    #[test]
+    fn fold_takes_newest_per_field_and_skips_other_folders_and_members() {
+        let r = root();
+        let a = one(2, 200, "title", None);
+        let b = one(3, 300, "title", None);
+        let c = one(4, 250, "status", None);
+        let mut elsewhere = one(5, 400, "title", None);
+        elsewhere.folder = Some("other".into());
+        let member = one(6, 500, "member:ab", None);
+        let heads = fold_heads(&r, [&a, &b, &c, &elsewhere, &member]);
+        assert_eq!(heads["title"].id, id(3));
+        assert_eq!(heads["status"].id, id(4));
+        assert!(!heads.contains_key("member:ab"));
+        assert!(head_of(&heads, &r, "assignee").is_root);
+        // Same ms: the higher id wins.
+        let tie = one(7, 300, "title", None);
+        assert_eq!(fold_heads(&r, [&b, &tie])["title"].id, id(7));
+    }
+
+    #[test]
+    fn check_refuses_stale_prev_and_one_that_does_not_sort_after() {
+        let r = root();
+        let first = one(2, 200, "title", Some(id(1)));
+        let heads = fold_heads(&r, []);
+        assert_eq!(check_prevs(&first, &r, &heads), Ok(()));
+        let heads = fold_heads(&r, [&first]);
+        // Different field from the same copy: accepted.
+        assert_eq!(
+            check_prevs(&one(3, 200, "status", Some(id(1))), &r, &heads),
+            Ok(())
+        );
+        // Same field from the same copy: refused, naming the current change.
+        let err = check_prevs(&one(4, 300, "title", Some(id(1))), &r, &heads).unwrap_err();
+        assert_eq!(err, format!("conflict: title follows {}", id(2)));
+        // Right prev, earlier time.
+        let err = check_prevs(&one(5, 150, "title", Some(id(2))), &r, &heads).unwrap_err();
+        assert!(
+            err.starts_with("conflict: title does not sort after"),
+            "{err}"
+        );
+        // Same ms, lower id: does not sort after.
+        let err = check_prevs(&one(1, 200, "title", Some(id(2))), &r, &heads).unwrap_err();
+        assert!(err.contains("does not sort after"), "{err}");
+    }
+
+    #[test]
+    fn several_fields_are_refused_whole_on_one_stale_prev() {
+        let r = root();
+        let title = one(2, 200, "title", Some(id(1)));
+        let heads = fold_heads(&r, [&title]);
+        let a = addr();
+        let t = tags(&[
+            &["a", &a],
+            &["O", D],
+            &["h", FOLDER],
+            &["set", "status", "done", &id(1)],
+            &["set", "title", "x", &id(1)],
+        ]);
+        let change = parse_change(&id(3), 300, &t).unwrap().unwrap();
+        assert!(check_prevs(&change, &r, &heads)
+            .unwrap_err()
+            .contains("title follows"));
+    }
+
+    #[test]
+    fn listed_ids_leave_out_text_only_but_keep_a_set_with_text() {
+        let r = root();
+        let text = one(2, 200, "description", None);
+        let title = one(3, 200, "title", None);
+        let a = addr();
+        let t = tags(&[
+            &["a", &a],
+            &["O", D],
+            &["h", FOLDER],
+            &["set", "status", ""],
+            &["set", "description", ""],
+        ]);
+        let both = parse_change(&id(4), 300, &t).unwrap().unwrap();
+        let heads = fold_heads(&r, [&text, &title]);
+        assert_eq!(listed_change_ids(&heads, [&text, &title]), vec![id(3)]);
+        let heads = fold_heads(&r, [&text, &title, &both]);
+        assert_eq!(
+            listed_change_ids(&heads, [&text, &title, &both]),
+            vec![id(3), id(4)]
+        );
+    }
+
+    #[test]
+    fn fence_parses_and_refuses() {
+        assert_eq!(FilesFence::parse(""), FilesFence::Off);
+        assert_eq!(FilesFence::parse("all"), FilesFence::All);
+        let fence = FilesFence::parse(" a , b ");
+        assert!(fence.covers(Some("a")) && fence.covers(Some("b")));
+        assert!(!fence.covers(Some("c")) && !fence.covers(None));
+
+        let r = root();
+        assert!(fence_refusal(&one(2, 200, "title", None), Some(&r))
+            .unwrap()
+            .contains("prev"));
+        assert_eq!(
+            fence_refusal(&one(2, 200, "member:ab", None), Some(&r)),
+            None
+        );
+        assert_eq!(
+            fence_refusal(&one(2, 200, "title", Some(id(1))), Some(&r)),
+            None
+        );
+        let mut elsewhere = one(2, 200, "title", Some(id(1)));
+        elsewhere.folder = Some("other".into());
+        assert!(fence_refusal(&elsewhere, Some(&r))
+            .unwrap()
+            .contains("Folder"));
+    }
+}

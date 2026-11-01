@@ -84,3 +84,6 @@ pub mod test_helpers {
 
 /// NIP-AR channel artifact envelope and limits.
 pub mod artifact;
+
+/// Estiva: a file's fields, each kept in order (SPEC §6.2, §6.13).
+pub mod fields;

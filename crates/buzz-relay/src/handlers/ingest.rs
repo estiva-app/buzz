@@ -445,7 +445,8 @@ pub enum IngestError {
     ///
     /// Emitted when a canvas write's `expected-revision` tag no longer matches
     /// the relay's canonical head: the revision is missing, has changed, or the
-    /// new event does not supersede the current one.  Kept separate from
+    /// new event does not supersede the current one; and, for Estiva, when a
+    /// file change's `prev` is not its field's current change.  Kept separate from
     /// [`IngestError::Rejected`] so the HTTP bridge can map it to
     /// `409 CONFLICT` while generic client mistakes remain `400 BAD_REQUEST`.
     CanvasConflict(String),
@@ -2744,15 +2745,6 @@ async fn ingest_event_inner(
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
 
-    // Estiva: until the move to artifacts finishes, a switch refuses the old
-    // shape of a project so nothing is written to it after its copy is taken.
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
-    if state.config.refuse_old_projects {
-        if let Some(reason) = old_project_refusal(&event) {
-            return Err(IngestError::Rejected(reason.into()));
-        }
-    }
-
     // Share the event with the verify task via Arc instead of deep-cloning it
     // (tags + up to 256 KB of content). spawn_blocking only needs 'static, not
     // ownership; once it completes its Arc is dropped, so try_unwrap returns
@@ -3730,6 +3722,13 @@ async fn ingest_event_inner(
     } else {
         None
     };
+    // Estiva: a change to a file is checked against its field's current change
+    // under the file's lock below; its shape is refused here.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
+    let file_change = parse_file_change(&event)?;
+    if let Some(reason) = files_fence_refusal(state, tenant.community(), &event).await? {
+        return Err(IngestError::Rejected(reason));
+    }
 
     let workflow_deletion = crate::handlers::side_effects::is_workflow_deletion(&event);
     let (stored_event, was_inserted) = if let Some(create) = channel_create.as_ref() {
@@ -3819,11 +3818,48 @@ async fn ingest_event_inner(
                 buzz_db::event::D_TAG_MAX_LEN,
             )));
         }
-        state
+        let result = state
             .db
-            .replace_parameterized_event(tenant.community(), &event, &d_tag, channel_id)
+            .replace_parameterized_event_with_status(tenant.community(), &event, &d_tag, channel_id)
             .await
-            .map_err(|e| IngestError::Internal(format!("error: {e}")))?
+            .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+        // Estiva: one id names one file, so a first record on an id a channel,
+        // an artifact or another file holds is refused, not acknowledged.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
+        if result.status == buzz_db::replaceable::ParameterizedReplaceStatus::IdHeld {
+            return Err(IngestError::Rejected(format!(
+                "duplicate: {}",
+                buzz_db::channel::CHANNEL_ID_HELD_BY_FILE
+            )));
+        }
+        let inserted = result.status == buzz_db::replaceable::ParameterizedReplaceStatus::Inserted;
+        (result.event, inserted)
+    } else if let Some(change) = file_change.as_ref() {
+        let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+        let (stored_event, status) = state
+            .db
+            .insert_change_checked(
+                tenant.community(),
+                &event,
+                change,
+                channel_id,
+                thread_params,
+                &state.config.files_fence,
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+        match status {
+            buzz_db::fields::ChangeWriteStatus::Inserted => (stored_event, true),
+            buzz_db::fields::ChangeWriteStatus::Duplicate => (stored_event, false),
+            buzz_db::fields::ChangeWriteStatus::Refused(reason)
+                if reason.starts_with("conflict:") =>
+            {
+                return Err(IngestError::CanvasConflict(reason));
+            }
+            buzz_db::fields::ChangeWriteStatus::Refused(reason) => {
+                return Err(IngestError::Rejected(reason));
+            }
+        }
     } else if let Some(spec) = canvas_revision_spec.as_ref() {
         // Canvas write carrying an optimistic-concurrency precondition. Plain
         // canvas writes (no `expected-revision` tag) fall through to the generic
@@ -3976,60 +4012,81 @@ async fn ingest_event_inner(
     })
 }
 
-/// Why a client's event is refused while the old-shape project fence is on, or
-/// `None`. Refused: a kind:30850 project record, and anything naming one by its
-/// address in an `a` or `A` tag: a change, an issue's root, a comment, a
-/// listing. A kind:5 passes, because the move deletes the old records with it.
-/// Only the event's own tags are read, never what is stored.
-fn old_project_refusal(event: &Event) -> Option<&'static str> {
-    let kind = event_kind_u32(event);
-    if kind == KIND_DELETION {
-        return None;
-    }
-    let old_address = format!("{KIND_LL_PROJECT}:");
-    let names_old_project = event.tags.iter().any(|tag| {
-        let parts = tag.as_slice();
-        matches!(parts.first().map(String::as_str), Some("a" | "A"))
-            && parts.get(1).is_some_and(|v| v.starts_with(&old_address))
-    });
-    (kind == KIND_LL_PROJECT || names_old_project)
-        .then_some("restricted: projects have moved to a new format; reload the app and try again")
+/// Tags as plain string lists, as [`buzz_core::fields`] reads them.
+fn tag_lists(event: &Event) -> Vec<Vec<String>> {
+    event.tags.iter().map(|t| t.as_slice().to_vec()).collect()
 }
 
-#[cfg(test)]
-mod old_project_fence_tests {
-    use super::old_project_refusal;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
-
-    fn event(kind: u16, tags: &[[&str; 2]]) -> nostr::Event {
-        EventBuilder::new(Kind::Custom(kind), "")
-            .tags(tags.iter().map(|t| Tag::parse(*t).unwrap()))
-            .sign_with_keys(&Keys::generate())
-            .unwrap()
+/// Parse a `kind:1851` change to a file (SPEC §6.2). `None` for any other kind
+/// and for a change whose `a` names no file kind; a malformed change is
+/// refused here, before any write.
+fn parse_file_change(event: &Event) -> Result<Option<buzz_core::fields::Change>, IngestError> {
+    if event_kind_u32(event) != KIND_LL_CHANGE {
+        return Ok(None);
     }
+    buzz_core::fields::parse_change(
+        &event.id.to_hex(),
+        event.created_at.as_secs() as i64,
+        &tag_lists(event),
+    )
+    .map_err(IngestError::Rejected)
+}
 
-    #[test]
-    fn refuses_the_old_shape_and_nothing_else() {
-        let old = "30850:aa:5f0c";
-        for (kind, tags, refused) in [
-            (30850, vec![["d", "5f0c"]], true),
-            (1851, vec![["a", old]], true),
-            (30851, vec![["a", old]], true),
-            (1111, vec![["A", old], ["a", old]], true),
-            (1852, vec![["a", old]], true),
-            (5, vec![["a", old]], false),
-            (1111, vec![["A", "30851:aa:x"]], false),
-            (1111, vec![["O", "5f0c"]], false),
-            (45010, vec![["d", "5f0c"]], false),
-            (9, vec![["e", old]], false),
-        ] {
-            assert_eq!(
-                old_project_refusal(&event(kind, &tags)).is_some(),
-                refused,
-                "kind {kind} {tags:?}"
-            );
+/// The files fence's refusals that read what is stored (SPEC §6.13), checked
+/// before the write: a first record republished at its address, and a
+/// `kind:5` naming a project's first record or one of its changes. A change's
+/// own rules are checked under its file's lock instead.
+async fn files_fence_refusal(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    event: &Event,
+) -> Result<Option<String>, IngestError> {
+    let fence = &state.config.files_fence;
+    if !fence.is_on() {
+        return Ok(None);
+    }
+    let kind = event_kind_u32(event);
+    let db_error = |e: buzz_db::DbError| IngestError::Internal(format!("error: {e}"));
+    if buzz_core::fields::FILE_KINDS.contains(&kind) {
+        let file = buzz_core::fields::FileAddress {
+            kind,
+            pubkey: event.pubkey.to_hex(),
+            d: buzz_db::event::extract_d_tag(event).unwrap_or_default(),
+        };
+        let earlier = state
+            .db
+            .first_record_elsewhere(community, &file, event.id.as_bytes())
+            .await
+            .map_err(db_error)?;
+        return Ok(earlier
+            .filter(|folder| fence.covers(folder.as_deref()))
+            .map(|_| "invalid: a file's first record is written once".to_owned()));
+    }
+    if kind == KIND_DELETION {
+        let tags = tag_lists(event);
+        let named = |name: &'static str| {
+            tags.iter()
+                .filter(move |t| t.first().is_some_and(|n| n == name))
+                .filter_map(|t| t.get(1))
+        };
+        let ids: Vec<Vec<u8>> = named("e").filter_map(|id| hex::decode(id).ok()).collect();
+        let addresses: Vec<_> = named("a")
+            .filter_map(|a| buzz_core::fields::parse_file_address(a))
+            .collect();
+        if ids.is_empty() && addresses.is_empty() {
+            return Ok(None);
         }
+        let folders = state
+            .db
+            .project_folders_named(community, &ids, &addresses)
+            .await
+            .map_err(db_error)?;
+        return Ok(folders
+            .iter()
+            .any(|folder| fence.covers(folder.as_deref()))
+            .then(|| "invalid: a project is deleted by its deleted field, not kind 5".to_owned()));
     }
+    Ok(None)
 }
 
 #[cfg(test)]

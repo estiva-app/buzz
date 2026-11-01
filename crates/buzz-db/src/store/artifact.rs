@@ -34,8 +34,10 @@ pub const HEAD_UNAVAILABLE: &str = "artifact head unavailable";
 /// a client retries every one the same way and learns nothing about which.
 pub const IDENTITY_TAKEN: &str = "artifact identity is taken";
 
-/// Old-shape file kinds whose `d` a new artifact may not take: a Peek topic, a
-/// Leaf document, a project and an issue, any author, deleted ones included.
+/// File kinds whose `d` is a file's id: a Peek topic, a Leaf document, a
+/// project and an issue. No two first records, of any of these kinds and any
+/// authors, deleted ones included, share one; nor does a channel or an
+/// artifact.
 pub(crate) const OLD_FILE_KINDS: [i32; 4] = [
     buzz_core::kind::KIND_FILE as i32,
     buzz_core::kind::KIND_DOCUMENT as i32,
@@ -44,21 +46,69 @@ pub(crate) const OLD_FILE_KINDS: [i32; 4] = [
 ];
 
 /// Lock `id` the way [`Db::accept_artifact`] locks an artifact's identity, so a
-/// channel and an artifact are never created on one id at once, then say
-/// whether an artifact holds it, deleted or retired included (a head stays
-/// after both). A channel create calls this inside its own transaction.
+/// channel, an artifact and a first record are never created on one id at
+/// once, then say whether a file holds it: an artifact, deleted or retired
+/// included (a head stays after both), or a first record of any file kind,
+/// deleted included. A channel create calls this inside its own transaction.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
-pub(crate) async fn lock_id_held_by_artifact(
+pub(crate) async fn lock_id_held_by_file(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     id: Uuid,
 ) -> Result<bool> {
-    lock_identity(conn, community, id).await?;
+    let id = id.to_string();
+    lock_identity(conn, community, &id).await?;
+    id_held(conn, community, &id, None).await
+}
+
+/// Lock `d` as [`lock_id_held_by_file`] does, then say whether anything other
+/// than a first record of `kind` by `pubkey` holds it: a channel, an artifact,
+/// or a first record of another file kind or another author, deleted ones
+/// included. A new first record calls this inside its own transaction.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
+pub(crate) async fn lock_id_held_by_another(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    d: &str,
+    kind: i32,
+    pubkey: &[u8],
+) -> Result<bool> {
+    lock_identity(conn, community, d).await?;
+    if let Ok(id) = Uuid::parse_str(d) {
+        let channel: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE community_id=$1 AND id=$2)",
+        )
+        .bind(community.as_uuid())
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if channel {
+            return Ok(true);
+        }
+    }
+    id_held(conn, community, d, Some((kind, pubkey))).await
+}
+
+/// Whether an artifact or a first record of a file kind holds `d`, leaving out
+/// first records of `except`'s `(kind, pubkey)`.
+async fn id_held(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    d: &str,
+    except: Option<(i32, &[u8])>,
+) -> Result<bool> {
+    let (except_kind, except_pubkey) = except.map_or((None, None), |(k, p)| (Some(k), Some(p)));
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM artifact_heads WHERE community_id=$1 AND artifact_id=$2)",
+        "SELECT EXISTS(SELECT 1 FROM artifact_heads WHERE community_id=$1 AND artifact_id::text=$2) \
+         OR EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND kind=ANY($3) AND tags @> $4 \
+                   AND NOT (kind IS NOT DISTINCT FROM $5 AND pubkey IS NOT DISTINCT FROM $6))",
     )
     .bind(community.as_uuid())
-    .bind(id)
+    .bind(d)
+    .bind(OLD_FILE_KINDS.as_slice())
+    .bind(serde_json::json!([["d", d]]))
+    .bind(except_kind)
+    .bind(except_pubkey)
     .fetch_one(conn)
     .await?)
 }
@@ -66,7 +116,7 @@ pub(crate) async fn lock_id_held_by_artifact(
 async fn lock_identity(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
-    id: Uuid,
+    id: &str,
 ) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("artifact:{}:{}", community.as_uuid(), id))
@@ -197,7 +247,7 @@ impl Db {
             .execute(tx.conn())
             .await?;
         // A coordinate lock handles the missing-row create race as well as edits.
-        lock_identity(tx.conn(), community, env.id).await?;
+        lock_identity(tx.conn(), community, &env.id.to_string()).await?;
         let duplicate: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM artifact_revisions WHERE community_id=$1 AND event_id=$2)",
         )

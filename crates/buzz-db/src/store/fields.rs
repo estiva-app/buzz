@@ -1,0 +1,408 @@
+//! Estiva: a file's fields, each kept in order (SPEC §6.2, §6.13).
+//!
+//! There is no heads table (`docs/database.md` holds new tenant-owned tables
+//! back for now). Each field's current change is folded from the stored
+//! `kind:1851`s whenever it is needed, reading their light tags only, never a
+//! `value`: under a per-file lock to check a change's `prev`, and for every
+//! file at once to answer a list. Deleted changes drop out by `deleted_at`.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
+
+use std::collections::HashMap;
+
+use buzz_core::fields::{self, Change, FileAddress, FilesFence, Root};
+use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_PROJECT};
+use buzz_core::{CommunityId, StoredEvent};
+use chrono::{DateTime, Utc};
+use nostr::Event;
+use uuid::Uuid;
+
+use crate::event::ThreadMetadataParams;
+use crate::{AdmittedTx, Db, Result};
+
+/// Outcome of [`Db::insert_change_checked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeWriteStatus {
+    /// Stored.
+    Inserted,
+    /// The same event is already stored.
+    Duplicate,
+    /// Refused, nothing written. The message starts `conflict:` (an app reads
+    /// the current change and sends again) or `invalid:` (malformed).
+    Refused(String),
+}
+
+/// A change's tags without any `value`: what the fold and the check read.
+const LIGHT_TAGS: &str = "jsonb_path_query_array(tags, \
+     'strict $[*] ? (@.size() >= 2 && (@[0] == \"a\" || @[0] == \"h\" || @[0] == \"O\" \
+     || @[0] == \"field\" || @[0] == \"ts\" || @[0] == \"prev\"))', '{}', true) \
+     || COALESCE((SELECT jsonb_agg(CASE WHEN jsonb_array_length(t) >= 4 \
+          THEN jsonb_build_array('set', t->1, '', t->3) ELSE jsonb_build_array('set', t->1, '') END) \
+        FROM jsonb_array_elements(tags) t \
+        WHERE jsonb_typeof(t) = 'array' AND t->>0 = 'set'), '[]'::jsonb)";
+
+/// A first record's Folder tags.
+const ROOT_TAGS: &str = "jsonb_path_query_array(tags, \
+     'strict $[*] ? (@.size() >= 2 && (@[0] == \"h\" || @[0] == \"buzz-channel\"))', '{}', true)";
+
+fn tags_of(value: serde_json::Value) -> Vec<Vec<String>> {
+    let serde_json::Value::Array(tags) = value else {
+        return Vec::new();
+    };
+    tags.into_iter()
+        .filter_map(|tag| serde_json::from_value::<Vec<String>>(tag).ok())
+        .collect()
+}
+
+/// `kind:pubkey:d`, matched exactly on any `a` tag.
+fn a_tag_jsonpath(addresses: &[String]) -> String {
+    crate::event::exact_tag_jsonpath("a", addresses)
+}
+
+type LightRow = (Vec<u8>, DateTime<Utc>, serde_json::Value);
+
+/// Parse stored changes; a malformed one is skipped, as a reader skips it.
+fn parse_rows(rows: Vec<LightRow>) -> Vec<Change> {
+    rows.into_iter()
+        .filter_map(|(id, created_at, tags)| {
+            fields::parse_change(&hex::encode(id), created_at.timestamp(), &tags_of(tags))
+                .ok()
+                .flatten()
+        })
+        .collect()
+}
+
+/// The live first record at `file`'s address (the newest version, NIP-01).
+async fn load_root(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    file: &FileAddress,
+) -> Result<Option<Root>> {
+    let Ok(pubkey) = hex::decode(&file.pubkey) else {
+        return Ok(None);
+    };
+    let row: Option<(Vec<u8>, DateTime<Utc>, serde_json::Value)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, created_at, {ROOT_TAGS} FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+         AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1"
+        )))
+        .bind(community.as_uuid())
+        .bind(file.kind as i32)
+        .bind(pubkey)
+        .bind(&file.d)
+        .fetch_optional(conn)
+        .await?;
+    Ok(row.map(|(id, created_at, tags)| Root {
+        id: hex::encode(id),
+        created_at: created_at.timestamp(),
+        folder: Root::folder_of(&tags_of(tags)),
+    }))
+}
+
+/// Every live change naming one of `addresses` by `a`, light tags only.
+async fn load_changes(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    addresses: &[String],
+) -> Result<Vec<Change>> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, created_at, {LIGHT_TAGS} FROM events \
+         WHERE community_id = $1 AND kind = $2 AND deleted_at IS NULL AND tags @? $3::jsonpath"
+    )))
+    .bind(community.as_uuid())
+    .bind(KIND_LL_CHANGE as i32)
+    .bind(a_tag_jsonpath(addresses))
+    .fetch_all(conn)
+    .await?;
+    Ok(parse_rows(rows))
+}
+
+/// The per-file lock every checked change takes, so two changes to one file
+/// are checked one after the other.
+async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
+    let key = crate::store::replaceable::event_replacement_lock_key(
+        tx.community(),
+        KIND_LL_CHANGE as i32,
+        &[],
+        Some(file.d.as_bytes()),
+    );
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(key)
+        .execute(tx.conn())
+        .await?;
+    Ok(())
+}
+
+/// Why `change` is refused against what is stored, or `None`.
+fn refusal(
+    change: &Change,
+    root: Option<&Root>,
+    stored: &[Change],
+    fence: &FilesFence,
+) -> Option<String> {
+    let Some(root) = root else {
+        if fence.covers(None) {
+            if let Some(refusal) = fields::fence_refusal(change, None) {
+                return Some(refusal);
+            }
+        }
+        return change
+            .fields
+            .iter()
+            .any(|f| f.prev.is_some())
+            .then(|| "invalid: the file's first record is not on this relay".to_owned());
+    };
+    if fence.covers(root.folder.as_deref()) {
+        if let Some(refusal) = fields::fence_refusal(change, Some(root)) {
+            return Some(refusal);
+        }
+    }
+    let same_file = stored.iter().filter(|c| c.file == change.file);
+    let heads = fields::fold_heads(root, same_file);
+    fields::check_prevs(change, root, &heads).err()
+}
+
+/// Store a change to a file after checking it under the file's lock: every
+/// `prev` it carries must be its field's current change, and the fence's rules
+/// apply when its file is fenced. Refusals write nothing; a change setting
+/// several fields is taken whole or refused whole.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_change_checked(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    event: &Event,
+    change: &Change,
+    channel_id: Option<Uuid>,
+    thread_meta: Option<ThreadMetadataParams<'_>>,
+    fence: &FilesFence,
+    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+) -> Result<(StoredEvent, ChangeWriteStatus)> {
+    let received_at = Utc::now();
+    let mut tx = crate::begin_community_event_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    tx.set_push_enqueue(push_enqueue);
+    lock_file(&mut tx, &change.file).await?;
+    let unchanged = |status| {
+        (
+            StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+            status,
+        )
+    };
+
+    let stored: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE community_id = $1 AND id = $2)",
+    )
+    .bind(community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .fetch_one(tx.conn())
+    .await?;
+    if stored {
+        tx.rollback().await?;
+        return Ok(unchanged(ChangeWriteStatus::Duplicate));
+    }
+
+    let root = load_root(tx.conn(), community, &change.file).await?;
+    let changes = match &root {
+        Some(_) => load_changes(tx.conn(), community, &[change.file.to_tag_value()]).await?,
+        None => Vec::new(),
+    };
+    if let Some(reason) = refusal(change, root.as_ref(), &changes, fence) {
+        tx.rollback().await?;
+        return Ok(unchanged(ChangeWriteStatus::Refused(reason)));
+    }
+
+    let (stored, inserted) =
+        crate::event::insert_event_with_thread_metadata_tx(&mut tx, event, channel_id, thread_meta)
+            .await?;
+    if !inserted {
+        tx.rollback().await?;
+        return Ok((stored, ChangeWriteStatus::Duplicate));
+    }
+    crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+    tx.commit().await?;
+    Ok((stored, ChangeWriteStatus::Inserted))
+}
+
+/// A first record a list picked, as [`Db::newest_changes`] needs it.
+#[derive(Clone, Debug)]
+pub struct ListedRoot {
+    /// Its address.
+    pub file: FileAddress,
+    /// Its fold inputs.
+    pub root: Root,
+}
+
+/// What a list returns with one first record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NewestChanges {
+    /// The changes to return, by id: each field's current change once.
+    pub ids: Vec<String>,
+    /// The `deleted` field's current change, when it has one; the list reads
+    /// its value to leave a deleted file out.
+    pub deleted: Option<String>,
+}
+
+impl Db {
+    /// Store a change to a file after checking it under the file's lock: every
+    /// `prev` it carries must be its field's current change, and the fence's
+    /// rules apply when its file is fenced. Refusals write nothing; a change
+    /// setting several fields is taken whole or refused whole.
+    pub async fn insert_change_checked(
+        &self,
+        community: CommunityId,
+        event: &Event,
+        change: &Change,
+        channel_id: Option<Uuid>,
+        thread_meta: Option<ThreadMetadataParams<'_>>,
+        fence: &FilesFence,
+    ) -> Result<(StoredEvent, ChangeWriteStatus)> {
+        insert_change_checked(
+            &self.pool,
+            community,
+            event,
+            change,
+            channel_id,
+            thread_meta,
+            fence,
+            self.push_enqueue.clone(),
+        )
+        .await
+    }
+
+    /// For each root, the ids of the changes a list returns with it (§6.13):
+    /// each field's current change once, never one that sets only the text
+    /// and never a `member:<P>` change. One light read for every root.
+    pub async fn newest_changes(
+        &self,
+        community: CommunityId,
+        roots: &[ListedRoot],
+    ) -> Result<HashMap<FileAddress, NewestChanges>> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        let addresses: Vec<String> = roots.iter().map(|r| r.file.to_tag_value()).collect();
+        let changes = load_changes(&mut conn, community, &addresses).await?;
+        let mut by_file: HashMap<&FileAddress, Vec<&Change>> = HashMap::new();
+        for change in &changes {
+            by_file.entry(&change.file).or_default().push(change);
+        }
+        Ok(roots
+            .iter()
+            .map(|listed| {
+                let changes = by_file.get(&listed.file).map(Vec::as_slice).unwrap_or(&[]);
+                let heads = fields::fold_heads(&listed.root, changes.iter().copied());
+                let ids = fields::listed_change_ids(&heads, changes.iter().copied());
+                let deleted = heads.get(fields::DELETED_FIELD).map(|head| head.id.clone());
+                (listed.file.clone(), NewestChanges { ids, deleted })
+            })
+            .collect())
+    }
+
+    /// Whether a first record was ever written at `file`'s address with
+    /// another id than `id`, deleted versions included, and the Folder of the
+    /// newest one. The fence refuses a republished first record (§6.1).
+    pub async fn first_record_elsewhere(
+        &self,
+        community: CommunityId,
+        file: &FileAddress,
+        id: &[u8],
+    ) -> Result<Option<Option<String>>> {
+        let Ok(pubkey) = hex::decode(&file.pubkey) else {
+            return Ok(None);
+        };
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {ROOT_TAGS} FROM events \
+             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND id <> $5 \
+             ORDER BY created_at DESC, id ASC LIMIT 1"
+        )))
+        .bind(community.as_uuid())
+        .bind(file.kind as i32)
+        .bind(pubkey)
+        .bind(&file.d)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(row.map(|(tags,)| Root::folder_of(&tags_of(tags))))
+    }
+
+    /// The Folders of the projects a deletion names: by `a` (a project's
+    /// address), and by `e` (a project's first record, or a change whose `a`
+    /// names a project). The fence refuses a `kind:5` naming one (§6.13).
+    pub async fn project_folders_named(
+        &self,
+        community: CommunityId,
+        event_ids: &[Vec<u8>],
+        addresses: &[FileAddress],
+    ) -> Result<Vec<Option<String>>> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let mut projects: Vec<FileAddress> = addresses
+            .iter()
+            .filter(|a| a.kind == KIND_LL_PROJECT)
+            .cloned()
+            .collect();
+        let mut folders = Vec::new();
+        if !event_ids.is_empty() {
+            let rows: Vec<(i32, serde_json::Value, serde_json::Value)> =
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT kind, {ROOT_TAGS}, {LIGHT_TAGS} FROM events \
+                 WHERE community_id = $1 AND id = ANY($2) AND kind = ANY($3)"
+                )))
+                .bind(community.as_uuid())
+                .bind(event_ids)
+                .bind([KIND_LL_PROJECT as i32, KIND_LL_CHANGE as i32].as_slice())
+                .fetch_all(&mut *conn)
+                .await?;
+            for (kind, root_tags, light) in rows {
+                if kind == KIND_LL_PROJECT as i32 {
+                    folders.push(Root::folder_of(&tags_of(root_tags)));
+                } else if let Some(file) = tags_of(light)
+                    .iter()
+                    .find(|t| t.first().is_some_and(|n| n == "a"))
+                    .and_then(|t| t.get(1))
+                    .and_then(|a| fields::parse_file_address(a))
+                    .filter(|f| f.kind == KIND_LL_PROJECT)
+                {
+                    projects.push(file);
+                }
+            }
+        }
+        for file in projects {
+            let Ok(pubkey) = hex::decode(&file.pubkey) else {
+                continue;
+            };
+            let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {ROOT_TAGS} FROM events \
+                 WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+                 ORDER BY created_at DESC, id ASC LIMIT 1"
+            )))
+            .bind(community.as_uuid())
+            .bind(KIND_LL_PROJECT as i32)
+            .bind(pubkey)
+            .bind(&file.d)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some((tags,)) = row {
+                folders.push(Root::folder_of(&tags_of(tags)));
+            }
+        }
+        Ok(folders)
+    }
+}

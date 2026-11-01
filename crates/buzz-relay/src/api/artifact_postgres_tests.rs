@@ -547,3 +547,82 @@ async fn generic_d_lookup_matches_before_limit() {
     expected.sort();
     assert_eq!(ids, expected, "{body}");
 }
+
+/// Estiva: a change to a file goes through ingest with its field's current
+/// change as `prev`; a stale `prev` answers `409 conflict:` naming the current
+/// one, a resend is a duplicate, and a first record on an id another author
+/// or kind already holds is refused `duplicate:` instead of acknowledged.
+/// Mutation: map a `conflict:` refusal to `Rejected` → RED (400, not 409);
+/// treat `IdHeld` as a duplicate → RED (accepted).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_file_change_goes_through_ingest_in_order() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let home = f.home.to_string();
+    let now = nostr::Timestamp::now().as_secs();
+    let sign = |key: &Keys, kind: u16, tags: Vec<Vec<String>>, at: u64| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+            .custom_created_at(nostr::Timestamp::from(at))
+            .sign_with_keys(key)
+            .unwrap()
+    };
+    let root = sign(
+        &f.owner,
+        30850,
+        vec![
+            vec!["d".into(), d.clone()],
+            vec!["title".into(), "P".into()],
+            vec!["h".into(), home.clone()],
+        ],
+        now - 10,
+    );
+    f.publish(&root).await;
+    let change = |value: &str, prev: Option<&Event>, at: u64| {
+        let mut tags = vec![
+            vec![
+                "a".into(),
+                format!("30850:{}:{d}", f.owner.public_key().to_hex()),
+            ],
+            vec!["O".into(), d.clone()],
+            vec!["h".into(), home.clone()],
+            vec!["field".into(), "title".into()],
+            vec!["value".into(), value.into()],
+        ];
+        if let Some(prev) = prev {
+            tags.push(vec!["prev".into(), prev.id.to_hex()]);
+        }
+        sign(&f.owner, 1851, tags, at)
+    };
+
+    let first = change("A", None, now - 3);
+    f.publish(&first).await;
+    let second = change("B", Some(&first), now - 2);
+    f.publish(&second).await;
+
+    let stale = change("C", Some(&first), now - 1);
+    let (status, body) = f.try_publish(&stale).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    let expected = format!("conflict: title follows {}", second.id.to_hex());
+    assert!(body.to_string().contains(&expected), "{body}");
+
+    let (status, body) = f.try_publish(&second).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.to_string().contains("duplicate:"), "{body}");
+
+    for held in [
+        sign(&f.peer, 30850, vec![vec!["d".into(), d.clone()]], now),
+        sign(
+            &f.owner,
+            30851,
+            vec![vec!["d".into(), d.clone()], vec!["h".into(), home.clone()]],
+            now,
+        ),
+    ] {
+        let (status, body) = f.try_publish(&held).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_ne!(body["accepted"], true, "{body}");
+        assert!(body.to_string().contains("duplicate:"), "{body}");
+    }
+}

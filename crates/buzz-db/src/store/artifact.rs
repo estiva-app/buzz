@@ -99,12 +99,13 @@ async fn id_held(
 ) -> Result<bool> {
     let (except_kind, except_pubkey) = except.map_or((None, None), |(k, p)| (Some(k), Some(p)));
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM artifact_heads WHERE community_id=$1 AND artifact_id::text=$2) \
+        "SELECT EXISTS(SELECT 1 FROM artifact_heads WHERE community_id=$1 AND artifact_id=$2) \
          OR EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND kind=ANY($3) AND tags @> $4 \
                    AND NOT (kind IS NOT DISTINCT FROM $5 AND pubkey IS NOT DISTINCT FROM $6))",
     )
     .bind(community.as_uuid())
-    .bind(d)
+    // A `d` that is not a uuid is no artifact's id.
+    .bind(Uuid::parse_str(d).ok())
     .bind(OLD_FILE_KINDS.as_slice())
     .bind(serde_json::json!([["d", d]]))
     .bind(except_kind)

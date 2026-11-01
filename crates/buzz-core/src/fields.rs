@@ -90,9 +90,10 @@ pub struct Change {
 }
 
 impl Change {
-    /// Whether this change sets only the text, which a list leaves out.
+    /// Whether this change sets only the text, in either form, which a list
+    /// leaves out.
     pub fn is_text_only(&self) -> bool {
-        !self.several && self.fields.len() == 1 && self.fields[0].name == TEXT_FIELD
+        self.fields.len() == 1 && self.fields[0].name == TEXT_FIELD
     }
 
     fn key(&self) -> (i64, &str) {
@@ -274,9 +275,8 @@ pub struct Head {
 }
 
 /// Whether a reader folds `change` into `root` (§6.2): filed in the root's
-/// Folder (a root that names none folds every change), and not a `member:<P>`
-/// field, which is read beside the file instead.
-fn folds_into(change: &Change, root: &Root) -> bool {
+/// Folder (a root that names none folds every change).
+pub fn folds_into(change: &Change, root: &Root) -> bool {
     match (&root.folder, &change.folder) {
         (None, _) => true,
         (Some(root), Some(change)) => root == change,
@@ -285,7 +285,9 @@ fn folds_into(change: &Change, root: &Root) -> bool {
 }
 
 /// Each field's current change: per field, the newest by (ms, then the higher
-/// id) of the changes a reader folds (§6.3). `member:<P>` fields are left out.
+/// id) of the changes a reader folds (§6.3). `member:<P>` fields are kept, so
+/// a `prev` on one is checked like any other (§6.2); the caller leaves out a
+/// `member:<P>`=`false` not signed by `P`, which a reader ignores (§11.8).
 /// A field with no change has none here; [`head_of`] gives its first record.
 pub fn fold_heads<'a>(
     root: &Root,
@@ -296,7 +298,7 @@ pub fn fold_heads<'a>(
         if !folds_into(change, root) {
             continue;
         }
-        for field in change.fields.iter().filter(|f| !is_member_field(&f.name)) {
+        for field in &change.fields {
             let newer = heads
                 .get(&field.name)
                 .is_none_or(|(current, _)| change.key() > current.key());
@@ -345,7 +347,7 @@ pub fn check_prevs(
         }
         if change.key() <= (head.ms, head.id.as_str()) {
             return Err(format!(
-                "conflict: {} does not sort after its prev {}",
+                "conflict: {} does not sort after its prev {}; stamp it at least 1 ms later with ts",
                 field.name, head.id
             ));
         }
@@ -354,8 +356,8 @@ pub fn check_prevs(
 }
 
 /// The ids of the changes a list returns for one file (§6.13): each field's
-/// current change, once, except a change that sets only the text. First
-/// records are not included.
+/// current change, once, except a change that sets only the text and a
+/// `member:<P>` change. First records are not included.
 pub fn listed_change_ids<'a>(
     heads: &HashMap<String, Head>,
     changes: impl IntoIterator<Item = &'a Change>,
@@ -366,9 +368,11 @@ pub fn listed_change_ids<'a>(
         .map(|c| c.id.as_str())
         .collect();
     let mut ids: Vec<String> = heads
-        .values()
-        .filter(|h| !h.is_root && !text_only.contains(h.id.as_str()))
-        .map(|h| h.id.clone())
+        .iter()
+        .filter(|(name, h)| {
+            !h.is_root && !is_member_field(name) && !text_only.contains(h.id.as_str())
+        })
+        .map(|(_, h)| h.id.clone())
         .collect();
     ids.sort_unstable();
     ids.dedup();
@@ -547,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn fold_takes_newest_per_field_and_skips_other_folders_and_members() {
+    fn fold_takes_newest_per_field_and_skips_other_folders() {
         let r = root();
         let a = one(2, 200, "title", None);
         let b = one(3, 300, "title", None);
@@ -558,7 +562,12 @@ mod tests {
         let heads = fold_heads(&r, [&a, &b, &c, &elsewhere, &member]);
         assert_eq!(heads["title"].id, id(3));
         assert_eq!(heads["status"].id, id(4));
-        assert!(!heads.contains_key("member:ab"));
+        // A member change is a current change its own `prev` is checked
+        // against, and the list leaves it out.
+        assert_eq!(heads["member:ab"].id, id(6));
+        let next = one(7, 600, "member:ab", Some(id(6)));
+        assert_eq!(check_prevs(&next, &r, &heads), Ok(()));
+        assert!(!listed_change_ids(&heads, [&a, &b, &c, &member]).contains(&id(6)));
         assert!(head_of(&heads, &r, "assignee").is_root);
         // Same ms: the higher id wins.
         let tie = one(7, 300, "title", None);
@@ -624,6 +633,18 @@ mod tests {
             &["set", "description", ""],
         ]);
         let both = parse_change(&id(4), 300, &t).unwrap().unwrap();
+        // The text alone, written as one `set`, is text-only too.
+        let t = tags(&[
+            &["a", &a],
+            &["O", D],
+            &["h", FOLDER],
+            &["set", "description", ""],
+        ]);
+        assert!(parse_change(&id(5), 300, &t)
+            .unwrap()
+            .unwrap()
+            .is_text_only());
+        assert!(!both.is_text_only());
         let heads = fold_heads(&r, [&text, &title]);
         assert_eq!(listed_change_ids(&heads, [&text, &title]), vec![id(3)]);
         let heads = fold_heads(&r, [&text, &title, &both]);

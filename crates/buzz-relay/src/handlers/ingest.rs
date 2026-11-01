@@ -3752,7 +3752,7 @@ async fn ingest_event_inner(
                 buzz_db::DbError::AccessDenied(reason)
                     if reason == buzz_db::channel::CHANNEL_ID_HELD_BY_FILE =>
                 {
-                    IngestError::Rejected(format!("duplicate: {reason}"))
+                    IngestError::Rejected(format!("invalid: {reason}"))
                 }
                 e => IngestError::Internal(format!("error: {e}")),
             })? {
@@ -3824,11 +3824,13 @@ async fn ingest_event_inner(
             .await
             .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
         // Estiva: one id names one file, so a first record on an id a channel,
-        // an artifact or another file holds is refused, not acknowledged.
+        // an artifact or another file holds is refused, not acknowledged, with
+        // `invalid:`: `duplicate:` would read as "already have it" (Miky,
+        // 2026-11-01).
         // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
         if result.status == buzz_db::replaceable::ParameterizedReplaceStatus::IdHeld {
             return Err(IngestError::Rejected(format!(
-                "duplicate: {}",
+                "invalid: {}",
                 buzz_db::channel::CHANNEL_ID_HELD_BY_FILE
             )));
         }
@@ -4058,8 +4060,11 @@ async fn files_fence_refusal(
             .first_record_elsewhere(community, &file, event.id.as_bytes())
             .await
             .map_err(db_error)?;
+        // Fenced when either version is filed in a fenced Folder, so a
+        // republish cannot step out of the fence by naming another one.
+        let new_folder = buzz_core::fields::Root::folder_of(&tag_lists(event));
         return Ok(earlier
-            .filter(|folder| fence.covers(folder.as_deref()))
+            .filter(|folder| fence.covers(folder.as_deref()) || fence.covers(new_folder.as_deref()))
             .map(|_| "invalid: a file's first record is written once".to_owned()));
     }
     if kind == KIND_DELETION {

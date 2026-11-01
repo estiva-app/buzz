@@ -174,7 +174,7 @@ async fn persist_command_event(
                 "conflict: workflow changed since it was loaded".into(),
             )),
             ParameterizedReplaceStatus::IdHeld => Err(IngestError::Rejected(format!(
-                "duplicate: {}",
+                "invalid: {}",
                 buzz_db::channel::CHANNEL_ID_HELD_BY_FILE
             ))),
             ParameterizedReplaceStatus::ReplayOnlyMiss => match revision_error {

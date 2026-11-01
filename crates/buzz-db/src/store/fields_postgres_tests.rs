@@ -244,17 +244,39 @@ async fn a_change_must_follow_its_fields_current_change() {
         "does not sort after"
     ));
 
-    // A prev on a file whose first record is not here.
+    // A prev on a file whose first record is not here is refused only where
+    // the type is kept in order, behind the fence (§6.2).
     let missing = Uuid::new_v4().to_string();
-    let orphan = Fixture::change(
-        &f.qa1,
+    let orphan = |at| {
+        Fixture::change(
+            &f.qa1,
+            &root,
+            &missing,
+            at,
+            FOLDER,
+            &[("title", "E", Some(&root))],
+        )
+    };
+    assert_eq!(
+        f.write(&orphan(T0 + 4), &off).await,
+        ChangeWriteStatus::Inserted
+    );
+    assert!(invalid(
+        &f.write(&orphan(T0 + 5), &FilesFence::All).await,
+        "first record"
+    ));
+
+    // A change filed in another Folder learns nothing of the file: a stale
+    // prev is not a conflict naming the current change.
+    let outside = Fixture::change(
+        &f.qa2,
         &root,
-        &missing,
+        &d,
         T0 + 4,
-        FOLDER,
+        "another-folder",
         &[("title", "E", Some(&root))],
     );
-    assert!(invalid(&f.write(&orphan, &off).await, "first record"));
+    assert_eq!(f.write(&outside, &off).await, ChangeWriteStatus::Inserted);
 
     // The control: a change naming the current change lands.
     let next = Fixture::change(
@@ -319,6 +341,28 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
     for e in [&text, &member, &elsewhere] {
         assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
     }
+    // A `member:<P>`=`false` not signed by P is not the field's current
+    // change, so P's next change naming their own as prev lands (§11.8).
+    let member_field = format!("member:{}", f.qa2.public_key().to_hex());
+    let not_by_p = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 63,
+        FOLDER,
+        &[(&member_field, "false", None)],
+    );
+    let again = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 64,
+        FOLDER,
+        &[(&member_field, "true", Some(&member))],
+    );
+    for e in [&not_by_p, &again] {
+        assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
+    }
     let newest = f.newest(&root, &d).await;
     assert_eq!(
         newest.ids,
@@ -375,7 +419,8 @@ async fn the_fence_applies_only_to_fenced_folders() {
         &[(&member_field, "true", None)],
     );
     assert!(invalid(&f.write(&no_prev, &fenced).await, "prev"));
-    assert!(invalid(&f.write(&wrong_h, &fenced).await, "Folder"));
+    // In the words an absent first record gets, so it says nothing of the file.
+    assert!(invalid(&f.write(&wrong_h, &fenced).await, "first record"));
     assert_eq!(f.write(&member, &fenced).await, ChangeWriteStatus::Inserted);
 
     // The negative control: the same writes on an unfenced Folder land

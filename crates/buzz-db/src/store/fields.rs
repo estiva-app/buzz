@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use buzz_core::fields::{self, Change, FileAddress, FilesFence, Root};
 use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_PROJECT};
 use buzz_core::{CommunityId, StoredEvent};
+use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use nostr::Event;
 use uuid::Uuid;
@@ -99,7 +100,14 @@ async fn load_root(
     }))
 }
 
-/// Every live change naming one of `addresses` by `a`, light tags only.
+/// The live changes naming one of `addresses` by `a` that can be a field's
+/// current change, light tags only: per file, Folder and field, only the
+/// newest by §6.3's order (trusted `ts`, else `created_at`, then the higher
+/// id), so the rows returned stay as many as the fields, however long the
+/// history. The fold picks among Folders. A `member:<P>`=`false` not signed by
+/// `P` is left out, as a reader ignores it (§11.8). Every change stored since
+/// ingest parses changes is well formed; one stored before that a reader would
+/// skip could hide an older change of its field.
 async fn load_changes(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
@@ -109,8 +117,37 @@ async fn load_changes(
         return Ok(Vec::new());
     }
     let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT id, created_at, {LIGHT_TAGS} FROM events \
-         WHERE community_id = $1 AND kind = $2 AND deleted_at IS NULL AND tags @? $3::jsonpath"
+        "WITH changes AS ( \
+           SELECT e.id, e.created_at, e.pubkey, e.tags, \
+             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
+               WHERE t->>0 = 'a' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS a, \
+             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
+               WHERE t->>0 = 'h' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS h, \
+             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
+               WHERE t->>0 = 'ts' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS ts, \
+             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
+               WHERE t->>0 = 'value' ORDER BY n LIMIT 1) AS value, \
+             floor(extract(epoch FROM e.created_at))::bigint AS secs \
+           FROM events e \
+           WHERE e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
+             AND e.tags @? $3::jsonpath \
+         ), ranked AS ( \
+           SELECT DISTINCT ON (c.a, c.h, f.field) c.id, c.created_at \
+           FROM changes c \
+           CROSS JOIN LATERAL ( \
+             SELECT t->>1 AS field FROM jsonb_array_elements(c.tags) t \
+             WHERE jsonb_typeof(t) = 'array' AND t->>0 IN ('field', 'set') \
+               AND COALESCE(t->>1, '') <> '' \
+           ) f \
+           WHERE NOT (f.field LIKE 'member:%' AND c.value = 'false' \
+                      AND f.field <> 'member:' || encode(c.pubkey, 'hex')) \
+           ORDER BY c.a, c.h, f.field, \
+             CASE WHEN c.ts ~ '^[+-]?[0-9]{{1,18}}$' AND floor(c.ts::numeric / 1000) = c.secs \
+               THEN c.ts::bigint ELSE c.secs * 1000 END DESC, \
+             c.id DESC \
+         ) \
+         SELECT DISTINCT e.id, e.created_at, {LIGHT_TAGS} FROM ranked r \
+         JOIN events e ON e.community_id = $1 AND e.id = r.id AND e.created_at = r.created_at"
     )))
     .bind(community.as_uuid())
     .bind(KIND_LL_CHANGE as i32)
@@ -137,23 +174,29 @@ async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
 }
 
 /// Why `change` is refused against what is stored, or `None`.
+///
+/// A change filed in another Folder than its file's is answered as if the file
+/// were not stored, so it learns nothing about a file in a Folder its author
+/// may not read: not that it exists, nor its current changes. A reader never
+/// folds such a change (§6.2). On a fenced file it is refused with the words
+/// an absent first record gets.
 fn refusal(
     change: &Change,
     root: Option<&Root>,
     stored: &[Change],
     fence: &FilesFence,
 ) -> Option<String> {
-    let Some(root) = root else {
-        if fence.covers(None) {
-            if let Some(refusal) = fields::fence_refusal(change, None) {
-                return Some(refusal);
-            }
+    let Some(root) = root.filter(|root| fields::folds_into(change, root)) else {
+        let fenced = root.is_some_and(|root| fence.covers(root.folder.as_deref()));
+        if fenced {
+            return fields::fence_refusal(change, None).or_else(|| {
+                Some("invalid: the file's first record is not on this relay".to_owned())
+            });
         }
-        return change
-            .fields
-            .iter()
-            .any(|f| f.prev.is_some())
-            .then(|| "invalid: the file's first record is not on this relay".to_owned());
+        return fence
+            .covers(None)
+            .then(|| fields::fence_refusal(change, None))
+            .flatten();
     };
     if fence.covers(root.folder.as_deref()) {
         if let Some(refusal) = fields::fence_refusal(change, Some(root)) {
@@ -254,6 +297,7 @@ impl Db {
     /// `prev` it carries must be its field's current change, and the fence's
     /// rules apply when its file is fenced. Refusals write nothing; a change
     /// setting several fields is taken whole or refused whole.
+    #[datastore_span(name = "insert_change_checked", system = "postgresql")]
     pub async fn insert_change_checked(
         &self,
         community: CommunityId,
@@ -279,6 +323,7 @@ impl Db {
     /// For each root, the ids of the changes a list returns with it (§6.13):
     /// each field's current change once, never one that sets only the text
     /// and never a `member:<P>` change. One light read for every root.
+    #[datastore_span(name = "newest_changes", system = "postgresql")]
     pub async fn newest_changes(
         &self,
         community: CommunityId,

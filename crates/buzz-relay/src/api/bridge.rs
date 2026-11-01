@@ -3,6 +3,7 @@
 //! These endpoints provide HTTP access to the relay's Nostr protocol,
 //! authenticated via NIP-98 signed events.
 
+mod fields;
 mod read_state_snapshot;
 
 use std::sync::Arc;
@@ -1476,6 +1477,9 @@ async fn query_member_events(
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
     if let Some(result) = super::artifact::query(state, tenant, &pubkey, &raw_filters, false).await
     {
+        return result;
+    }
+    if let Some(result) = fields::query(state, tenant, pubkey, &raw_filters).await {
         return result;
     }
     let thread_windows = thread_window::parse(&raw_filters)?;

@@ -547,3 +547,197 @@ async fn generic_d_lookup_matches_before_limit() {
     expected.sort();
     assert_eq!(ids, expected, "{body}");
 }
+
+/// Estiva: a change to a file goes through ingest with its field's current
+/// change as `prev`; a stale `prev` answers `409 conflict:` naming the current
+/// one, a resend is a duplicate, and a first record on an id another author
+/// or kind already holds is refused `invalid:` instead of acknowledged. A
+/// change filed in another Folder learns nothing about a file in a private
+/// Folder: right and stale `prev` get the same answer, naming no change.
+/// Mutation: map a `conflict:` refusal to `Rejected` → RED (400, not 409);
+/// treat `IdHeld` as a duplicate → RED (accepted); check a change from
+/// another Folder against the file's changes → RED (409 naming one).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_file_change_goes_through_ingest_in_order() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let home = f.private.to_string();
+    let now = nostr::Timestamp::now().as_secs();
+    let sign = |key: &Keys, kind: u16, tags: Vec<Vec<String>>, at: u64| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+            .custom_created_at(nostr::Timestamp::from(at))
+            .sign_with_keys(key)
+            .unwrap()
+    };
+    let root = sign(
+        &f.owner,
+        30850,
+        vec![
+            vec!["d".into(), d.clone()],
+            vec!["title".into(), "P".into()],
+            vec!["h".into(), home.clone()],
+        ],
+        now - 10,
+    );
+    f.publish(&root).await;
+    let change_as = |key: &Keys, h: &str, value: &str, prev: Option<&Event>, at: u64| {
+        let mut tags = vec![
+            vec![
+                "a".into(),
+                format!("30850:{}:{d}", f.owner.public_key().to_hex()),
+            ],
+            vec!["O".into(), d.clone()],
+            vec!["h".into(), h.into()],
+            vec!["field".into(), "title".into()],
+            vec!["value".into(), value.into()],
+        ];
+        if let Some(prev) = prev {
+            tags.push(vec!["prev".into(), prev.id.to_hex()]);
+        }
+        sign(key, 1851, tags, at)
+    };
+    let change =
+        |value: &str, prev: Option<&Event>, at: u64| change_as(&f.owner, &home, value, prev, at);
+
+    let first = change("A", None, now - 3);
+    f.publish(&first).await;
+    let second = change("B", Some(&first), now - 2);
+    f.publish(&second).await;
+
+    let stale = change("C", Some(&first), now - 1);
+    let (status, body) = f.try_publish(&stale).await;
+    assert_eq!(status, axum::http::StatusCode::CONFLICT, "{body}");
+    let expected = format!("conflict: title follows {}", second.id.to_hex());
+    assert!(body.to_string().contains(&expected), "{body}");
+
+    let (status, body) = f.try_publish(&second).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(body.to_string().contains("duplicate:"), "{body}");
+
+    // The peer is in an open Folder, not in the private one the file is in.
+    sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'member')")
+        .bind(f.community.as_uuid())
+        .bind(f.home)
+        .bind(f.peer.public_key().as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let outside = f.home.to_string();
+    let answers: Vec<_> = [&second, &first]
+        .into_iter()
+        .map(|prev| change_as(&f.peer, &outside, "X", Some(prev), now))
+        .collect();
+    let mut seen = Vec::new();
+    for probe in &answers {
+        let (status, body) = f.try_publish(probe).await;
+        assert!(!body.to_string().contains("conflict"), "{body}");
+        assert!(!body.to_string().contains(&second.id.to_hex()), "{body}");
+        seen.push((status, body["accepted"].clone()));
+    }
+    assert_eq!(seen[0], seen[1], "right and stale prev answer alike");
+
+    for held in [
+        sign(&f.peer, 30850, vec![vec!["d".into(), d.clone()]], now),
+        sign(
+            &f.owner,
+            30851,
+            vec![vec!["d".into(), d.clone()], vec!["h".into(), home.clone()]],
+            now,
+        ),
+    ] {
+        let (status, body) = f.try_publish(&held).await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+        assert_ne!(body["accepted"], true, "{body}");
+        let expected = format!("invalid: {}", buzz_db::channel::CHANNEL_ID_HELD_BY_FILE);
+        assert!(body.to_string().contains(&expected), "{body}");
+    }
+}
+
+/// Estiva: the list read (`"fields": "newest"`) answers a file's first record
+/// and each field's current change, never a text-only change; a deleted file
+/// is left out, still readable by id, and listed again after Restore; someone
+/// outside the file's private Folder gets none of its changes.
+/// Mutation: drop the `deleted` check in the bridge → RED (listed while
+/// deleted); read the changes without re-entering `/query` → RED (the peer
+/// gets a change).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_answers_newest_changes_as_a_plain_read() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let folder = f.private.to_string();
+    let now = nostr::Timestamp::now().as_secs();
+    let sign = |kind: u16, tags: Vec<Vec<String>>, at: u64| {
+        EventBuilder::new(Kind::Custom(kind), "")
+            .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+            .custom_created_at(nostr::Timestamp::from(at))
+            .sign_with_keys(&f.owner)
+            .unwrap()
+    };
+    let root = sign(
+        30850,
+        vec![
+            vec!["d".into(), d.clone()],
+            vec!["title".into(), "P".into()],
+            vec!["h".into(), folder.clone()],
+        ],
+        now - 10,
+    );
+    f.publish(&root).await;
+    let change = |field: &str, value: &str, prev: &Event, at: u64| {
+        let a = format!("30850:{}:{d}", f.owner.public_key().to_hex());
+        sign(
+            1851,
+            vec![
+                vec!["a".into(), a],
+                vec!["O".into(), d.clone()],
+                vec!["h".into(), folder.clone()],
+                vec!["field".into(), field.into()],
+                vec!["value".into(), value.into()],
+                vec!["prev".into(), prev.id.to_hex()],
+            ],
+            at,
+        )
+    };
+    let title = change("title", "Q", &root, now - 5);
+    let text = change(buzz_core::fields::TEXT_FIELD, "words", &root, now - 4);
+    let deleted = change(buzz_core::fields::DELETED_FIELD, "true", &root, now - 3);
+    for event in [&title, &text, &deleted] {
+        f.publish(event).await;
+    }
+    let list = json!([{"fields": "newest", "kinds": [30850], "#d": [d]}]);
+    let ids = |body: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let (status, body) = f.request("/query", list.clone()).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(ids(&body), Vec::<String>::new(), "deleted is left out");
+    let (_, body) = f
+        .request("/query", json!([{"kinds": [30850], "ids": [root.id]}]))
+        .await;
+    assert_eq!(ids(&body), vec![root.id.to_hex()], "still readable by id");
+
+    let restore = change(buzz_core::fields::DELETED_FIELD, "false", &deleted, now - 2);
+    f.publish(&restore).await;
+    let (_, body) = f.request("/query", list.clone()).await;
+    let mut expected = vec![root.id.to_hex(), title.id.to_hex(), restore.id.to_hex()];
+    expected.sort();
+    assert_eq!(ids(&body), expected, "listed again, no text-only change");
+
+    let (status, body) = f.request_as(&f.peer, "/query", list).await;
+    assert!(status.is_success(), "{body}");
+    assert!(
+        body.as_array().unwrap().iter().all(|e| e["kind"] != 1851),
+        "no change reaches someone outside the Folder: {body}"
+    );
+}

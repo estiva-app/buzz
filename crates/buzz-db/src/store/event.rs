@@ -967,7 +967,7 @@ fn push_exact_tag_match(
 /// unwraps each tag into its strings; `@?` turns a tag too short for `@[1]`
 /// into no match. Names and values are written as JSON strings, whose escapes
 /// are all valid jsonpath string escapes. No values matches nothing.
-fn exact_tag_jsonpath(name: &str, values: &[String]) -> String {
+pub(crate) fn exact_tag_jsonpath(name: &str, values: &[String]) -> String {
     let quote = |s: &str| serde_json::Value::from(s).to_string();
     let mut terms: Vec<String> = values
         .iter()

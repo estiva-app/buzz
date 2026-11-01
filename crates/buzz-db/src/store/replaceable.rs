@@ -24,8 +24,9 @@ pub enum ParameterizedReplaceStatus {
     RevisionMismatch,
     /// An exact replay was required, but the event is not the live head.
     ReplayOnlyMiss,
-    /// Estiva: a new old-shape file's `d` is an artifact's id.
-    IdHeldByArtifact,
+    /// Estiva: a new first record's `d` is already held by a channel, an
+    /// artifact, or another kind's or author's first record.
+    IdHeld,
 }
 
 /// Structural precondition for a parameterized-replaceable write.
@@ -98,24 +99,29 @@ pub(crate) fn event_replacement_lock_key(
     hash as i64
 }
 
-/// Estiva: whether `d_tag` is an artifact's id, deleted or retired included,
-/// and `(kind, pubkey, d_tag)` was never written before, deleted versions
-/// included. A replacement of an old-shape file passes; a new one on an
-/// artifact's id does not. Takes the artifact identity lock, so an artifact
-/// created on the id meanwhile is seen and one created after waits and sees
-/// this file.
+/// Estiva: whether `(kind, pubkey, d_tag)` was never written before, deleted
+/// versions included, and something else holds `d_tag`: a channel, an
+/// artifact, or a first record of another file kind or author. A replacement
+/// passes; a second first record on a held id does not. Takes the file
+/// identity lock, so a file or channel created on the id meanwhile is seen and
+/// one created after waits and sees this one.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-unique-across-every-kind.md
-async fn new_old_file_on_artifact_id(
+async fn new_first_record_on_held_id(
     tx: &mut AdmittedTx,
     kind: i32,
     pubkey: &[u8],
     d_tag: &str,
 ) -> Result<bool> {
-    let Ok(id) = Uuid::parse_str(d_tag) else {
-        return Ok(false);
-    };
     let community_id = tx.community();
-    if !crate::store::artifact::lock_id_held_by_artifact(tx.conn(), community_id, id).await? {
+    if !crate::store::artifact::lock_id_held_by_another(
+        tx.conn(),
+        community_id,
+        d_tag,
+        kind,
+        pubkey,
+    )
+    .await?
+    {
         return Ok(false);
     }
     let written: bool = sqlx::query_scalar(
@@ -288,13 +294,13 @@ async fn replace_parameterized_event_in_transaction_impl(
 
     if existing.is_none()
         && crate::store::artifact::OLD_FILE_KINDS.contains(&kind_i32)
-        && new_old_file_on_artifact_id(tx, kind_i32, pubkey_bytes.as_slice(), d_tag).await?
+        && new_first_record_on_held_id(tx, kind_i32, pubkey_bytes.as_slice(), d_tag).await?
     {
         return Ok(ParameterizedReplaceResult::new(
             event,
             received_at,
             channel_id,
-            ParameterizedReplaceStatus::IdHeldByArtifact,
+            ParameterizedReplaceStatus::IdHeld,
         ));
     }
 
@@ -677,7 +683,6 @@ impl Db {
     ///
     /// Replacement keys on `(kind, pubkey, d_tag)` across channels. The
     /// highest timestamp wins; same-second ties use the lowest event ID.
-    #[datastore_span(name = "replace_parameterized_event", system = "postgresql")]
     pub async fn replace_parameterized_event(
         &self,
         community_id: CommunityId,
@@ -685,6 +690,23 @@ impl Db {
         d_tag: &str,
         channel_id: Option<Uuid>,
     ) -> Result<(StoredEvent, bool)> {
+        let result = self
+            .replace_parameterized_event_with_status(community_id, event, d_tag, channel_id)
+            .await?;
+        let was_inserted = result.status == ParameterizedReplaceStatus::Inserted;
+        Ok((result.event, was_inserted))
+    }
+
+    /// [`Db::replace_parameterized_event`], answering why an event was not
+    /// inserted, such as a first record on an id something else holds.
+    #[datastore_span(name = "replace_parameterized_event", system = "postgresql")]
+    pub async fn replace_parameterized_event_with_status(
+        &self,
+        community_id: CommunityId,
+        event: &nostr::Event,
+        d_tag: &str,
+        channel_id: Option<Uuid>,
+    ) -> Result<ParameterizedReplaceResult> {
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
             &self.pool,
             community_id,
@@ -705,13 +727,12 @@ impl Db {
                         ParameterizedReplacePrecondition::Unconditional,
                     )
                     .await?;
-                let was_inserted = result.status == ParameterizedReplaceStatus::Inserted;
-                if was_inserted {
+                if result.status == ParameterizedReplaceStatus::Inserted {
                     tx.commit().await?;
                 } else {
                     tx.rollback().await?;
                 }
-                Ok((result.event, was_inserted))
+                Ok(result)
             })
             .await
     }

@@ -82,6 +82,12 @@ pub mod artifact;
 
 mod artifact_query;
 
+/// Estiva: a file's fields, each kept in order.
+pub mod fields;
+
+#[cfg(test)]
+mod fields_postgres_tests;
+
 #[cfg(test)]
 mod artifact_postgres_tests;
 

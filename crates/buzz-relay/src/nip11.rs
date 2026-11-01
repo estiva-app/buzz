@@ -38,8 +38,7 @@ pub struct RelayInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_v1: Option<BuzzV1Descriptor>,
     /// NIP-AR artifact query transport and enforced resource limits, plus
-    /// Estiva's `omit` list option and whether the old-shape project fence is
-    /// on (`refuses_old_projects`, set per deployment by [`nip11_document`]).
+    /// Estiva's `omit` list option. The files fence is never advertised.
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub artifacts: serde_json::Value,
     /// Relay operator's public key (hex), if published.
@@ -291,7 +290,7 @@ impl RelayInfo {
                     "version": 1, "revision_kind": 45010, "removal_kind": 45011,
                     "query": "/query", "count": "/count",
                     "modes": ["current", "history"],
-                    "omit": ["content"], "moves": false, "refuses_old_projects": false,
+                    "omit": ["content"], "moves": false,
                     "websocket_query_extensions": false,
                     "max_tags": buzz_core::artifact::MAX_TAGS,
                     "max_tag_name_bytes": buzz_core::artifact::MAX_TAG_NAME_BYTES,
@@ -397,7 +396,6 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
-    info.artifacts["refuses_old_projects"] = state.config.refuse_old_projects.into();
     if let Ok(tenant) = crate::tenant::bind_community(&state.db, raw_host).await {
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_CHANNELS, MAX_INTENTS};
@@ -628,7 +626,11 @@ mod tests {
         assert_eq!(artifacts["revision_kind"], 45010, "{json}");
         assert_eq!(artifacts["omit"], serde_json::json!(["content"]));
         assert_eq!(artifacts["moves"], false);
-        assert_eq!(artifacts["refuses_old_projects"], false);
+        assert!(artifacts.get("refuses_old_projects").is_none(), "{json}");
+        assert!(
+            json.get("files").is_none(),
+            "the files fence is never advertised: {json}"
+        );
     }
 
     #[test]

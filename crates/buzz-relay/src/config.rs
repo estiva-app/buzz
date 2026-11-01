@@ -306,12 +306,14 @@ pub struct Config {
     /// Default: `false`. Set via `BUZZ_ALLOW_NIP_OA_AUTH=true`.
     pub allow_nip_oa_auth: bool,
 
-    /// Estiva: refuse the old shape of a project (a kind:30850, or anything a
-    /// client signs that names one in an `a` or `A` tag, except a kind:5) while
-    /// projects move to artifacts. Advertised in NIP-11's `artifacts` block.
+    /// Estiva: the Folders whose files follow SPEC §6.13's switch set before
+    /// the relay advertises `files`: a first record written once, a change
+    /// filed in its file's Folder, a project change naming its `prev`, and no
+    /// `kind:5` on a project. For testing on chosen Folders; never advertised.
     ///
-    /// Default: `false`. Set via `BUZZ_REFUSE_OLD_PROJECTS=true`.
-    pub refuse_old_projects: bool,
+    /// Default: off. Set via `BUZZ_FILES_FENCE=off|all|<folder id>,…`.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
+    pub files_fence: buzz_core::fields::FilesFence,
 
     /// Relay-owned KLIPY integration. Unset means GIF search is not advertised
     /// and its proxy routes return 404.
@@ -904,7 +906,9 @@ impl Config {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
-        let refuse_old_projects = parse_bool("BUZZ_REFUSE_OLD_PROJECTS", false)?;
+        let files_fence = buzz_core::fields::FilesFence::parse(
+            &std::env::var("BUZZ_FILES_FENCE").unwrap_or_default(),
+        );
 
         let klipy = std::env::var("BUZZ_KLIPY_API_KEY")
             .ok()
@@ -1532,7 +1536,7 @@ impl Config {
             relay_operator_pubkeys,
             operator_listener_delivery_urls,
             allow_nip_oa_auth,
-            refuse_old_projects,
+            files_fence,
             klipy,
             media,
             media_max_concurrent_uploads,
@@ -1876,8 +1880,8 @@ mod tests {
             "allow_nip_oa_auth should default to false"
         );
         assert!(
-            !config.refuse_old_projects,
-            "the old-shape project fence should default to off"
+            !config.files_fence.is_on(),
+            "the files fence should default to off"
         );
         assert!(
             !config.serve_git_web_gui,

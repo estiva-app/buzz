@@ -87,6 +87,70 @@ pub fn role_refusal(tags: &[Vec<String>]) -> Option<String> {
         })
 }
 
+/// The tag a `move` names the team its files leave by; its `h` is the team
+/// they go to.
+pub const MOVE_SOURCE: &str = "from";
+
+/// The refusal of a command whose `from` does not fit its op: a `move` names
+/// exactly one source, other than its `h`, and no other op names one.
+pub fn move_source_refusal(op: &str, tags: &[Vec<String>]) -> Option<String> {
+    let value_of = |name: &str| -> Vec<&str> {
+        tags.iter()
+            .filter(|t| t.first().is_some_and(|n| n == name))
+            .map(|t| t.get(1).map(String::as_str).unwrap_or_default())
+            .collect()
+    };
+    let sources = value_of(MOVE_SOURCE);
+    match (op, sources.as_slice()) {
+        ("move", [source]) if source.is_empty() => Some("a move's from names a team".into()),
+        ("move", [source]) if value_of("h").contains(source) => {
+            Some("a move's from and h are two different teams".into())
+        }
+        ("move", [_]) => None,
+        ("move", _) => Some("a move names exactly one from: the team its files leave".into()),
+        (_, []) => None,
+        _ => Some("only a move names a from".into()),
+    }
+}
+
+/// A `move` worked out against both teams' listings: what each lists after it,
+/// and whether each side changes that team's marks.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Move {
+    /// The source's listing without the moved entries.
+    pub source: Vec<Entry>,
+    /// The target's listing with them, each with the role the command gives
+    /// it, so a space stays one only when the command says so.
+    pub target: Vec<Entry>,
+    /// The source loses a marked entry: only its members may.
+    pub source_touches_roles: bool,
+    /// The target gains or changes a mark: only its members may.
+    pub target_touches_roles: bool,
+}
+
+/// A `move` of `named` from the `source` listing to the `target` one, or the
+/// refusal: a move names at least one entry, and only entries the source
+/// lists, so it never puts on the target a file it took from nowhere.
+pub fn moved(source: &[Entry], target: &[Entry], named: &[Entry]) -> Result<Move, String> {
+    if named.is_empty() {
+        return Err("a move names the files it moves".into());
+    }
+    if let Some(stray) = named.iter().find(|n| !source.iter().any(|e| e.is(n))) {
+        return Err(format!(
+            "the team a move leaves does not list {}",
+            stray.value
+        ));
+    }
+    let next_source = next("remove", source, named).unwrap_or_default();
+    let next_target = next("add", target, named).unwrap_or_default();
+    Ok(Move {
+        source_touches_roles: touches_roles(source, &next_source, &[]),
+        target_touches_roles: touches_roles(target, &next_target, named),
+        source: next_source,
+        target: next_target,
+    })
+}
+
 /// The listing after `op` (`add`, `remove` or `set`) names `named`, or `None`
 /// for an unknown op. An `add` of a listed file replaces its role, so an `add`
 /// without one unmarks it, and keeps the form and place it was listed in.
@@ -290,5 +354,95 @@ mod tests {
             );
         }
         assert_eq!(next("move", &[], &[]), None);
+    }
+
+    /// A move takes the named entries off the source and puts them on the
+    /// target, in either form, and says which side's marks it changes.
+    #[test]
+    fn a_move_changes_both_listings_and_each_sides_marks() {
+        let space = || e("a", A, Some("space"));
+        let plain = || e("a", A, None);
+        let other = || e("o", "t9", None);
+        let kept = || e("o", "k", None);
+
+        // A plain topic: neither side's marks change.
+        let m = moved(&[plain(), kept()], &[other()], &[e("o", "t1", None)]).unwrap();
+        assert_eq!(m.source, vec![kept()]);
+        assert_eq!(m.target, vec![other(), e("o", "t1", None)]);
+        assert!(!m.source_touches_roles && !m.target_touches_roles);
+
+        // A space leaves without its mark: the source's marks change.
+        let m = moved(&[space()], &[], &[plain()]).unwrap();
+        assert_eq!((m.source, m.target.clone()), (vec![], vec![plain()]));
+        assert!(m.source_touches_roles && !m.target_touches_roles);
+
+        // Kept a space in the target: both sides' marks change.
+        let m = moved(&[space()], &[], &[space()]).unwrap();
+        assert_eq!(m.target, vec![space()]);
+        assert!(m.source_touches_roles && m.target_touches_roles);
+
+        // Marked on arrival though it was plain: only the target's.
+        let m = moved(&[plain()], &[], &[space()]).unwrap();
+        assert!(!m.source_touches_roles && m.target_touches_roles);
+
+        // Already on the target's list (a stray second listing): one entry.
+        let m = moved(&[plain()], &[plain()], &[plain()]).unwrap();
+        assert_eq!(m.target, vec![plain()]);
+
+        // Refused: nothing named, or an entry the source does not list.
+        assert!(moved(&[plain()], &[], &[]).is_err());
+        assert!(moved(&[plain()], &[], &[plain(), other()])
+            .is_err_and(|r| r.contains("does not list t9")));
+        assert!(moved(&[], &[plain()], &[plain()]).is_err());
+    }
+
+    /// (op, tags, refused because)
+    #[test]
+    fn a_move_names_one_source_other_than_its_team() {
+        let cases: Vec<(&str, Vec<Vec<String>>, Option<&str>)> = vec![
+            ("move", tags(&[&["h", "t"], &["from", "s"]]), None),
+            ("move", tags(&[&["h", "t"]]), Some("exactly one from")),
+            (
+                "move",
+                tags(&[&["h", "t"], &["from", "s"], &["from", "u"]]),
+                Some("exactly one from"),
+            ),
+            (
+                "move",
+                tags(&[&["h", "t"], &["from", ""]]),
+                Some("names a team"),
+            ),
+            (
+                "move",
+                tags(&[&["h", "t"], &["from"]]),
+                Some("names a team"),
+            ),
+            (
+                "move",
+                tags(&[&["h", "t"], &["from", "t"]]),
+                Some("two different"),
+            ),
+            ("add", tags(&[&["h", "t"]]), None),
+            (
+                "add",
+                tags(&[&["h", "t"], &["from", "s"]]),
+                Some("only a move"),
+            ),
+            (
+                "remove",
+                tags(&[&["h", "t"], &["from", "s"]]),
+                Some("only a move"),
+            ),
+        ];
+        for (op, tags, want) in cases {
+            let got = move_source_refusal(op, &tags);
+            match want {
+                None => assert_eq!(got, None, "{op} {tags:?}"),
+                Some(why) => assert!(
+                    got.as_deref().is_some_and(|r| r.contains(why)),
+                    "{op} {tags:?}: {got:?}"
+                ),
+            }
+        }
     }
 }

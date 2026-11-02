@@ -1484,21 +1484,14 @@ pub(crate) async fn validate_folder_command(
     event: &Event,
     state: &Arc<AppState>,
 ) -> anyhow::Result<()> {
-    use buzz_core::channel::ChannelType;
     if event.tags.iter().any(|t| t.kind().to_string() == "name") {
         anyhow::bail!("a Folder command never carries a name");
     }
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let channel_type = state
-        .db
-        .channel_type_of(tenant.community(), channel_id)
-        .await?;
-    match channel_type.as_deref() {
-        Some(t) if t == ChannelType::Stream.as_str() || t == ChannelType::Forum.as_str() => {}
-        Some(t) if t == ChannelType::Dm.as_str() => anyhow::bail!("a DM is not a Folder"),
-        Some(t) => anyhow::bail!("a {t} channel is not a Folder"),
-        None => anyhow::bail!("channel not found"),
+    ensure_folder_channel(tenant, state, channel_id).await?;
+    if let Some(source) = move_source(event)? {
+        return validate_move(tenant, event, state, source, channel_id).await;
     }
     let listed = holds_folder_state(tenant, state, channel_id).await?;
     if !listed
@@ -1510,6 +1503,96 @@ pub(crate) async fn validate_folder_command(
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}");
+    }
+    Ok(())
+}
+
+/// Refuse a group that is never a Folder: a DM, a workflow or system channel.
+async fn ensure_folder_channel(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    use buzz_core::channel::ChannelType;
+    let channel_type = state
+        .db
+        .channel_type_of(tenant.community(), channel_id)
+        .await?;
+    match channel_type.as_deref() {
+        Some(t) if t == ChannelType::Stream.as_str() || t == ChannelType::Forum.as_str() => Ok(()),
+        Some(t) if t == ChannelType::Dm.as_str() => anyhow::bail!("a DM is not a Folder"),
+        Some(t) => anyhow::bail!("a {t} channel is not a Folder"),
+        None => anyhow::bail!("channel not found"),
+    }
+}
+
+/// The team a `move` takes its files from, or `None` for any other op. The
+/// tag's shape was checked at ingest (`buzz_core::listing::move_source_refusal`).
+pub(crate) fn move_source(event: &Event) -> anyhow::Result<Option<Uuid>> {
+    if extract_tag_value(event, "op").as_deref() != Some("move") {
+        return Ok(None);
+    }
+    let source = extract_tag_value(event, buzz_core::listing::MOVE_SOURCE)
+        .ok_or_else(|| anyhow::anyhow!("a move names the team its files leave in from"))?;
+    Uuid::parse_str(&source)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("a move's from is a team's id"))
+}
+
+/// Refuse a `move` before it is stored: the source must be a Folder, both
+/// teams must hold a listing, the source must list every named entry, and a
+/// side whose marks it changes needs the mover on that team's roster. Writing
+/// in the source at all is the ingest gate's (`check_channel_write`), as the
+/// target's is the `h` gate's.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-always-has-a-team-and-moves-in-one-action.md
+async fn validate_move(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+    source: Uuid,
+    target: Uuid,
+) -> anyhow::Result<()> {
+    ensure_folder_channel(tenant, state, source).await?;
+    let plan = plan_move(tenant, state, source, target, &folder_entries(event)).await?;
+    check_move_marks(tenant, state, &plan, source, target, event).await
+}
+
+/// A move worked out against both listings the relay holds now.
+async fn plan_move(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    source: Uuid,
+    target: Uuid,
+    named: &[FolderEntry],
+) -> anyhow::Result<buzz_core::listing::Move> {
+    let (Some(from), Some(to)) = (
+        read_folder_state(tenant, state, source).await?,
+        read_folder_state(tenant, state, target).await?,
+    ) else {
+        anyhow::bail!("a move needs both teams' listings");
+    };
+    buzz_core::listing::moved(&folder_contents_of(&from), &folder_contents_of(&to), named)
+        .map_err(|reason| anyhow::anyhow!(reason))
+}
+
+/// Refuse a move that changes a team's marks from somebody not on that
+/// team's roster: taking a space out of the source, or marking in the target.
+async fn check_move_marks(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    plan: &buzz_core::listing::Move,
+    source: Uuid,
+    target: Uuid,
+    event: &Event,
+) -> anyhow::Result<()> {
+    let actor = event.pubkey.to_bytes();
+    for (touches, team) in [
+        (plan.source_touches_roles, source),
+        (plan.target_touches_roles, target),
+    ] {
+        if touches && !is_posting_member(tenant, state, team, &actor).await? {
+            anyhow::bail!("{ONLY_MEMBERS_MARK}");
+        }
     }
     Ok(())
 }
@@ -1590,22 +1673,87 @@ async fn handle_folder_command(
 ) -> anyhow::Result<()> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let op = extract_tag_value(event, "op")
-        .ok_or_else(|| anyhow::anyhow!("folder command needs an op tag: add, remove or set"))?;
+    let op = extract_tag_value(event, "op").ok_or_else(|| {
+        anyhow::anyhow!("folder command needs an op tag: add, remove, set or move")
+    })?;
 
     // Entries the command acts on, in the order given. A folder's order is
     // the folder's, so it is preserved rather than sorted.
     let named = folder_entries(event);
 
-    let lock = FOLDER_COMMAND_LOCKS.entry(channel_id).or_default().clone();
+    if let Some(source) = move_source(event)? {
+        return with_folder_locks(&[source, channel_id], || {
+            apply_move(tenant, event, state, source, channel_id, &named)
+        })
+        .await;
+    }
+    with_folder_locks(&[channel_id], || {
+        apply_folder_command(tenant, event, state, channel_id, &op, &named)
+    })
+    .await
+}
+
+/// Run `apply` holding the lock of every Folder in `channels`, taken in id
+/// order so two moves between the same teams in opposite directions never
+/// wait on each other.
+async fn with_folder_locks<F, Fut>(channels: &[Uuid], apply: F) -> anyhow::Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let mut ids = channels.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let locks: Vec<_> = ids
+        .iter()
+        .map(|id| FOLDER_COMMAND_LOCKS.entry(*id).or_default().clone())
+        .collect();
     let applied = {
-        let _held = lock.lock().await;
-        apply_folder_command(tenant, event, state, channel_id, &op, &named).await
+        let mut held = Vec::with_capacity(locks.len());
+        for lock in &locks {
+            held.push(lock.lock().await);
+        }
+        apply().await
     };
-    drop(lock);
-    // Forget the Folder's lock once nobody holds or waits on it.
-    FOLDER_COMMAND_LOCKS.remove_if(&channel_id, |_, lock| Arc::strong_count(lock) == 1);
+    drop(locks);
+    // Forget each Folder's lock once nobody holds or waits on it.
+    for id in &ids {
+        FOLDER_COMMAND_LOCKS.remove_if(id, |_, lock| Arc::strong_count(lock) == 1);
+    }
     applied
+}
+
+/// Apply a `move` under both teams' locks: worked out again against the
+/// listings held now, then both written in one transaction, so both change
+/// or neither does.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-always-has-a-team-and-moves-in-one-action.md
+async fn apply_move(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+    source: Uuid,
+    target: Uuid,
+    named: &[FolderEntry],
+) -> anyhow::Result<()> {
+    let not_applied = |e: anyhow::Error| anyhow::anyhow!("{e}: not applied");
+    let plan = plan_move(tenant, state, source, target, named)
+        .await
+        .map_err(not_applied)?;
+    check_move_marks(tenant, state, &plan, source, target, event)
+        .await
+        .map_err(not_applied)?;
+    let mut states = Vec::with_capacity(2);
+    for (channel_id, contents) in [(source, &plan.source), (target, &plan.target)] {
+        let name = read_folder_state(tenant, state, channel_id)
+            .await?
+            .as_ref()
+            .and_then(folder_name_of);
+        states
+            .push(signed_folder_state(tenant, state, channel_id, contents, name.as_deref()).await?);
+    }
+    emit_folder_states_together(tenant, state, &states).await?;
+    info!(%source, %target, moved = named.len(), "folder move processed");
+    Ok(())
 }
 
 /// Build a Folder's next listing from the one it holds and write it, under
@@ -1771,6 +1919,94 @@ pub(crate) async fn emit_folder_state(
     contents: &[FolderEntry],
     name: Option<&str>,
 ) -> anyhow::Result<()> {
+    let event = signed_folder_state(tenant, state, channel_id, contents, name).await?;
+    let (stored, was_inserted) = state
+        .db
+        .replace_addressable_event(tenant.community(), &event, None)
+        .await?;
+    if was_inserted {
+        dispatch_folder_state(tenant, state, &stored).await;
+    }
+    Ok(())
+}
+
+/// Store several Folders' states in one transaction, so all of them replace
+/// their Folder's state or none does (a move's two teams), then fan them out.
+/// Stored globally, as `emit_folder_state` stores one.
+async fn emit_folder_states_together(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    events: &[Event],
+) -> anyhow::Result<()> {
+    use buzz_db::replaceable::{ParameterizedReplacePrecondition, ParameterizedReplaceStatus};
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(tenant.community())
+        .await?;
+    let mut stored = Vec::with_capacity(events.len());
+    for event in events {
+        let d = extract_tag_value(event, "d").unwrap_or_default();
+        let written = state
+            .db
+            .replace_parameterized_event_in_transaction(
+                &mut tx,
+                event,
+                &d,
+                None,
+                ParameterizedReplacePrecondition::Unconditional,
+            )
+            .await;
+        match written {
+            Ok(result) if result.status == ParameterizedReplaceStatus::Inserted => {
+                stored.push(result.event)
+            }
+            Ok(result) => {
+                tx.rollback().await?;
+                anyhow::bail!(
+                    "folder {d} state not replaced ({:?}): not applied",
+                    result.status
+                );
+            }
+            Err(error) => {
+                tx.rollback().await?;
+                return Err(error.into());
+            }
+        }
+    }
+    tx.commit().await?;
+    for event in &stored {
+        dispatch_folder_state(tenant, state, event).await;
+    }
+    Ok(())
+}
+
+/// Fan out a Folder state the relay just stored.
+async fn dispatch_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored: &buzz_core::StoredEvent,
+) {
+    let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
+    dispatch_persistent_event(
+        tenant,
+        state,
+        stored,
+        KIND_FOLDER_STATE,
+        &relay_pubkey_hex,
+        None,
+    )
+    .await;
+}
+
+/// The Folder's next state, signed by the relay, never older than the one it
+/// replaces.
+async fn signed_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    contents: &[FolderEntry],
+    name: Option<&str>,
+) -> anyhow::Result<Event> {
     let folder_id = channel_id.to_string();
     let mut tags: Vec<Tag> = vec![Tag::parse(["d", &folder_id])?];
     if let Some(name) = name {
@@ -1793,29 +2029,11 @@ pub(crate) async fn emit_folder_state(
         .unwrap_or(now);
     let ts = now.max(min_ts);
 
-    let event = EventBuilder::new(Kind::Custom(KIND_FOLDER_STATE as u16), "")
+    EventBuilder::new(Kind::Custom(KIND_FOLDER_STATE as u16), "")
         .tags(tags)
         .custom_created_at(nostr::Timestamp::from(ts))
         .sign_with_keys(&state.relay_keypair)
-        .map_err(|e| anyhow::anyhow!("failed to sign kind:{KIND_FOLDER_STATE}: {e}"))?;
-
-    let (stored, was_inserted) = state
-        .db
-        .replace_addressable_event(tenant.community(), &event, None)
-        .await?;
-    if was_inserted {
-        let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
-        dispatch_persistent_event(
-            tenant,
-            state,
-            &stored,
-            KIND_FOLDER_STATE,
-            &relay_pubkey_hex,
-            None,
-        )
-        .await;
-    }
-    Ok(())
+        .map_err(|e| anyhow::anyhow!("failed to sign kind:{KIND_FOLDER_STATE}: {e}"))
 }
 
 /// Tags that identify the channel on every relay-signed group-state event:

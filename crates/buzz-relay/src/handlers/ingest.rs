@@ -955,7 +955,8 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
 
 /// Is this Folder command one the relay knows how to apply?
 ///
-/// Only the `op`, because everything else is already covered: the `h` is
+/// The `op`, and a move's `from` (`buzz_core::listing::move_source_refusal`);
+/// everything else is already covered: the `h` is
 /// enforced by `requires_h_channel_scope`, membership by the channel gate, and
 /// the addresses are opaque to the relay — a Folder lists files it does not
 /// own and cannot resolve, which is the whole point of §5.1's "one home, many
@@ -970,12 +971,13 @@ fn validate_folder_command(event: &Event) -> Result<(), String> {
         .iter()
         .find(|t| t.kind().to_string() == "op")
         .and_then(|t| t.content().map(|v| v.to_string()))
-        .ok_or_else(|| "folder command requires an op tag: add, remove or set".to_string())?;
-    if !matches!(op.as_str(), "add" | "remove" | "set") {
+        .ok_or_else(|| "folder command requires an op tag: add, remove, set or move".to_string())?;
+    if !matches!(op.as_str(), "add" | "remove" | "set" | "move") {
         return Err(format!(
-            "unknown folder op {op:?}: expected add, remove or set"
+            "unknown folder op {op:?}: expected add, remove, set or move"
         ));
     }
+    buzz_core::listing::move_source_refusal(&op, &tag_lists(event)).map_or(Ok(()), Err)?;
     match buzz_core::listing::role_refusal(&tag_lists(event)) {
         Some(reason) => Err(reason),
         None => Ok(()),
@@ -3244,6 +3246,14 @@ async fn ingest_event_inner(
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         }
         if kind_u32 == buzz_core::kind::KIND_FOLDER_COMMAND {
+            // A move writes the source's list too: the same gates as a write
+            // in it (token scope, membership or an open team, not archived),
+            // as the `h` gate covers the target.
+            let source = crate::handlers::side_effects::move_source(&event)
+                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            if let Some(source) = source {
+                check_channel_write(tenant, state, &auth, source).await?;
+            }
             crate::handlers::side_effects::validate_folder_command(tenant, &event, state)
                 .await
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;

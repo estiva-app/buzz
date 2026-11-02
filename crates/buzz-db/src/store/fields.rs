@@ -213,7 +213,14 @@ fn refusal(
     }
     let same_file = stored.iter().filter(|c| c.file == change.file);
     let heads = fields::fold_heads(root, same_file);
-    fields::check_prevs(change, root, &heads).err()
+    let refused = fields::check_prevs(change, root, &heads).err()?;
+    // A file with no home folds changes from every Folder, so its current
+    // change is named to nobody (§6.2); otherwise the change folds only from
+    // the home, and ingest names it to a signer who can read that.
+    Some(match root.folder {
+        None => fields::conflict_without_current(&refused).unwrap_or(refused),
+        Some(_) => refused,
+    })
 }
 
 /// Store a change to a file after checking it under the file's lock: every

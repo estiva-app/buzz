@@ -1924,22 +1924,32 @@ mod postgres_tests {
     /// the two schema paths would diverge (docs/database.md).
     #[test]
     fn desired_state_attaches_fences_only_by_name() {
-        let schema = normalize_sql(&crate::test_support::desired_state_schema_sql());
+        let schema = normalize_sql(&crate::test_support::desired_state_schema_sql())
+            .replace("_fence (", "_fence(");
         let definition = "create function attach_community_write_fence(";
         assert_eq!(schema.matches(definition).count(), 1);
-        // The only trigger running the fence is the one the helper creates.
+        // The fence function is named twice: where it is created, and in the
+        // one trigger the helper creates. Any other trigger running it is a
+        // fence attached outside the helper.
         assert_eq!(
-            schema
-                .matches("execute function enforce_community_write_fence()")
-                .count(),
-            1,
-            "desired-state schema creates a fence trigger outside attach_community_write_fence"
+            schema.matches("enforce_community_write_fence(").count(),
+            2,
+            "desired-state schema runs the fence outside attach_community_write_fence"
         );
         let calls = schema.replace(definition, "");
         for (position, _) in calls.match_indices("attach_community_write_fence(") {
             let argument = &calls[position + "attach_community_write_fence(".len()..];
+            let named = argument
+                .strip_prefix('\'')
+                .and_then(|rest| rest.split_once("')"))
+                .is_some_and(|(table, _)| {
+                    !table.is_empty()
+                        && table
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                });
             assert!(
-                argument.starts_with('\''),
+                named,
                 "desired-state schema attaches a fence without naming its table: {:.80}",
                 &calls[position..]
             );

@@ -1,6 +1,7 @@
--- Attach the universal fence to one community-scoped relation. Future
--- migrations must invoke this helper explicitly after CREATE/ALTER introduces
--- community_id; the migration lint enforces that contract.
+-- Attach the universal fence to one community-scoped relation. Only the tables
+-- fenced before fence retirement call it, each from its own
+-- `triggers/<table>.sql`; a new tenant-owned table gets no fence
+-- (docs/database.md).
 CREATE FUNCTION attach_community_write_fence(target REGCLASS) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE

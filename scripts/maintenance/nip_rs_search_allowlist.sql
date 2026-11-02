@@ -10,11 +10,15 @@ SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE events DROP COLUMN search_tsv;
 ALTER TABLE events ADD COLUMN search_tsv TSVECTOR GENERATED ALWAYS AS (
-    -- Messages by content; objects by title (and an issue by ref), and a
-    -- kind:1851 title/ref change by its value, as migration 0036 explains.
+    -- Messages by content; objects by title (and an issue by ref, a project
+    -- by its `name` too), and a kind:1851 title/ref change by its value, as
+    -- migrations 1002 and 1003 explain.
     CASE WHEN kind IN (0, 9, 1111, 40002, 45001, 45003)
          THEN to_tsvector('simple', content)
          WHEN kind IN (30078, 30179, 30300, 30350, 30622) THEN NULL::tsvector
+         WHEN kind = 30850 THEN to_tsvector('simple',
+             COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "name" && @.size() >= 2)[1]', '{}', true) #>> '{}', '')
+             || ' ' || COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "title" && @.size() >= 2)[1]', '{}', true) #>> '{}', ''))
          WHEN kind = 1851 THEN CASE
              WHEN ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'title'
                    AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^3[0-9]{4}:'

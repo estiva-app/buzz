@@ -6,10 +6,11 @@
 //! transaction, so the rows only need filling once for files written before
 //! the index existed, or by a relay that predates it. The backfill rewrites
 //! every file from what is stored, idempotently, in bounded admitted batches,
-//! and counts before and after; it runs on every start, so a row missed by an
-//! older writer during a rolling deploy is rewritten by the next one. Until it
-//! has found no file missing in any community, `file_search` stays
-//! unadvertised and apps search by title (§5.2).
+//! and counts before and after; it runs on every start, so a row an older
+//! relay left stale (a revert, a rolling deploy) is rewritten by the next
+//! start. Until it has found no file missing in any community, `file_search`
+//! stays unadvertised, the list read refuses `search` with a 503, and apps
+//! search by title (§5.2).
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-finds-a-file-by-the-words-of-its-current-fields.md
 
 use std::sync::atomic::Ordering;

@@ -789,6 +789,17 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
     f.publish(&text).await;
     let search = |typed: &str| json!([{"fields": "newest", "kinds": [30850], "search": typed}]);
 
+    // Before the backfill has finished, a row may be stale: no answer from it.
+    let (status, body) = f.request("/query", search("zanzib")).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    f.state
+        .file_search_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+
     let (status, body) = f.request("/query", search("zanzib")).await;
     assert!(status.is_success(), "{body}");
     let ids: Vec<&str> = body["events"]

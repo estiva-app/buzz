@@ -319,7 +319,7 @@ async fn a_pasted_password_is_not_found_once_saved_without_it_or_removed() {
     let p = f.project("p1", "Echo plan", &[]).await;
     let pasted = f.text(&p, 1, "notes hunter2xyzzy more notes").await;
     assert_eq!(f.found("hunter2x").await, vec!["p1"]);
-    let saved = f.text(&p, 2, "notes more notes").await;
+    f.text(&p, 2, "notes more notes").await;
     assert!(f.found("hunter2x").await.is_empty());
     f.remove(&pasted).await;
     assert!(f.found("hunter2x").await.is_empty());
@@ -333,7 +333,6 @@ async fn a_pasted_password_is_not_found_once_saved_without_it_or_removed() {
     assert!(f.found("kiwiw").await.is_empty());
     f.remove(&newest).await;
     assert_eq!(f.found("kiwiw").await, vec!["q1"]);
-    let _ = saved;
 }
 
 /// Done-when leg 5: a title match comes above a text-only match; a hit names

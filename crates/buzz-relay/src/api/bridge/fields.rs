@@ -283,6 +283,18 @@ async fn search_answer(
     pubkey: nostr::PublicKey,
     (filter, text): (&Value, &str),
 ) -> QueryResult {
+    // Until the backfill has rewritten every row, a row may still hold words
+    // a later save or removal took out (a relay that predates the index wrote
+    // in between): refuse rather than answer from it.
+    if !state
+        .file_search_ready
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "search: the index is still being filled",
+        ));
+    }
     let empty = || Ok(Json(json!({"events": [], "matches": []})));
     let limit = filter
         .get("limit")

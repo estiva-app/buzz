@@ -30,7 +30,7 @@ pub use buzz_core::CommunityId;
 pub use error::SearchError;
 pub use query::{
     search, search_profile_names, ChannelScope, SearchHit, SearchMode, SearchQuery, SearchResult,
-    SearchSort, PROFILE_NAMES_PER_PAGE_MAX,
+    SearchSort, WordStartSql, PROFILE_NAMES_PER_PAGE_MAX,
 };
 
 use sqlx::PgPool;

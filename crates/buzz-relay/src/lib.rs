@@ -34,6 +34,9 @@ pub mod conformance;
 pub mod connection;
 /// Relay error types.
 pub mod error;
+
+/// Estiva: the startup backfill of the file search index.
+pub mod file_search_backfill;
 /// WebSocket message handlers for NIP-01 client commands.
 pub mod handlers;
 /// Stateless HMAC-signed relay invite tokens (mint/verify).

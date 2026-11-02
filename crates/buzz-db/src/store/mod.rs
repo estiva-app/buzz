@@ -85,6 +85,9 @@ mod artifact_query;
 /// Estiva: a file's fields, each kept in order.
 pub mod fields;
 
+/// Estiva: search over each file's current fields.
+pub mod file_search;
+
 /// Estiva: the workspace's Company Folder.
 pub mod company_folder;
 

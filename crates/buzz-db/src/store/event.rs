@@ -1434,6 +1434,18 @@ pub async fn soft_delete_by_coordinate(
     .execute(tx.conn())
     .await?;
 
+    // Estiva: a deleted first record takes its file out of search (§6.13).
+    if result.rows_affected() > 0
+        && u32::try_from(kind).is_ok_and(buzz_core::file_search::is_indexed_kind)
+    {
+        let file = buzz_core::fields::FileAddress {
+            kind: kind as u32,
+            pubkey: hex::encode(pubkey),
+            d: d_tag.to_owned(),
+        };
+        crate::store::file_search::reindex_file(&mut tx, &file).await?;
+    }
+
     tx.commit().await?;
 
     Ok(purged > 0 || result.rows_affected() > 0)
@@ -1620,6 +1632,9 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
     let deleted = purged > 0 || result.rows_affected() > 0;
 
     if deleted {
+        // Estiva: a removed first record or change takes its words out of
+        // search in this write, and the newest remaining change counts (§6.13).
+        crate::store::file_search::reindex_after_deletion(tx, event_id).await?;
         if let Some(pid) = parent_event_id {
             sqlx::query(
                 "UPDATE thread_metadata \

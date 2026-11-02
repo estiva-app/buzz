@@ -6,6 +6,8 @@
 mod fields;
 mod read_state_snapshot;
 
+pub(crate) use fields::file_search_descriptor;
+
 use std::sync::Arc;
 
 use axum::{

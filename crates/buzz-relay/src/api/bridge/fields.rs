@@ -12,8 +12,10 @@ use std::sync::Arc;
 
 use axum::{http::StatusCode, Json};
 use buzz_core::fields::{self, FileAddress, Root};
+use buzz_core::file_search;
 use buzz_core::TenantContext;
 use buzz_db::fields::ListedRoot;
+use buzz_db::file_search::{FileHit, FileSearchQuery};
 use serde_json::{json, Value};
 
 use crate::api::{api_error, internal_error};
@@ -128,6 +130,9 @@ async fn answer(
     raw_filters: &[Value],
 ) -> QueryResult {
     validate(raw_filters)?;
+    if let Some(search) = search_request(raw_filters)? {
+        return search_answer(state, tenant, pubkey, search).await;
+    }
     let root_filters: Vec<Value> = raw_filters
         .iter()
         .map(|f| {
@@ -143,6 +148,19 @@ async fn answer(
         .into_iter()
         .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))
         .collect();
+    let (events, _) = with_newest_changes(state, tenant, pubkey, listed).await?;
+    Ok(Json(Value::Array(events)))
+}
+
+/// Each listed first record that is not deleted, then each field's current
+/// change once, never one that sets only the text; and the addresses of the
+/// files kept, in the order listed.
+async fn with_newest_changes(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    listed: Vec<(Value, ListedRoot)>,
+) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
     let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
     let newest = state
         .db
@@ -171,6 +189,7 @@ async fn answer(
     }
 
     let mut out_roots = Vec::with_capacity(listed.len());
+    let mut kept = Vec::with_capacity(listed.len());
     let mut out_changes = Vec::new();
     let mut seen = HashSet::new();
     for (event, listed) in listed {
@@ -195,9 +214,165 @@ async fn answer(
                 }
             }
         }
+        kept.push(listed.file);
     }
     out_roots.extend(out_changes);
-    Ok(Json(Value::Array(out_roots)))
+    Ok((out_roots, kept))
+}
+
+const SEARCH_KEY: &str = "search";
+
+/// Most files one search answers (SPEC §6.13); also its default.
+const SEARCH_PAGE_MAX: usize = 20;
+
+/// Files a search reads from the index before the read rules and the filter's
+/// other conditions narrow them to a page.
+const SEARCH_CANDIDATES: i64 = 100;
+
+/// NIP-11 `file_search`: the types the list read finds by their words.
+pub(crate) fn file_search_descriptor() -> Value {
+    let types: Vec<&str> = file_search::INDEXED_TYPES.iter().map(|(_, t)| *t).collect();
+    json!({"types": types, "max_page_size": SEARCH_PAGE_MAX})
+}
+
+/// A list read with `search`: its one filter and the typed text. A search on
+/// a kind that is not indexed is refused, never answered empty: a person
+/// would read an empty answer as "no such file".
+fn search_request(filters: &[Value]) -> Result<Option<(&Value, &str)>, QueryError> {
+    if !filters.iter().any(|f| f.get(SEARCH_KEY).is_some()) {
+        return Ok(None);
+    }
+    let refuse = |msg: &str| Err(api_error(StatusCode::BAD_REQUEST, msg));
+    let [filter] = filters else {
+        return refuse("search: send one filter");
+    };
+    let Some(text) = filter.get(SEARCH_KEY).and_then(Value::as_str) else {
+        return refuse("search: must be a string");
+    };
+    let kinds = filter.get("kinds").and_then(Value::as_array);
+    for kind in kinds.into_iter().flatten() {
+        let kind = kind
+            .as_u64()
+            .and_then(|k| u32::try_from(k).ok())
+            .unwrap_or_default();
+        if !file_search::is_indexed_kind(kind) {
+            let ty = file_search::type_of_kind(kind);
+            return refuse(&format!("search: {ty} is not indexed"));
+        }
+    }
+    Ok(Some((filter, text)))
+}
+
+fn strings_of(filter: &Value, key: &str) -> Option<Vec<String>> {
+    filter.get(key).and_then(Value::as_array).map(|values| {
+        values
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// Answer a search (SPEC §6.13): `{"events", "matches"}`, the files in rank
+/// order. A file is found only from its home Folder, which the reader must be
+/// able to read; its first record is then read through `/query` itself, so a
+/// match is answered only for a file whose first record is in `events`.
+async fn search_answer(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    (filter, text): (&Value, &str),
+) -> QueryResult {
+    let empty = || Ok(Json(json!({"events": [], "matches": []})));
+    let limit = filter
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map_or(SEARCH_PAGE_MAX, |l| {
+            usize::try_from(l).map_or(SEARCH_PAGE_MAX, |l| l.min(SEARCH_PAGE_MAX))
+        });
+    let Some(words) = buzz_search::WordStartSql::new(text).filter(|_| limit > 0) else {
+        return empty();
+    };
+    let community = tenant.community();
+    let homes = state
+        .get_accessible_channel_ids_cached(community, &pubkey.to_bytes())
+        .await
+        .map_err(|e| internal_error(&format!("search: channel access lookup: {e}")))?;
+    let kinds = filter
+        .get("kinds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.as_u64().and_then(|k| u32::try_from(k).ok()))
+        .collect();
+    let query = FileSearchQuery {
+        kinds,
+        homes,
+        authors: strings_of(filter, "authors"),
+        ids: strings_of(filter, "#d"),
+        limit: SEARCH_CANDIDATES,
+    };
+    let hits = state
+        .db
+        .search_files(community, &query, &words)
+        .await
+        .map_err(|e| internal_error(&format!("search: {e}")))?;
+    if hits.is_empty() {
+        return empty();
+    }
+
+    // The candidates' first records, through the read rules and every other
+    // condition of the filter.
+    let mut ids: Vec<&str> = hits.iter().map(|h| h.file.d.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut root_filter = filter.clone();
+    if let Some(f) = root_filter.as_object_mut() {
+        f.remove(FIELDS_KEY);
+        f.remove(SEARCH_KEY);
+        f.insert("#d".to_owned(), json!(ids));
+        f.insert("limit".to_owned(), json!(hits.len()));
+    }
+    let mut roots: HashMap<FileAddress, (Value, ListedRoot)> =
+        read(state, tenant, pubkey, vec![root_filter])
+            .await?
+            .into_iter()
+            .filter_map(|event| listed_root(&event).map(|l| (l.file.clone(), (event, l))))
+            .collect();
+    let picked: Vec<(Value, ListedRoot)> = hits
+        .iter()
+        .filter_map(|hit| roots.remove(&hit.file))
+        .take(limit)
+        .collect();
+    let (events, kept) = with_newest_changes(state, tenant, pubkey, picked).await?;
+
+    let by_file: HashMap<&FileAddress, &FileHit> = hits.iter().map(|h| (&h.file, h)).collect();
+    let in_text: Vec<FileAddress> = kept
+        .iter()
+        .filter(|file| {
+            by_file
+                .get(file)
+                .is_some_and(|h| h.fields.contains(&"text"))
+        })
+        .cloned()
+        .collect();
+    let around = state
+        .db
+        .search_files_around(community, &in_text, &words)
+        .await
+        .map_err(|e| internal_error(&format!("search: words around: {e}")))?;
+    let matches: Vec<Value> = kept
+        .iter()
+        .filter_map(|file| by_file.get(file))
+        .map(|hit| {
+            let mut found = json!({"fields": hit.fields});
+            if let Some(words) = around.get(&hit.file) {
+                found["around"] = json!(words);
+            }
+            json!({"a": hit.file.to_tag_value(), "match": found})
+        })
+        .collect();
+    Ok(Json(json!({"events": events, "matches": matches})))
 }
 
 #[cfg(test)]

@@ -742,6 +742,140 @@ async fn a_list_answers_newest_changes_as_a_plain_read() {
     );
 }
 
+/// Estiva: the list read with `search` (SPEC §6.13) answers the signed records
+/// and, beside them, a match per file in rank order, with the words around a
+/// text match; someone who cannot read the project's home finds nothing; a
+/// type that is not indexed is refused, not answered empty.
+/// Mutation: answer from the index without checking the reader's homes →
+/// RED (the peer finds the private project).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let folder = f.private.to_string();
+    let now = nostr::Timestamp::now().as_secs();
+    let root = signed(
+        &f.owner,
+        30850,
+        vec![
+            tag_of(&["d", &d]),
+            tag_of(&["name", "Atlas plan"]),
+            tag_of(&["h", &folder]),
+        ],
+        "",
+        now - 10,
+    );
+    f.publish(&root).await;
+    let a = format!("30850:{}:{d}", f.owner.public_key().to_hex());
+    let doc = json!({"type": "doc", "content": [{"type": "paragraph", "id": "p1",
+        "content": [{"type": "text", "text": "the rollout of zanzibarquux starts in May"}]}]})
+    .to_string();
+    let text = signed(
+        &f.owner,
+        1851,
+        vec![
+            tag_of(&["a", &a]),
+            tag_of(&["O", &d]),
+            tag_of(&["field", buzz_core::fields::TEXT_FIELD]),
+            tag_of(&["value", &doc]),
+            tag_of(&["h", &folder]),
+            tag_of(&["content-format", "estiva-blocks-1"]),
+            tag_of(&["prev", &root.id.to_hex()]),
+        ],
+        "",
+        now - 5,
+    );
+    f.publish(&text).await;
+    let search = |typed: &str| json!([{"fields": "newest", "kinds": [30850], "search": typed}]);
+
+    let (status, body) = f.request("/query", search("zanzib")).await;
+    assert!(status.is_success(), "{body}");
+    let ids: Vec<&str> = body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![root.id.to_hex().as_str()],
+        "the root, no text-only change"
+    );
+    let matches = body["matches"].as_array().unwrap();
+    assert_eq!(matches.len(), 1, "{body}");
+    assert_eq!(matches[0]["a"], a);
+    assert_eq!(matches[0]["match"]["fields"], json!(["text"]));
+    assert!(
+        matches[0]["match"]["around"]
+            .as_str()
+            .is_some_and(|w| w.contains("zanzibarquux")),
+        "{body}"
+    );
+
+    let (status, body) = f.request_as(&f.peer, "/query", search("zanzib")).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        body,
+        json!({"events": [], "matches": []}),
+        "outside the home"
+    );
+    let (_, body) = f.request_as(&f.peer, "/query", search("atlas")).await;
+    assert_eq!(
+        body,
+        json!({"events": [], "matches": []}),
+        "not by title either"
+    );
+
+    // A root filed by `buzz-channel` is stored workspace-wide, so a plain read
+    // returns it to the peer; its home is still the private Folder, and only
+    // the home check keeps the peer from finding it by its words.
+    let d2 = Uuid::new_v4().to_string();
+    let wide = signed(
+        &f.owner,
+        30850,
+        vec![
+            tag_of(&["d", &d2]),
+            tag_of(&["name", "Quokka budget"]),
+            tag_of(&["buzz-channel", &folder]),
+        ],
+        "",
+        now - 9,
+    );
+    f.publish(&wide).await;
+    let (_, body) = f
+        .request_as(&f.peer, "/query", json!([{"kinds": [30850], "#d": [d2]}]))
+        .await;
+    assert_eq!(body.as_array().map(Vec::len), Some(1), "readable: {body}");
+    let (_, body) = f.request_as(&f.peer, "/query", search("quokka")).await;
+    assert_eq!(
+        body,
+        json!({"events": [], "matches": []}),
+        "home unreadable"
+    );
+    let (_, body) = f.request("/query", search("quokka")).await;
+    assert_eq!(body["matches"].as_array().map(Vec::len), Some(1), "{body}");
+
+    let (status, body) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "search": "zanzib"}]),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string()
+            .contains("search: osnova.issue is not indexed"),
+        "{body}"
+    );
+    let (_, body) = f.request("/query", search("zqxj")).await;
+    assert_eq!(
+        body,
+        json!({"events": [], "matches": []}),
+        "a nonsense word"
+    );
+}
+
 fn tag_of(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|p| (*p).to_owned()).collect()
 }

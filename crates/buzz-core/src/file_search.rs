@@ -1,0 +1,378 @@
+//! Estiva: what search reads of a file's current fields (SPEC §6.13, §13.3).
+//! The relay keeps one row of words per file, rewritten from the file's
+//! current values whenever a write changes them, and never indexes a text's
+//! raw JSON: a block document's keys, ids and type names are never words.
+//! Nothing here touches storage, so the rules are tested alone.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-finds-a-file-by-the-words-of-its-current-fields.md
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-looks-in-the-base-and-every-field-an-added-app-marks-as-words.md
+
+use serde_json::Value;
+
+use crate::fields::{DELETED_FIELD, TEXT_FIELD};
+use crate::kind::KIND_LL_PROJECT;
+
+/// The SPEC §13.3 block document, the one labelled text format the relay reads.
+pub const BLOCKS_FORMAT: &str = "estiva-blocks-1";
+
+/// The types search finds by their words, each by its first-record kind. A
+/// type is listed in NIP-11 `file_search` once every file of it is indexed.
+pub const INDEXED_TYPES: [(u32, &str); 1] = [(KIND_LL_PROJECT, "osnova.project")];
+
+/// The fields a project's words come from (TYPES.md): its title, summary, key
+/// and text. Status, lead and archived are not words.
+pub const WORD_FIELDS: [&str; 4] = ["title", "summary", "key", TEXT_FIELD];
+
+/// Most UTF-8 bytes of a text that are indexed (SPEC §6.13 lets a relay read
+/// only the first 256 KiB). Postgres refuses a tsvector over 1 MiB, which
+/// would fail the write; a quarter of a megabyte of words stays well under it.
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+/// Most UTF-8 bytes indexed of a title, summary or key, so that the four
+/// fields together stay under the tsvector limit however long one is.
+pub const MAX_FIELD_BYTES: usize = 16 * 1024;
+
+/// Whether files of this first-record kind are indexed.
+pub fn is_indexed_kind(kind: u32) -> bool {
+    INDEXED_TYPES.iter().any(|(k, _)| *k == kind)
+}
+
+/// The type a first-record kind holds, for a refusal's words.
+pub fn type_of_kind(kind: u32) -> String {
+    match kind {
+        crate::kind::KIND_FILE => "osnova.topic".to_owned(),
+        crate::kind::KIND_DOCUMENT => "osnova.document".to_owned(),
+        KIND_LL_PROJECT => "osnova.project".to_owned(),
+        crate::kind::KIND_LL_ISSUE => "osnova.issue".to_owned(),
+        other => format!("kind {other}"),
+    }
+}
+
+/// Whether a change to `field` can change a file's words or whether it is
+/// found at all.
+pub fn changes_words(field: &str) -> bool {
+    field == DELETED_FIELD || WORD_FIELDS.contains(&field)
+}
+
+/// A file's current text and the format its writer named.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Text<'a> {
+    /// The value as written.
+    pub value: &'a str,
+    /// Its `content-format` tag, when it has one.
+    pub format: Option<&'a str>,
+}
+
+/// The words of one file, by field. Search ranks a hit by the best field that
+/// holds a typed word: title, then summary and key, then text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchWords {
+    /// The title.
+    pub title: String,
+    /// The summary.
+    pub summary: String,
+    /// The key.
+    pub key: String,
+    /// The words of the text, one block or line per line.
+    pub text: String,
+}
+
+/// What search reads of a file's current values.
+pub fn search_words(title: &str, summary: &str, key: &str, text: Text<'_>) -> SearchWords {
+    let words = match text.format {
+        Some(BLOCKS_FORMAT) => block_text(text.value),
+        // A text with no label is §13.2 marker text (§13.4).
+        None => marker_text(text.value),
+        // A format the relay does not read adds no words.
+        Some(_) => String::new(),
+    };
+    SearchWords {
+        title: cut(&plain(title), MAX_FIELD_BYTES),
+        summary: cut(&plain(summary), MAX_FIELD_BYTES),
+        key: cut(&plain(key), MAX_FIELD_BYTES),
+        text: cut(&plain(&words), MAX_TEXT_BYTES).trim_end().to_owned(),
+    }
+}
+
+/// A field as Postgres can store it: a NUL (`\u0000` in JSON) is no word, and
+/// Postgres text refuses it, which would fail the write.
+fn plain(field: &str) -> String {
+    field.replace('\0', "")
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// The words of a §13.3 block document: each text run's words, every
+/// attribute left out, and a run marked as a `reference` adding nothing (a
+/// mention is a `nostr:` URI, not words). A body that does not parse adds none.
+pub fn block_text(content: &str) -> String {
+    let Ok(doc) = serde_json::from_str::<Value>(content) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    collect(&doc, &mut text);
+    text
+}
+
+fn collect(node: &Value, out: &mut String) {
+    if out.len() > MAX_TEXT_BYTES {
+        return;
+    }
+    if node.get("type").and_then(Value::as_str) == Some("text") {
+        let reference = node
+            .get("marks")
+            .and_then(Value::as_array)
+            .is_some_and(|m| {
+                m.iter()
+                    .any(|m| m.get("type").and_then(Value::as_str) == Some("reference"))
+            });
+        if let (false, Some(words)) = (reference, node.get("text").and_then(Value::as_str)) {
+            out.push_str(words);
+        }
+        return;
+    }
+    let Some(children) = node.get("content").and_then(Value::as_array) else {
+        return;
+    };
+    for child in children {
+        collect(child, out);
+    }
+    // A block ends its line, so a word never runs into the next block's.
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+/// The words of §13.2 marker text: line prefixes, inline markers and fences
+/// taken out, a `[label](url)` link keeping only its label, and a `nostr:`
+/// mention adding nothing. A marker that §13.2 would draw literally stays.
+pub fn marker_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(MAX_TEXT_BYTES));
+    for line in text.lines() {
+        if out.len() > MAX_TEXT_BYTES {
+            break;
+        }
+        let line = line.trim_start();
+        if line.starts_with("```") {
+            // A fence's own line holds only its marker and a language name.
+            continue;
+        }
+        let line = strip_line_prefix(line);
+        inline_words(line, &mut out);
+        out.push('\n');
+    }
+    out
+}
+
+fn strip_line_prefix(line: &str) -> &str {
+    for prefix in ["## ", "# ", "> ", "- ", "• "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        if let Some(rest) = line[digits..].strip_prefix(". ") {
+            return rest;
+        }
+    }
+    line
+}
+
+/// Push a line's words: links reduced to their label, mentions dropped, and
+/// a marker run dropped where §13.2's two rules make it a marker.
+fn inline_words(line: &str, out: &mut String) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '[' {
+            if let Some((label, next)) = link_at(&chars, i) {
+                inline_words(&label, out);
+                i = next;
+                continue;
+            }
+        }
+        if starts_with_at(&chars, i, "nostr:") && (i == 0 || chars[i - 1].is_whitespace()) {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '*' || c == '`' || (c == '_' && chars.get(i + 1) == Some(&'_')) {
+            let run = chars[i..].iter().take_while(|&&x| x == c).count();
+            let before = i.checked_sub(1).map(|j| chars[j]);
+            let after = chars.get(i + run).copied();
+            let opens = after.is_some_and(|a| !a.is_whitespace())
+                && (c == '`' || before.is_none_or(|b| !b.is_alphanumeric()));
+            let closes = before.is_some_and(|b| !b.is_whitespace())
+                && (c == '`' || after.is_none_or(|a| !a.is_alphanumeric()));
+            if !(opens || closes) {
+                out.extend(&chars[i..i + run]);
+            }
+            i += run;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+}
+
+fn starts_with_at(chars: &[char], at: usize, word: &str) -> bool {
+    word.chars()
+        .enumerate()
+        .all(|(k, w)| chars.get(at + k) == Some(&w))
+}
+
+/// A `[label](url)` starting at `at`: its label and the index after it.
+fn link_at(chars: &[char], at: usize) -> Option<(String, usize)> {
+    let close = (at + 1..chars.len()).find(|&k| chars[k] == ']')?;
+    if chars.get(close + 1) != Some(&'(') {
+        return None;
+    }
+    let end = (close + 2..chars.len()).find(|&k| chars[k] == ')')?;
+    if chars[close + 2..end].iter().any(|c| c.is_whitespace()) || end == close + 2 {
+        return None;
+    }
+    Some((chars[at + 1..close].iter().collect(), end + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_block_document_gives_its_runs_and_nothing_else() {
+        let doc = json!({"type":"doc","content":[
+            {"type":"heading","id":"h1","attrs":{"level":1},"content":[{"type":"text","text":"Rollout"}]},
+            {"type":"paragraph","id":"p1","content":[
+                {"type":"text","text":"Ask "},
+                {"type":"text","text":"nostr:npub1zzz","marks":[{"type":"reference","attrs":{"uri":"nostr:npub1zzz"}}]},
+                {"type":"text","text":" about the ","marks":[{"type":"bold"}]},
+                {"type":"text","text":"docs","marks":[{"type":"link","attrs":{"href":"https://x.example/paragraph"}}]}]},
+            {"type":"codeBlock","id":"c1","attrs":{"language":"ts"},"content":[{"type":"text","text":"let x"}]},
+            {"type":"table","id":"t1","content":[{"type":"tableRow","content":[
+                {"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"cell"}]}]}]}]},
+            {"type":"attachment","id":"a1","attrs":{"url":"https://x.example/secret.pdf"}}]});
+        assert_eq!(
+            block_text(&doc.to_string()),
+            "Rollout\nAsk  about the docs\nlet x\ncell\n"
+        );
+    }
+
+    #[test]
+    fn a_labelled_body_that_does_not_parse_has_no_words() {
+        let words = |body| {
+            search_words(
+                "",
+                "",
+                "",
+                Text {
+                    value: body,
+                    format: Some(BLOCKS_FORMAT),
+                },
+            )
+            .text
+        };
+        assert_eq!(words("{\"type\":\"doc\",\"content\":[{\"type\""), "");
+        assert_eq!(words("plain words"), "");
+        assert_eq!(words("{\"type\":\"doc\"}"), "");
+    }
+
+    #[test]
+    fn marker_text_keeps_its_words_and_drops_markers_links_and_mentions() {
+        let text = "# Launch plan\n- **Bold** and *it* and __under__ and `code`s\n\
+                    > see [the docs](https://x.example/paragraph) now\n\
+                    1. ask nostr:npub1zzz today\n```ts\nlet x\n```\n2*3*4 snake_case";
+        assert_eq!(
+            marker_text(text),
+            "Launch plan\nBold and it and under and codes\nsee the docs now\n\
+             ask  today\nlet x\n2*3*4 snake_case\n"
+        );
+    }
+
+    #[test]
+    fn the_label_decides_how_the_text_is_read() {
+        let body = json!({"type":"doc","content":[{"type":"paragraph","id":"p","content":[{"type":"text","text":"zebra"}]}]}).to_string();
+        let labelled = search_words(
+            "Launch plan",
+            "Short",
+            "LP",
+            Text {
+                value: &body,
+                format: Some(BLOCKS_FORMAT),
+            },
+        );
+        assert_eq!(
+            labelled,
+            SearchWords {
+                title: "Launch plan".into(),
+                summary: "Short".into(),
+                key: "LP".into(),
+                text: "zebra".into(),
+            }
+        );
+        // No label: marker text, read for its words.
+        let unlabelled = search_words(
+            "",
+            "",
+            "",
+            Text {
+                value: "**zebra** crossing",
+                format: None,
+            },
+        );
+        assert_eq!(unlabelled.text, "zebra crossing");
+        // A format the relay does not read adds no words.
+        let other = search_words(
+            "",
+            "",
+            "",
+            Text {
+                value: "zebra",
+                format: Some("text/x-other"),
+            },
+        );
+        assert_eq!(other.text, "");
+    }
+
+    #[test]
+    fn a_nul_is_dropped_and_long_fields_are_cut_on_a_character_boundary() {
+        let words = search_words(
+            "a\0b",
+            &"é".repeat(MAX_FIELD_BYTES),
+            "",
+            Text {
+                value: &"é".repeat(MAX_TEXT_BYTES),
+                format: None,
+            },
+        );
+        assert_eq!(words.title, "ab");
+        assert_eq!(words.summary.len(), MAX_FIELD_BYTES);
+        assert_eq!(words.text.len(), MAX_TEXT_BYTES);
+        assert!(words.text.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn only_word_fields_and_deleted_change_the_words() {
+        for field in ["title", "summary", "key", "description", "deleted"] {
+            assert!(changes_words(field), "{field}");
+        }
+        for field in ["status", "lead", "archived", "member:ab"] {
+            assert!(!changes_words(field), "{field}");
+        }
+        assert!(is_indexed_kind(KIND_LL_PROJECT));
+        assert!(!is_indexed_kind(crate::kind::KIND_LL_ISSUE));
+        assert_eq!(type_of_kind(crate::kind::KIND_LL_ISSUE), "osnova.issue");
+    }
+}

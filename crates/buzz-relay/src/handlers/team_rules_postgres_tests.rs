@@ -12,7 +12,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
 use crate::handlers::group_state_postgres_tests::{
-    community, create_channel, group_state_tags, http_auth, state,
+    community, create_channel, create_team, group_state_tags, http_auth, start_listing, state,
 };
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
@@ -54,8 +54,42 @@ async fn team(label: &str) -> (Arc<AppState>, TenantContext, Keys, Keys, Uuid) {
     let state = state().await;
     let tenant = community(&state, label).await;
     let (owner, outsider) = (Keys::generate(), Keys::generate());
-    let team = create_channel(&state, &tenant, &owner, &[]).await;
+    let team = create_team(&state, &tenant, &owner, &[]).await;
     (state, tenant, owner, outsider, team)
+}
+
+/// An add goes into a team only: its own owner adding someone to a DM or to
+/// a group with no listing is refused, and the same add is accepted once the
+/// group holds its listing.
+/// Mutation: drop the team check in `validate_put_user` → the DM and the
+/// plain group take the add → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_add_goes_into_a_team_only() {
+    let state = state().await;
+    let tenant = community(&state, "team-only-add").await;
+    let owner = Keys::generate();
+    let person = Keys::generate().public_key().to_hex();
+    let (group, dm) = (
+        create_channel(&state, &tenant, &owner, &[]).await,
+        create_channel(&state, &tenant, &owner, &[]).await,
+    );
+    sqlx::query("UPDATE channels SET channel_type = 'dm' WHERE id = $1")
+        .bind(dm)
+        .execute(state.db.pool())
+        .await
+        .expect("retype as a DM");
+    let add = |channel: Uuid| {
+        let h = channel.to_string();
+        let owner = &owner;
+        let (state, tenant, person) = (&state, &tenant, &person);
+        async move { send(state, tenant, owner, 9000, &[&["h", &h], &["p", person]]).await }
+    };
+
+    refused(&add(dm).await, "not a team");
+    refused(&add(group).await, "not a team");
+    start_listing(&state, &tenant, &owner, group).await;
+    accepted(&add(group).await);
 }
 
 /// QA-2 cannot set QA-1's level on a topic or on a team's chat, and QA-1 sets

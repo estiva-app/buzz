@@ -1529,8 +1529,8 @@ async fn folder_command_touches_roles(
 ) -> anyhow::Result<bool> {
     let op = extract_tag_value(event, "op").unwrap_or_default();
     let named = folder_entries(event);
-    let current = load_folder_state(tenant, state, channel_id)
-        .await
+    let current = read_folder_state(tenant, state, channel_id)
+        .await?
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
@@ -1619,7 +1619,7 @@ async fn apply_folder_command(
     named: &[FolderEntry],
 ) -> anyhow::Result<()> {
     // One read of the existing state, used for both the contents and the name.
-    let existing = load_folder_state(tenant, state, channel_id).await;
+    let existing = read_folder_state(tenant, state, channel_id).await?;
     let current: Vec<FolderEntry> = existing
         .as_ref()
         .map(folder_contents_of)
@@ -1701,12 +1701,26 @@ pub(crate) async fn load_folder_state(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> Option<buzz_core::StoredEvent> {
-    state
-        .db
-        .query_events(&folder_state_query(tenant, channel_id))
+    read_folder_state(tenant, state, channel_id)
         .await
         .ok()
-        .and_then(|events| events.into_iter().next())
+        .flatten()
+}
+
+/// The `30890` this relay holds for a Folder. Unlike [`load_folder_state`],
+/// a failed read is an error, never "none": a rule that reads the listing
+/// must not decide on an empty one it never read.
+async fn read_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
+    Ok(state
+        .db
+        .query_events(&folder_state_query(tenant, channel_id))
+        .await?
+        .into_iter()
+        .next())
 }
 
 /// Whether this relay holds a `30890` for the Folder. Unlike
@@ -1716,11 +1730,9 @@ pub(crate) async fn holds_folder_state(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<bool> {
-    Ok(!state
-        .db
-        .query_events(&folder_state_query(tenant, channel_id))
+    Ok(read_folder_state(tenant, state, channel_id)
         .await?
-        .is_empty())
+        .is_some())
 }
 
 /// The relay-signed `kind:30890` listing of `channel_id`, if any.
@@ -2172,6 +2184,20 @@ pub(crate) async fn validate_put_user(
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if channel.archived_at.is_some() {
         anyhow::bail!("channel is archived");
+    }
+    // Estiva: an add goes into a team only — a stream or forum holding its
+    // relay-signed listing (SPEC §3.3) — never a DM or another group, so an
+    // app allowed to add people to a team cannot add them anywhere else.
+    // Decided by Miky, 2026-11-02 (TEA-3).
+    use buzz_core::channel::ChannelType;
+    let is_team = (channel.channel_type == ChannelType::Stream.as_str()
+        || channel.channel_type == ChannelType::Forum.as_str())
+        && holds_folder_state(tenant, state, channel_id).await?;
+    if !is_team {
+        anyhow::bail!(
+            "only a team takes an add: this {} is not a team",
+            channel.channel_type
+        );
     }
     let targets = put_user_targets(event)?;
 

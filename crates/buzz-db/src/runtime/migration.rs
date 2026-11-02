@@ -1431,6 +1431,13 @@ mod postgres_tests {
             desired_schema.as_str(),
         ] {
             assert_eq!(project_branch(synced), project_branch(project_fts));
+            // CASE takes the first match: behind the generic object branch,
+            // a project would be indexed by `title` alone.
+            let project = synced.find("WHEN kind = 30850 THEN").expect("30850 branch");
+            let object = synced
+                .find("WHEN kind BETWEEN 30000 AND 39999")
+                .expect("object branch");
+            assert!(project < object, "30850 branch ahead of the object branch");
         }
 
         // pgschema intentionally reconciles DDL, not seed DML or table storage

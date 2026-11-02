@@ -100,31 +100,24 @@ writer of a fenced table already goes through admission. The remaining
 fence-retirement work drops the fence triggers and functions, and MUST also
 update ARCHITECTURE.md § *Dual enforcement*.
 
-**Today this blocks new tenant-owned tables.** Startup and deletion validation
+**A new tenant-owned table needs no fence.** Startup and deletion validation
 no longer require a fence on any table; they pass with every universal fence
 object dropped (`migration_schema_fence_objects_are_optional_for_serving_and_deletion`
-in `crates/buzz-db/src/store/deletion.rs`). Two things still matter:
-
-- Deletion's catalog check is an exact set. A `community_id` table missing from
-  `EXPECTED_SCOPED_TABLES`, fenced or not, fails it
-  (`community deletion catalog drift (missing=…, unknown=…)`), and deletion
-  fails closed for every community, not only the new table's. Listing the
-  table is enough to pass.
-- Desired-state bootstraps run `schema/community_write_fence.sql`, which
-  attaches a fence trigger to every `community_id` table not excluded by
-  `community_write_fence_excluded_table`. A fresh desired-state database would
-  put a trigger on the new table and a migrated one would not, so the two
-  schema paths would diverge.
-
-So before a feature can add a tenant-owned `community_id` table, the
-desired-state bootstrap must stop attaching fence triggers. That change belongs
-to the fence-retirement work. Land it before the feature, or as the feature's
-first PR. Do not work around it with a trigger, or with an entry in
-`community_write_fence_excluded_table` for a table the community owns.
+in `crates/buzz-db/src/store/deletion.rs`). The desired-state bootstrap
+attaches a fence only through each fenced table's own
+`schema/triggers/<table>.sql` call, as the migrations did; there is no
+catch-all loop, so a new table gets no trigger on either schema path
+(`desired_state_attaches_fences_only_by_name` in
+`crates/buzz-db/src/runtime/migration.rs`). Deletion's catalog check is still
+an exact set: a `community_id` table missing from `EXPECTED_SCOPED_TABLES`,
+fenced or not, fails it (`community deletion catalog drift (missing=…,
+unknown=…)`), and deletion fails closed for every community, not only the new
+table's. Listing the table is enough to pass. Do not add a trigger, or an entry
+in `community_write_fence_excluded_table` for a table the community owns.
 
 #### Checklist: adding a tenant-owned `community_id` table
 
-After the desired-state change above has landed, all in the same PR:
+All in the same PR:
 
 - [ ] Every writer of the table goes through community admission
       (`begin_community_write_transaction` or another constructor that returns

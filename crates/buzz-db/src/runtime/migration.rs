@@ -1918,6 +1918,27 @@ mod postgres_tests {
         assert!(tables > 0, "schema/tables/public declares no tables");
     }
 
+    /// A desired-state database fences exactly the tables a migration fenced:
+    /// each by its own `triggers/<table>.sql` call. A catch-all loop would put
+    /// a trigger on every new tenant-owned table, which no migration adds, so
+    /// the two schema paths would diverge (docs/database.md).
+    #[test]
+    fn desired_state_attaches_fences_only_by_name() {
+        let schema = normalize_sql(&crate::test_support::desired_state_schema_sql());
+        let definition = "create function attach_community_write_fence(";
+        assert_eq!(schema.matches(definition).count(), 1);
+        let calls = schema.replace(definition, "");
+        for (position, _) in calls.match_indices("attach_community_write_fence(") {
+            let argument = &calls[position + "attach_community_write_fence(".len()..];
+            assert!(
+                argument.starts_with('\''),
+                "desired-state schema attaches a fence without naming its table: {:.80}",
+                &calls[position..]
+            );
+        }
+        assert!(calls.contains("attach_community_write_fence('events')"));
+    }
+
     #[test]
     fn push_match_trigger_is_narrowed_to_message_kinds_additively() {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();

@@ -315,6 +315,15 @@ pub struct Config {
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
     pub files_fence: buzz_core::fields::FilesFence,
 
+    /// Estiva: the Folder to mark as the deployment workspace's Company Folder
+    /// (SPEC §3.4) when that workspace predates the mark. Read once at
+    /// startup; marks it only while no Folder is marked, so the mark never
+    /// moves, and a different id is logged and ignored.
+    ///
+    /// Default: unset. Set via `BUZZ_COMPANY_FOLDER=<folder id>`.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-workspace-has-one-company-folder-the-relay-marks-and-keeps.md
+    pub company_folder: Option<uuid::Uuid>,
+
     /// Relay-owned KLIPY integration. Unset means GIF search is not advertised
     /// and its proxy routes return 404.
     pub klipy: Option<KlipyConfig>,
@@ -909,6 +918,14 @@ impl Config {
         let files_fence = buzz_core::fields::FilesFence::parse(
             &std::env::var("BUZZ_FILES_FENCE").unwrap_or_default(),
         );
+
+        let company_folder = match std::env::var("BUZZ_COMPANY_FOLDER") {
+            Ok(value) if !value.trim().is_empty() => Some(
+                uuid::Uuid::parse_str(value.trim())
+                    .map_err(|e| ConfigError::InvalidValue(format!("BUZZ_COMPANY_FOLDER: {e}")))?,
+            ),
+            _ => None,
+        };
 
         let klipy = std::env::var("BUZZ_KLIPY_API_KEY")
             .ok()
@@ -1537,6 +1554,7 @@ impl Config {
             operator_listener_delivery_urls,
             allow_nip_oa_auth,
             files_fence,
+            company_folder,
             klipy,
             media,
             media_max_concurrent_uploads,

@@ -9,11 +9,32 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT};
+use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_NAMED_FILE};
 
 /// First-record kinds whose fields a `kind:1851` changes: a Peek topic, a Leaf
-/// document, a project and an issue. `30852` stays refused for now.
-pub const FILE_KINDS: [u32; 4] = [KIND_FILE, KIND_DOCUMENT, KIND_LL_PROJECT, KIND_LL_ISSUE];
+/// document, a project, an issue, and every other type's named first record.
+pub const FILE_KINDS: [u32; 5] = [
+    KIND_FILE,
+    KIND_DOCUMENT,
+    KIND_LL_PROJECT,
+    KIND_LL_ISSUE,
+    KIND_NAMED_FILE,
+];
+
+/// The kinds every change to which, but a `member:<P>`, names the change it
+/// follows once fenced (§6.2): a project, and a named first record.
+fn requires_prev(kind: u32) -> bool {
+    kind == KIND_LL_PROJECT || kind == KIND_NAMED_FILE
+}
+
+/// The types that keep their own first-record kinds (§6.1); a `30852` never
+/// names one.
+pub const BASE_TYPES: [&str; 4] = [
+    "osnova.project",
+    "osnova.issue",
+    "osnova.document",
+    "osnova.topic",
+];
 
 /// The field that holds a file's text. A list never returns a change that sets
 /// only this field (§6.13).
@@ -423,27 +444,84 @@ impl FilesFence {
     pub fn is_on(&self) -> bool {
         *self != Self::Off
     }
+
+    /// Whether a file of `kind` filed in `folder` is fenced. A named first
+    /// record always is: the kind has no older events (§6.1).
+    pub fn covers_file(&self, kind: u32, folder: Option<&str>) -> bool {
+        kind == KIND_NAMED_FILE || self.covers(folder)
+    }
 }
 
 /// The fence's refusals of a change to a fenced file (§6.13): one filed in
-/// another Folder, and on a project one with no `prev` on a field other than
-/// `member:<P>`. `root` is `None` when the first record is not stored.
+/// another Folder, and on a project or a named first record one with no `prev`
+/// on a field other than `member:<P>`. `root` is `None` when the first record
+/// is not stored.
 pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
+    let noun = if change.file.kind == KIND_LL_PROJECT {
+        "project"
+    } else {
+        "file"
+    };
     let Some(root) = root else {
-        return (change.file.kind == KIND_LL_PROJECT)
-            .then(|| invalid("the project's first record is not on this relay"));
+        return requires_prev(change.file.kind)
+            .then(|| invalid(&format!("the {noun}'s first record is not on this relay")));
     };
     if root.folder.is_some() && change.folder != root.folder {
         return Some(invalid("a change is filed in its file's Folder"));
     }
-    if change.file.kind == KIND_LL_PROJECT
+    if requires_prev(change.file.kind)
         && change
             .fields
             .iter()
             .any(|f| f.prev.is_none() && !is_member_field(&f.name))
     {
+        return Some(invalid(&format!(
+            "a {noun} change names the change it follows in prev"
+        )));
+    }
+    None
+}
+
+/// Why a named first record (`kind:30852`, §6.1) is refused, from its tags and
+/// content: `d` not a lowercase UUID, no `k` or two, a `k` naming a base type,
+/// no `h`, a `buzz-channel`, or any content.
+pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String> {
+    let values = |name: &str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+            .map(|t| t.get(1).map(String::as_str).unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    let d = values("d");
+    let lowercase_uuid =
+        |d: &str| uuid::Uuid::parse_str(d).is_ok_and(|u| u.hyphenated().to_string() == d);
+    if d.len() != 1 || !lowercase_uuid(d[0]) {
+        return Some(invalid("a named first record's d is a lowercase UUID"));
+    }
+    match values("k").as_slice() {
+        [k] if !k.is_empty() && !BASE_TYPES.contains(k) => {}
+        [k] if BASE_TYPES.contains(k) => {
+            return Some(invalid(
+                "a base type is written on its own kind, not as a named first record",
+            ))
+        }
+        _ => {
+            return Some(invalid(
+                "a named first record names its type in exactly one k",
+            ))
+        }
+    }
+    if values("h").iter().all(|h| h.is_empty()) {
+        return Some(invalid("a named first record names its Folder in h"));
+    }
+    if !values("buzz-channel").is_empty() {
         return Some(invalid(
-            "a project change names the change it follows in prev",
+            "a named first record names its Folder in h, never buzz-channel",
+        ));
+    }
+    if !content.is_empty() {
+        return Some(invalid(
+            "a named first record's content is empty; its text is the description field",
         ));
     }
     None
@@ -679,5 +757,87 @@ mod tests {
         assert!(fence_refusal(&elsewhere, Some(&r))
             .unwrap()
             .contains("Folder"));
+    }
+
+    /// A named first record is fenced with the fence off (§6.1): a change to it
+    /// but a `member:<P>` names its `prev`, and one to an absent one is refused.
+    #[test]
+    fn a_named_first_record_is_fenced_from_the_start() {
+        assert!(FilesFence::Off.covers_file(KIND_NAMED_FILE, None));
+        assert!(!FilesFence::Off.covers_file(KIND_LL_ISSUE, Some(FOLDER)));
+        let named = |field: &str, prev: Option<String>| {
+            let mut change = one(2, 200, field, prev);
+            change.file.kind = KIND_NAMED_FILE;
+            change
+        };
+        let r = root();
+        assert!(fence_refusal(&named("title", None), Some(&r))
+            .unwrap()
+            .contains("a file change names the change it follows in prev"));
+        assert_eq!(fence_refusal(&named("member:ab", None), Some(&r)), None);
+        assert_eq!(fence_refusal(&named("title", Some(id(1))), Some(&r)), None);
+        assert!(fence_refusal(&named("title", Some(id(1))), None)
+            .unwrap()
+            .contains("first record is not on this relay"));
+        // An issue is fenced only by the switch, and needs no prev.
+        let mut issue = one(2, 200, "title", None);
+        issue.file.kind = KIND_LL_ISSUE;
+        assert_eq!(fence_refusal(&issue, None), None);
+        assert_eq!(fence_refusal(&issue, Some(&r)), None);
+    }
+
+    #[test]
+    fn a_named_first_record_has_its_shape() {
+        let d = "a78e60b1-0000-4000-8000-000000000001";
+        let ok: &[&[&str]] = &[&["d", d], &["k", "acme.invoice"], &["h", FOLDER]];
+        assert_eq!(named_file_refusal(&tags(ok), ""), None);
+        let upper = d.to_uppercase();
+        let cases: Vec<(Vec<Vec<String>>, &str, &str)> = vec![
+            (tags(&[&["d", d], &["h", FOLDER]]), "", "exactly one k"),
+            (
+                tags(&[&["d", d], &["k", "a.b"], &["k", "c.d"], &["h", FOLDER]]),
+                "",
+                "exactly one k",
+            ),
+            (
+                tags(&[&["d", d], &["k", ""], &["h", FOLDER]]),
+                "",
+                "exactly one k",
+            ),
+            (
+                tags(&[&["d", d], &["k", "osnova.project"], &["h", FOLDER]]),
+                "",
+                "its own kind",
+            ),
+            (tags(&[&["d", d], &["k", "acme.invoice"]]), "", "in h"),
+            (
+                tags(&[
+                    &["d", d],
+                    &["k", "acme.invoice"],
+                    &["h", FOLDER],
+                    &["buzz-channel", FOLDER],
+                ]),
+                "",
+                "never buzz-channel",
+            ),
+            (
+                tags(&[&["d", &upper], &["k", "acme.invoice"], &["h", FOLDER]]),
+                "",
+                "lowercase UUID",
+            ),
+            (
+                tags(&[&["d", "invoice-1"], &["k", "acme.invoice"], &["h", FOLDER]]),
+                "",
+                "lowercase UUID",
+            ),
+            (tags(ok), "text", "content is empty"),
+        ];
+        for (t, content, want) in cases {
+            let got = named_file_refusal(&t, content);
+            assert!(
+                got.as_deref().is_some_and(|r| r.contains(want)),
+                "{t:?}: {got:?}"
+            );
+        }
     }
 }

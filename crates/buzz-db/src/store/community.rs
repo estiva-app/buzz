@@ -666,6 +666,12 @@ impl Db {
                 nip_fi_issuers,
             )
             .await?;
+            // Every workspace has its Company Folder from the start (SPEC
+            // §3.4), owned by the workspace's owner. The relay signs its state
+            // after this commits.
+            let owner_bytes = hex::decode(&owner_pubkey)
+                .map_err(|e| DbError::InvalidData(format!("owner pubkey: {e}")))?;
+            crate::company_folder::insert_company_folder(&mut tx, id, &owner_bytes).await?;
             let tx =
                 crate::AdmittedTx::admit(tx, &self.deletion_store(), CommunityId::from_uuid(id))
                     .await?;

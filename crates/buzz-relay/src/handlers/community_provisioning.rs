@@ -312,6 +312,12 @@ pub async fn provision_community(
             nip_fi_issuers,
         );
         fan_out_membership_snapshot(state, record.id, &record.host, write.snapshot).await;
+        let tenant = TenantContext::resolved(record.id, record.host.clone());
+        if let Err(e) =
+            crate::handlers::company_folder::announce_new_company_folder(state, &tenant).await
+        {
+            tracing::error!(community = %record.id, error = %e, "Company Folder state not signed");
+        }
         return Ok(ProvisionCommunityResponse {
             community_id: record.id.to_string(),
             host: record.host,

@@ -1200,6 +1200,19 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         });
     }
 
+    // Estiva: mark the operator-named Company Folder of a workspace that
+    // predates the mark (SPEC §3.4). Never moves a mark already set.
+    if let Some(folder) = state.config.company_folder {
+        let company_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            buzz_relay::handlers::company_folder::mark_configured_company_folder(
+                &company_state,
+                folder,
+            )
+            .await;
+        });
+    }
+
     // Wire the action sink — must happen after AppState (which creates
     // sub_registry, conn_manager) and before the cron loop starts.
     let action_sink = Arc::new(buzz_relay::workflow_sink::RelayActionSink::new(&state));

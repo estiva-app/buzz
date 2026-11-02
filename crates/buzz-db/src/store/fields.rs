@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 use buzz_core::fields::{self, Change, FileAddress, FilesFence, Root};
-use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_PROJECT};
+use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_PROJECT, KIND_NAMED_FILE};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -190,22 +190,23 @@ fn refusal(
     stored: &[Change],
     fence: &FilesFence,
 ) -> Option<String> {
+    let kind = change.file.kind;
     let Some(stored_root) = root else {
         return fence
-            .covers(change.folder.as_deref())
+            .covers_file(kind, change.folder.as_deref())
             .then(|| fields::fence_refusal(change, None))
             .flatten();
     };
     let Some(root) = Some(stored_root).filter(|root| fields::folds_into(change, root)) else {
-        let fenced =
-            fence.covers(change.folder.as_deref()) || fence.covers(stored_root.folder.as_deref());
+        let fenced = fence.covers_file(kind, change.folder.as_deref())
+            || fence.covers_file(kind, stored_root.folder.as_deref());
         return fenced.then(|| {
             fields::fence_refusal(change, None).unwrap_or_else(|| {
                 "invalid: the file's first record is not on this relay".to_owned()
             })
         });
     };
-    if fence.covers(root.folder.as_deref()) {
+    if fence.covers_file(kind, root.folder.as_deref()) {
         if let Some(refusal) = fields::fence_refusal(change, Some(root)) {
             return Some(refusal);
         }
@@ -395,23 +396,25 @@ impl Db {
         Ok(row.map(|(tags,)| Root::folder_of(&tags_of(tags))))
     }
 
-    /// The Folders of the projects a deletion names: by `a` (a project's
-    /// address), and by `e` (a project's first record, or a change whose `a`
-    /// names a project). The fence refuses a `kind:5` naming one (§6.13).
-    pub async fn project_folders_named(
+    /// The kind and Folder of each project or named first record a deletion
+    /// names: by `a` (its address), and by `e` (its first record, or a change
+    /// whose `a` names one). The fence refuses a `kind:5` naming one (§6.13);
+    /// a named first record is always fenced.
+    pub async fn ordered_file_folders_named(
         &self,
         community: CommunityId,
         event_ids: &[Vec<u8>],
         addresses: &[FileAddress],
-    ) -> Result<Vec<Option<String>>> {
+    ) -> Result<Vec<(u32, Option<String>)>> {
+        const ORDERED: [u32; 2] = [KIND_LL_PROJECT, KIND_NAMED_FILE];
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        let mut projects: Vec<FileAddress> = addresses
+        let mut files: Vec<FileAddress> = addresses
             .iter()
-            .filter(|a| a.kind == KIND_LL_PROJECT)
+            .filter(|a| ORDERED.contains(&a.kind))
             .cloned()
             .collect();
         let mut folders = Vec::new();
@@ -423,24 +426,32 @@ impl Db {
                 )))
                 .bind(community.as_uuid())
                 .bind(event_ids)
-                .bind([KIND_LL_PROJECT as i32, KIND_LL_CHANGE as i32].as_slice())
+                .bind(
+                    [
+                        KIND_LL_PROJECT as i32,
+                        KIND_NAMED_FILE as i32,
+                        KIND_LL_CHANGE as i32,
+                    ]
+                    .as_slice(),
+                )
                 .fetch_all(&mut *conn)
                 .await?;
             for (kind, root_tags, light) in rows {
-                if kind == KIND_LL_PROJECT as i32 {
-                    folders.push(Root::folder_of(&tags_of(root_tags)));
+                let kind = kind as u32;
+                if ORDERED.contains(&kind) {
+                    folders.push((kind, Root::folder_of(&tags_of(root_tags))));
                 } else if let Some(file) = tags_of(light)
                     .iter()
                     .find(|t| t.first().is_some_and(|n| n == "a"))
                     .and_then(|t| t.get(1))
                     .and_then(|a| fields::parse_file_address(a))
-                    .filter(|f| f.kind == KIND_LL_PROJECT)
+                    .filter(|f| ORDERED.contains(&f.kind))
                 {
-                    projects.push(file);
+                    files.push(file);
                 }
             }
         }
-        for file in projects {
+        for file in files {
             let Ok(pubkey) = hex::decode(&file.pubkey) else {
                 continue;
             };
@@ -450,13 +461,16 @@ impl Db {
                  ORDER BY created_at DESC, id ASC LIMIT 1"
             )))
             .bind(community.as_uuid())
-            .bind(KIND_LL_PROJECT as i32)
+            .bind(file.kind as i32)
             .bind(pubkey)
             .bind(&file.d)
             .fetch_optional(&mut *conn)
             .await?;
-            if let Some((tags,)) = row {
-                folders.push(Root::folder_of(&tags_of(tags)));
+            match row {
+                Some((tags,)) => folders.push((file.kind, Root::folder_of(&tags_of(tags)))),
+                // A named first record is fenced wherever it is, stored or not.
+                None if file.kind == KIND_NAMED_FILE => folders.push((file.kind, None)),
+                None => {}
             }
         }
         Ok(folders)

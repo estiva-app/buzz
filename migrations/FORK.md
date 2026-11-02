@@ -1,6 +1,6 @@
 # Estiva fork migrations
 
-`estiva-app/buzz` (`nfb-demo-kinds`) carries three migrations of its own on top
+`estiva-app/buzz` (`nfb-demo-kinds`) carries four migrations of its own on top
 of upstream `block/buzz`:
 
 | Version | File | What it does |
@@ -8,6 +8,7 @@ of upstream `block/buzz`:
 | 1001 | `1001_comment_fts.sql` | NIP-22 kind:1111 comments are searchable (buzz#18) |
 | 1002 | `1002_object_title_fts.sql` | Objects are searchable by title, an issue also by ref (buzz#25) |
 | 1003 | `1003_project_name_fts.sql` | A project is searchable by its root `name` as well as `title` |
+| 1004 | `1004_company_folder.sql` | `channels.company`: the workspace's Company Folder, one per community (SPEC §3.4) |
 
 ## Why 1001 and 1002
 
@@ -48,7 +49,7 @@ database dump taken before it.
 
 ## Next fork migration
 
-Number it 1004 (buzz#39's unmerged `1003_artifact_head_search.sql` renumbers
+Number it 1005 (buzz#39's unmerged `1003_artifact_head_search.sql` renumbers
 too). Never edit an applied one, even its comments: sqlx checksums the file,
 and an image whose 1002 differs from the recorded one refuses to start. Keep `schema/tables/public/*.sql`,
 `scripts/maintenance/nip_rs_search_allowlist.sql` (for search changes) and the

@@ -772,9 +772,14 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // Upstream's 1..=73, then the Estiva fork's 1001, 1002 and 1003 (see
+        // Upstream's 1..=73, then the Estiva fork's 1001..=1004 (see
         // migrations/FORK.md), which sort last.
-        assert_eq!(migrations.len(), 76);
+        assert_eq!(migrations.len(), 77);
+        assert_eq!(migrations[76].version, 1004);
+        assert!(migrations[76]
+            .sql
+            .as_str()
+            .contains("ADD COLUMN company BOOLEAN NOT NULL DEFAULT FALSE"));
         assert_eq!(migrations[75].version, 1003);
         assert_eq!(migrations[74].version, 1002);
         assert_eq!(migrations[73].version, 1001);

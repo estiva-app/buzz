@@ -85,6 +85,9 @@ mod artifact_query;
 /// Estiva: a file's fields, each kept in order.
 pub mod fields;
 
+/// Estiva: the workspace's Company Folder.
+pub mod company_folder;
+
 #[cfg(test)]
 mod fields_postgres_tests;
 

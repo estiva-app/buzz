@@ -112,6 +112,14 @@ pub const KIND_LL_PROJECT: u32 = 30850;
 /// the issue is and where it lives. Status and assignee are deliberately absent;
 /// they are folded from `1851` changes at read time.
 pub const KIND_LL_ISSUE: u32 = 30851;
+/// Estiva: named first record — the first record of every type that is not one
+/// of Osnova's four base types (30840, 30842, 30850, 30851), SPEC §6.1. `d` a
+/// lowercase UUID, exactly one `k` naming the type, `h` the Folder (never
+/// `buzz-channel`), one `["set", <field>, <value>]` per first value, empty
+/// `content`. Written once and kept in order from its first event: every change
+/// to it but a `member:<P>` names the change it follows. Parameterized
+/// replaceable.
+pub const KIND_NAMED_FILE: u32 = 30852;
 /// Linear-lite: Change — a regular, append-only event setting one field on one
 /// object. `a` addresses the object, `field`/`value` carry the assignment.
 ///
@@ -908,6 +916,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_HANDLER_RECOMMENDATION,
     KIND_LL_PROJECT,
     KIND_LL_ISSUE,
+    KIND_NAMED_FILE,
     KIND_LL_CHANGE,
     KIND_FOLDER_COMMAND,
     KIND_FOLDER_STATE,

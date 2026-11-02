@@ -51,7 +51,7 @@ fn validate(filters: &[Value]) -> Result<(), QueryError> {
                 })
         });
         if !file_kinds {
-            return refuse("fields: kinds must be file kinds (30840, 30842, 30850, 30851)");
+            return refuse("fields: kinds must be file kinds (30840, 30842, 30850, 30851, 30852)");
         }
     }
     Ok(())

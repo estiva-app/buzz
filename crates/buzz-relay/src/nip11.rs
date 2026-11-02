@@ -45,6 +45,10 @@ pub struct RelayInfo {
     /// words (SPEC §6.13), present once every file of them is indexed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_search: Option<serde_json::Value>,
+    /// Estiva: `/query` answers the list read (`"fields": "newest"`) and opens
+    /// a file with its current text (SPEC §6.13), whether or not any type is
+    /// kept in order.
+    pub file_list: serde_json::Value,
     /// Relay operator's public key (hex), if published.
     pub pubkey: Option<String>,
     /// Contact address for the relay operator.
@@ -307,6 +311,7 @@ impl RelayInfo {
                 })
             },
             file_search: None,
+            file_list: crate::api::bridge::file_list_descriptor(),
             pubkey: None,
             contact: None,
             supported_nips,
@@ -568,6 +573,13 @@ mod tests {
             serde_json::to_value(super::nip11_document(state, "relay.example").await).unwrap()
         };
         assert!(doc(&state).await.get("file_search").is_none());
+        // The list read is advertised on its own key from the start, apart
+        // from `files`, the switch, which this relay does not advertise.
+        assert_eq!(
+            doc(&state).await["file_list"],
+            serde_json::json!({"newest": true, "text": true})
+        );
+        assert!(doc(&state).await.get("files").is_none());
         state.file_search_ready.store(true, Ordering::Release);
         assert_eq!(
             doc(&state).await["file_search"],

@@ -164,6 +164,56 @@ fn invalid(status: &ChangeWriteStatus, needle: &str) -> bool {
     matches!(status, ChangeWriteStatus::Refused(r) if r.starts_with("invalid:") && r.contains(needle))
 }
 
+/// A file with no home folds changes from every Folder, so a stale `prev`
+/// is refused without naming the current change, which may sit in a Folder
+/// the signer cannot read (SPEC §6.2). Mutation: drop the `None` arm in
+/// `refusal` → RED (the id is named).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_file_with_no_home_names_no_current_change() {
+    let f = Fixture::new().await;
+    let off = FilesFence::Off;
+    let d = Uuid::new_v4().to_string();
+    let root = Fixture::sign(
+        &f.qa1,
+        30850,
+        T0,
+        vec![
+            vec!["d".into(), d.clone()],
+            vec!["title".into(), "P".into()],
+        ],
+    );
+    let result =
+        f.db.replace_parameterized_event_with_status(f.community, &root, &d, None)
+            .await
+            .unwrap();
+    assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
+    let elsewhere = Uuid::new_v4().to_string();
+    let first = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 1,
+        &elsewhere,
+        &[("title", "A", Some(&root))],
+    );
+    assert_eq!(f.write(&first, &off).await, ChangeWriteStatus::Inserted);
+    let stale = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 2,
+        FOLDER,
+        &[("title", "B", Some(&root))],
+    );
+    let refused = f.write(&stale, &off).await;
+    assert_eq!(
+        refused,
+        ChangeWriteStatus::Refused("conflict: title".into()),
+        "names no change"
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_change_must_follow_its_fields_current_change() {

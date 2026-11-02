@@ -1,9 +1,11 @@
 //! Estiva: `/query` with `"fields": "newest"` (SPEC §6.13). A list of files
 //! answers each first record a filter picks and, for each field, its current
-//! change, never one that sets only the text. Every event is whole and signed:
-//! both reads re-enter `/query` itself, so each passes the read rules a `REQ`
-//! for it would pass.
+//! change, never one that sets only the text. Opening a file, `"text": true`
+//! beside `#d`, adds the text's current change for a reader of its home. Every
+//! event is whole and signed: both reads re-enter `/query` itself, so each
+//! passes the read rules a `REQ` for it would pass.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/opening-a-file-reads-its-current-text-not-its-history.md
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -36,12 +38,31 @@ pub(super) fn requested(filters: &[Value]) -> bool {
     filters.iter().any(|f| f.get(FIELDS_KEY).is_some())
 }
 
-/// Every filter must say `"fields": "newest"` and pick only file kinds.
+const TEXT_KEY: &str = "text";
+
+/// Every filter must say `"fields": "newest"` and pick only file kinds;
+/// `"text": true` comes only with `#d`, and never with `search`.
 fn validate(filters: &[Value]) -> Result<(), QueryError> {
     let refuse = |msg| Err(api_error(StatusCode::BAD_REQUEST, msg));
     for filter in filters {
         if filter.get(FIELDS_KEY) != Some(&json!("newest")) {
             return refuse("fields: every filter must ask for \"fields\": \"newest\"");
+        }
+        match filter.get(TEXT_KEY) {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                let named = filter
+                    .get("#d")
+                    .and_then(Value::as_array)
+                    .is_some_and(|d| !d.is_empty());
+                if !named {
+                    return refuse("text: only with #d; a list never carries text");
+                }
+                if filter.get(SEARCH_KEY).is_some() {
+                    return refuse("text: not with search");
+                }
+            }
+            Some(_) => return refuse("text: must be true or false"),
         }
         let kinds = filter.get("kinds").and_then(Value::as_array);
         let file_kinds = kinds.is_some_and(|kinds| {
@@ -133,12 +154,20 @@ async fn answer(
     if let Some(search) = search_request(raw_filters)? {
         return search_answer(state, tenant, pubkey, search).await;
     }
+    // The files whose text is asked for: those a filter with `"text": true`
+    // names by `#d`.
+    let text_for: HashSet<String> = raw_filters
+        .iter()
+        .filter(|f| f.get(TEXT_KEY) == Some(&Value::Bool(true)))
+        .flat_map(|f| strings_of(f, "#d").unwrap_or_default())
+        .collect();
     let root_filters: Vec<Value> = raw_filters
         .iter()
         .map(|f| {
             let mut f = f.clone();
             if let Some(f) = f.as_object_mut() {
                 f.remove(FIELDS_KEY);
+                f.remove(TEXT_KEY);
             }
             f
         })
@@ -148,25 +177,71 @@ async fn answer(
         .into_iter()
         .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))
         .collect();
-    let (events, _) = with_newest_changes(state, tenant, pubkey, listed).await?;
+    let (events, _) = with_newest_changes(state, tenant, pubkey, listed, &text_for).await?;
     Ok(Json(Value::Array(events)))
 }
 
+/// Of the files `text_for` names, those whose home the reader can read: their
+/// first record's `h`, else its `buzz-channel`, as search reads it (SPEC
+/// §6.13). A project stored workspace-wide is readable by everyone while its
+/// text is not.
+async fn text_readable(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    listed: &[(Value, ListedRoot)],
+    text_for: &HashSet<String>,
+) -> Result<HashSet<FileAddress>, QueryError> {
+    let asked: Vec<&ListedRoot> = listed
+        .iter()
+        .map(|(_, l)| l)
+        .filter(|l| text_for.contains(&l.file.d))
+        .collect();
+    if asked.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let homes: HashSet<uuid::Uuid> = state
+        .get_accessible_channel_ids_cached(tenant.community(), &pubkey.to_bytes())
+        .await
+        .map_err(|e| internal_error(&format!("text: channel access lookup: {e}")))?
+        .into_iter()
+        .collect();
+    Ok(asked
+        .into_iter()
+        .filter(|l| {
+            l.root
+                .folder
+                .as_deref()
+                .and_then(|f| uuid::Uuid::parse_str(f).ok())
+                .is_some_and(|home| homes.contains(&home))
+        })
+        .map(|l| l.file.clone())
+        .collect())
+}
+
 /// Each listed first record that is not deleted, then each field's current
-/// change once, never one that sets only the text; and the addresses of the
-/// files kept, in the order listed.
+/// change once, never one that sets only the text unless `text_for` names the
+/// file and the reader can read its home; and the addresses of the files
+/// kept, in the order listed.
 async fn with_newest_changes(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     pubkey: nostr::PublicKey,
     listed: Vec<(Value, ListedRoot)>,
+    text_for: &HashSet<String>,
 ) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
     let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
-    let newest = state
+    let mut newest = state
         .db
         .newest_changes(tenant.community(), &picked)
         .await
         .map_err(|e| internal_error(&format!("fields: newest changes: {e}")))?;
+    let with_text = text_readable(state, tenant, pubkey, &listed, text_for).await?;
+    for (file, newest) in &mut newest {
+        if let Some(text) = newest.text.take().filter(|_| with_text.contains(file)) {
+            newest.ids.push(text);
+        }
+    }
 
     let mut wanted: Vec<String> = newest
         .values()
@@ -228,6 +303,14 @@ const SEARCH_PAGE_MAX: usize = 20;
 /// Files a search reads from the index before the read rules and the filter's
 /// other conditions narrow them to a page.
 const SEARCH_CANDIDATES: i64 = 100;
+
+/// NIP-11 `file_list`: this relay's `/query` answers the list read, and
+/// opening a file with `"text": true`, on its own key apart from `files`, the
+/// switch (SPEC §6.13).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-relay-advertises-the-list-read-apart-from-the-switch.md
+pub(crate) fn file_list_descriptor() -> Value {
+    json!({"newest": true, "text": true})
+}
 
 /// NIP-11 `file_search`: the types the list read finds by their words.
 pub(crate) fn file_search_descriptor() -> Value {
@@ -356,7 +439,8 @@ async fn search_answer(
         .filter_map(|hit| roots.remove(&hit.file))
         .take(limit)
         .collect();
-    let (events, kept) = with_newest_changes(state, tenant, pubkey, picked).await?;
+    let (events, kept) =
+        with_newest_changes(state, tenant, pubkey, picked, &HashSet::new()).await?;
 
     let by_file: HashMap<&FileAddress, &FileHit> = hits.iter().map(|h| (&h.file, h)).collect();
     let in_text: Vec<FileAddress> = kept
@@ -406,6 +490,24 @@ mod tests {
         let mixed = [ok[0].clone(), json!({"kinds": [30850]})];
         assert!(validate(&mixed).is_err());
         assert!(requested(&mixed) && !requested(&[json!({"kinds": [30850]})]));
+    }
+
+    #[test]
+    fn text_is_asked_for_only_beside_d() {
+        for ok in [
+            json!({"fields": "newest", "kinds": [30850], "#d": ["x"], "text": true}),
+            json!({"fields": "newest", "kinds": [30850], "text": false}),
+        ] {
+            assert!(validate(std::slice::from_ref(&ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            json!({"fields": "newest", "kinds": [30850], "text": true}),
+            json!({"fields": "newest", "kinds": [30850], "#d": [], "text": true}),
+            json!({"fields": "newest", "kinds": [30850], "#d": ["x"], "text": "yes"}),
+            json!({"fields": "newest", "kinds": [30850], "#d": ["x"], "text": true, "search": "a"}),
+        ] {
+            assert!(validate(std::slice::from_ref(&bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -416,6 +416,16 @@ pub fn check_prevs(
     Ok(())
 }
 
+/// A stale-`prev` refusal, `conflict: <field> follows <id>`, as a signer who
+/// cannot read the file's home gets it: `conflict: <field>`, naming no change
+/// (§6.2). `None` for any other message, which names no current change.
+pub fn conflict_without_current(reason: &str) -> Option<String> {
+    let (field, id) = reason
+        .strip_prefix("conflict: ")?
+        .rsplit_once(" follows ")?;
+    valid_event_id(id).then(|| format!("conflict: {field}"))
+}
+
 /// The ids of the changes a list returns for one file (§6.13): each field's
 /// current change, once, except a change that sets only the text and a
 /// `member:<P>` change. First records are not included.
@@ -713,12 +723,18 @@ mod tests {
         // Same field from the same copy: refused, naming the current change.
         let err = check_prevs(&one(4, 300, "title", Some(id(1))), &r, &heads).unwrap_err();
         assert_eq!(err, format!("conflict: title follows {}", id(2)));
+        // To a signer who cannot read the home: the field, no change named.
+        assert_eq!(
+            conflict_without_current(&err).as_deref(),
+            Some("conflict: title")
+        );
         // Right prev, earlier time.
         let err = check_prevs(&one(5, 150, "title", Some(id(2))), &r, &heads).unwrap_err();
         assert!(
             err.starts_with("conflict: title does not sort after"),
             "{err}"
         );
+        assert_eq!(conflict_without_current(&err), None);
         // Same ms, lower id: does not sort after.
         let err = check_prevs(&one(1, 200, "title", Some(id(2))), &r, &heads).unwrap_err();
         assert!(err.contains("does not sort after"), "{err}");

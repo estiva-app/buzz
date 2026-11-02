@@ -105,8 +105,8 @@ no longer require a fence on any table; they pass with every universal fence
 object dropped (`migration_schema_fence_objects_are_optional_for_serving_and_deletion`
 in `crates/buzz-db/src/store/deletion.rs`). The desired-state bootstrap
 attaches a fence only through each fenced table's own
-`schema/triggers/<table>.sql` call, as the migrations did; there is no
-catch-all loop, so a new table gets no trigger on either schema path
+`schema/triggers/<table>.sql` call, as every migration after 0029 does; there
+is no catch-all loop, so a new table gets no trigger on either schema path
 (`desired_state_attaches_fences_only_by_name` in
 `crates/buzz-db/src/runtime/migration.rs`). Deletion's catalog check is still
 an exact set: a `community_id` table missing from `EXPECTED_SCOPED_TABLES`,

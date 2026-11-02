@@ -1927,6 +1927,14 @@ mod postgres_tests {
         let schema = normalize_sql(&crate::test_support::desired_state_schema_sql());
         let definition = "create function attach_community_write_fence(";
         assert_eq!(schema.matches(definition).count(), 1);
+        // The only trigger running the fence is the one the helper creates.
+        assert_eq!(
+            schema
+                .matches("execute function enforce_community_write_fence()")
+                .count(),
+            1,
+            "desired-state schema creates a fence trigger outside attach_community_write_fence"
+        );
         let calls = schema.replace(definition, "");
         for (position, _) in calls.match_indices("attach_community_write_fence(") {
             let argument = &calls[position + "attach_community_write_fence(".len()..];

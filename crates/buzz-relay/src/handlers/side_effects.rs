@@ -608,18 +608,61 @@ async fn actor_is_community_steward(
 
 /// The kinds a Folder *files*, as opposed to the conversation it carries: a
 /// NIP-FC file (a Peek topic since peek#194), a project record that names its
-/// Folder with an `h`, an issue, and a document (Leaf's). These are what a
-/// kind:9008 must not hide.
+/// Folder with an `h`, an issue, a document (Leaf's), and every other type's
+/// named first record. These are what a kind:9008 must not hide.
 ///
 /// `KIND_LL_CHANGE` and `KIND_COMMENT` are absent on purpose. They are attached
 /// to a file, never filed on their own; a Folder holding only orphaned changes
 /// holds nothing a person would miss.
-const FOLDER_FILE_KINDS: [u32; 4] = [
+const FOLDER_FILE_KINDS: [u32; 5] = [
     buzz_core::kind::KIND_FILE,
     buzz_core::kind::KIND_DOCUMENT,
     buzz_core::kind::KIND_LL_PROJECT,
     buzz_core::kind::KIND_LL_ISSUE,
+    buzz_core::kind::KIND_NAMED_FILE,
 ];
+
+/// The refusal of anything that would delete, archive or hide the Company
+/// Folder (SPEC §3.4).
+pub(crate) const COMPANY_FOLDER_KEPT: &str =
+    "the Company Folder is kept for good: it cannot be deleted, archived or made private";
+
+/// Only the relay marks the Company Folder (SPEC §3.4): a client's
+/// `kind:9007` or `kind:9002` carrying a `company` tag, with any value, is
+/// refused, so no second Folder can be marked and the mark cannot be named.
+fn refuse_company_tag(kind: u32, event: &Event) -> anyhow::Result<()> {
+    if (kind == 9007 || kind == 9002)
+        && event.tags.iter().any(|t| t.kind().to_string() == "company")
+    {
+        return Err(anyhow::anyhow!(
+            "the company mark is set by the relay alone; a client never sends it"
+        ));
+    }
+    Ok(())
+}
+
+/// What the relay refuses on the Company Folder whoever asks (SPEC §3.4): a
+/// delete, and an edit that archives it, makes it private or gives it a TTL
+/// (which would archive it when it runs out). A rename lands.
+fn refuse_unkeeping_company_folder(kind: u32, event: &Event) -> anyhow::Result<()> {
+    let unkeeps = match kind {
+        9008 => true,
+        9002 => event.tags.iter().any(|t| {
+            let value = t.content().unwrap_or_default();
+            match t.kind().to_string().as_str() {
+                "archived" => value == "true",
+                "visibility" => value == "private",
+                "ttl" => !value.is_empty(),
+                _ => false,
+            }
+        }),
+        _ => false,
+    };
+    if unkeeps {
+        return Err(anyhow::anyhow!(COMPANY_FOLDER_KEPT));
+    }
+    Ok(())
+}
 
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
@@ -628,6 +671,10 @@ pub async fn validate_admin_event(
     event: &Event,
     state: &Arc<AppState>,
 ) -> anyhow::Result<()> {
+    // Before any other check, so a 9002 carrying only the mark is refused for
+    // the mark, not for naming no metadata.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-workspace-has-one-company-folder-the-relay-marks-and-keeps.md
+    refuse_company_tag(kind, event)?;
     // CREATE_GROUP doesn't need an existing channel — skip h-tag extraction.
     // Its initial members get the third-party add check a kind:9000 would.
     if kind == 9007 {
@@ -672,6 +719,9 @@ pub async fn validate_admin_event(
         .get_channel_for_event_write(tenant.community(), channel_id)
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
+    if channel.company {
+        refuse_unkeeping_company_folder(kind, event)?;
+    }
     if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
         return Err(anyhow::anyhow!("channel is archived"));
     }
@@ -1450,11 +1500,7 @@ pub(crate) async fn validate_folder_command(
         Some(t) => anyhow::bail!("a {t} channel is not a Folder"),
         None => anyhow::bail!("channel not found"),
     }
-    let listed = !state
-        .db
-        .query_events(&folder_state_query(tenant, channel_id))
-        .await?
-        .is_empty();
+    let listed = holds_folder_state(tenant, state, channel_id).await?;
     if !listed
         && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
@@ -1539,7 +1585,7 @@ async fn handle_folder_command(
 /// by its address, `("o", <d>)` a file by its id (Estiva, record
 /// a-file-is-named-by-its-id-in-a-capital-and-small-tag). Both kinds share one
 /// order, and an entry is kept as its tag, so the state reads back as written.
-type FolderEntry = (String, String);
+pub(crate) type FolderEntry = (String, String);
 
 /// The `a` and `o` entries an event names, in order, empty values skipped.
 fn folder_entries(event: &Event) -> Vec<FolderEntry> {
@@ -1604,7 +1650,7 @@ fn dedup_preserving_order(addresses: Vec<FolderEntry>) -> Vec<FolderEntry> {
 /// Queried globally (`channel_id: None`) because that is where folder state
 /// lives — asking with the channel would find nothing and silently report every
 /// folder as empty, which is the failure this comment exists to prevent.
-async fn load_folder_state(
+pub(crate) async fn load_folder_state(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
@@ -1615,6 +1661,20 @@ async fn load_folder_state(
         .await
         .ok()
         .and_then(|events| events.into_iter().next())
+}
+
+/// Whether this relay holds a `30890` for the Folder. Unlike
+/// [`load_folder_state`], a failed read is an error, never "none".
+pub(crate) async fn holds_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<bool> {
+    Ok(!state
+        .db
+        .query_events(&folder_state_query(tenant, channel_id))
+        .await?
+        .is_empty())
 }
 
 /// The relay-signed `kind:30890` listing of `channel_id`, if any.
@@ -1646,7 +1706,7 @@ fn folder_name_of(stored: &buzz_core::StoredEvent) -> Option<String> {
 /// **Stored globally** — `replace_addressable_event(.., None)`. See
 /// `KIND_FOLDER_STATE` for why; the one-word difference between `None` and
 /// `Some(channel_id)` here is the whole of RFC 0.4 §4.2.
-async fn emit_folder_state(
+pub(crate) async fn emit_folder_state(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
@@ -4821,6 +4881,49 @@ mod tests {
         }
     }
 
+    /// SPEC §3.4: a client never sends the mark, and the Company Folder is
+    /// never deleted, archived, made private or given a TTL; a rename lands.
+    #[test]
+    fn the_company_folder_is_kept_and_its_mark_is_the_relays() {
+        let keys = nostr::Keys::generate();
+        let event = |kind: u16, tags: &[&[&str]]| {
+            EventBuilder::new(Kind::Custom(kind), "")
+                .tags(
+                    tags.iter()
+                        .map(|t| Tag::parse(t.iter().copied()).expect("tag")),
+                )
+                .sign_with_keys(&keys)
+                .expect("sign")
+        };
+        let h: &[&str] = &["h", "05bebd5b-b699-4bd4-af50-f5377df0fd67"];
+        for kind in [9007, 9002] {
+            for mark in [&["company"][..], &["company", "true"], &["company", ""]] {
+                let e = event(kind, &[h, mark, &["name", "x"]]);
+                let err = refuse_company_tag(kind as u32, &e).expect_err("refused");
+                assert!(err.to_string().contains("company mark"), "{kind} {mark:?}");
+            }
+            refuse_company_tag(kind as u32, &event(kind, &[h, &["name", "x"]])).expect("lands");
+        }
+        refuse_company_tag(9000, &event(9000, &[h, &["company"]])).expect("not a 9007/9002");
+
+        for (kind, tags, refused) in [
+            (9008, vec![h], true),
+            (9002, vec![h, &["archived", "true"][..]], true),
+            (9002, vec![h, &["visibility", "private"]], true),
+            (9002, vec![h, &["ttl", "3600"]], true),
+            (9002, vec![h, &["name", "Estiva HQ"]], false),
+            (9002, vec![h, &["archived", "false"]], false),
+            (9002, vec![h, &["visibility", "open"]], false),
+            (9002, vec![h, &["ttl", ""]], false),
+        ] {
+            let result = refuse_unkeeping_company_folder(kind as u32, &event(kind, &tags));
+            assert_eq!(result.is_err(), refused, "{kind} {tags:?}");
+            if let Err(e) = result {
+                assert!(e.to_string().contains("Company Folder"), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn a_folder_holding_a_document_counts_as_holding_a_file() {
         // A kind:9008 hides every event carrying the Folder's `h`, so it is
@@ -4830,6 +4933,7 @@ mod tests {
             buzz_core::kind::KIND_DOCUMENT,
             buzz_core::kind::KIND_LL_PROJECT,
             buzz_core::kind::KIND_LL_ISSUE,
+            buzz_core::kind::KIND_NAMED_FILE,
         ] {
             assert!(
                 FOLDER_FILE_KINDS.contains(&kind),

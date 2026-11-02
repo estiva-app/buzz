@@ -496,10 +496,10 @@ async fn the_fence_applies_only_to_fenced_folders() {
         None
     );
     let named =
-        f.db.project_folders_named(f.community, &[no_prev.id.as_bytes().to_vec()], &[])
+        f.db.ordered_file_folders_named(f.community, &[no_prev.id.as_bytes().to_vec()], &[])
             .await
             .unwrap();
-    assert_eq!(named, vec![Some(FOLDER.to_owned())]);
+    assert_eq!(named, vec![(30850, Some(FOLDER.to_owned()))]);
 }
 
 #[tokio::test]

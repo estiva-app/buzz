@@ -41,6 +41,9 @@ CREATE TABLE channels (
     -- An unlisted open channel is readable and joinable by id but left out of
     -- channel listings for non-members. Matters only while the channel is open.
     unlisted        BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Estiva: the workspace's Company Folder (SPEC §3.4), marked by the relay
+    -- alone and never cleared. One per community (idx_channels_one_company).
+    company         BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
@@ -50,6 +53,8 @@ CREATE UNIQUE INDEX idx_channels_nip29_group ON channels (community_id, nip29_gr
     WHERE nip29_group_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_channels_dm_hash ON channels (community_id, participant_hash)
     WHERE participant_hash IS NOT NULL;
+CREATE UNIQUE INDEX idx_channels_one_company ON channels (community_id)
+    WHERE company;
 CREATE INDEX idx_channels_community_type ON channels (community_id, channel_type);
 CREATE INDEX idx_channels_community_visibility ON channels (community_id, visibility);
 CREATE INDEX idx_channels_created_by ON channels (community_id, created_by);

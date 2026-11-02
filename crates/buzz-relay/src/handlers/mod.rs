@@ -10,6 +10,8 @@ pub mod close;
 pub mod command_executor;
 /// Relay-operator community provisioning HTTP support.
 pub mod community_provisioning;
+/// Estiva: the workspace's Company Folder, marked and announced.
+pub mod company_folder;
 /// NIP-45 COUNT handler.
 pub mod count;
 #[cfg(test)]

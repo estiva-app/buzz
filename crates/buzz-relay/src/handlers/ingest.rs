@@ -26,9 +26,9 @@ use buzz_core::kind::{
     KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_LONG_FORM, KIND_MANAGED_AGENT,
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
     KIND_MODERATION_RESOLVE_REPORT, KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN,
-    KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
-    KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NAMED_FILE, KIND_NIP29_CREATE_GROUP,
+    KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA,
+    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
     KIND_NIP43_LEAVE_REQUEST, KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST,
     KIND_PRESENCE_UPDATE, KIND_PRIVATE_MANAGED_AGENT, KIND_PRODUCT_FEEDBACK, KIND_PROFILE,
     KIND_PROJECT, KIND_REACTION, KIND_READ_STATE, KIND_REPORT, KIND_STREAM_MESSAGE,
@@ -621,6 +621,9 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_LL_PROJECT
         | KIND_LL_ISSUE
         | KIND_LL_CHANGE
+        // Every other type's named first record (SPEC §6.1) is the same member
+        // write into a Folder as an issue.
+        | KIND_NAMED_FILE
         // A Folder command is a member write into a Folder, deliberately not
         // AdminChannels. Organising the files your team can already see is
         // ordinary work — the same act as filing an issue into the Folder —
@@ -931,6 +934,9 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             // document is new, so it can be strict from its first event and
             // never end up global.
             | KIND_DOCUMENT
+            // A named first record always names its Folder in `h` (§6.1), new
+            // like the document, so strict from its first event.
+            | KIND_NAMED_FILE
             // A Folder command names the Folder it acts on with `h`, and that
             // tag is doing two jobs: it is the subject of the command *and* how
             // the relay authorizes it, via the same membership check every
@@ -3726,6 +3732,16 @@ async fn ingest_event_inner(
     // under the file's lock below; its shape is refused here.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
     let file_change = parse_file_change(&event)?;
+    if kind_u32 == KIND_NAMED_FILE {
+        if let Some(reason) =
+            buzz_core::fields::named_file_refusal(&tag_lists(&event), &event.content)
+        {
+            return Err(IngestError::Rejected(reason));
+        }
+    }
+    if let Some(reason) = company_folder_archive_refusal(state, tenant.community(), &event).await? {
+        return Err(IngestError::Rejected(reason));
+    }
     if let Some(reason) = files_fence_refusal(state, tenant.community(), &event).await? {
         return Err(IngestError::Rejected(reason));
     }
@@ -4034,20 +4050,73 @@ fn parse_file_change(event: &Event) -> Result<Option<buzz_core::fields::Change>,
     .map_err(IngestError::Rejected)
 }
 
+/// The Company Folder is never archived (SPEC §3.4): a `kind:1851` on its
+/// address that sets `archived` to anything but empty, in either form
+/// (`field`/`value` or `set`), is refused. Restoring (empty) lands. Any other
+/// Folder's archive stays the consumer's to check (§3.3).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-workspace-has-one-company-folder-the-relay-marks-and-keeps.md
+async fn company_folder_archive_refusal(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    event: &Event,
+) -> Result<Option<String>, IngestError> {
+    if event_kind_u32(event) != KIND_LL_CHANGE {
+        return Ok(None);
+    }
+    let tags = tag_lists(event);
+    let first = |name: &str| {
+        tags.iter()
+            .find(|t| t.first().is_some_and(|n| n == name))
+            .and_then(|t| t.get(1))
+            .map(String::as_str)
+    };
+    let archives = (first("field") == Some("archived")
+        && first("value").is_some_and(|v| !v.is_empty()))
+        || tags.iter().any(|t| {
+            t.first().is_some_and(|n| n == "set")
+                && t.get(1).is_some_and(|f| f == "archived")
+                && t.get(2).is_some_and(|v| !v.is_empty())
+        });
+    if !archives {
+        return Ok(None);
+    }
+    let Some(company) = state
+        .db
+        .company_folder(community)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let company = company.to_string();
+    let names_company = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "a"))
+        .filter_map(|t| t.get(1))
+        .any(|a| a.rsplit(':').next() == Some(company.as_str()));
+    Ok(names_company.then(|| {
+        format!(
+            "invalid: {}",
+            crate::handlers::side_effects::COMPANY_FOLDER_KEPT
+        )
+    }))
+}
+
 /// The files fence's refusals that read what is stored (SPEC §6.13), checked
 /// before the write: a first record republished at its address, and a
-/// `kind:5` naming a project's first record or one of its changes. A change's
-/// own rules are checked under its file's lock instead.
+/// `kind:5` naming a project's or a named first record's first record or one
+/// of its changes. A named first record is fenced whatever `BUZZ_FILES_FENCE`
+/// says (§6.1). A change's own rules are checked under its file's lock instead.
 async fn files_fence_refusal(
     state: &AppState,
     community: buzz_core::CommunityId,
     event: &Event,
 ) -> Result<Option<String>, IngestError> {
     let fence = &state.config.files_fence;
-    if !fence.is_on() {
+    let kind = event_kind_u32(event);
+    if !fence.is_on() && kind != KIND_NAMED_FILE && kind != KIND_DELETION {
         return Ok(None);
     }
-    let kind = event_kind_u32(event);
     let db_error = |e: buzz_db::DbError| IngestError::Internal(format!("error: {e}"));
     if buzz_core::fields::FILE_KINDS.contains(&kind) {
         let file = buzz_core::fields::FileAddress {
@@ -4064,7 +4133,10 @@ async fn files_fence_refusal(
         // republish cannot step out of the fence by naming another one.
         let new_folder = buzz_core::fields::Root::folder_of(&tag_lists(event));
         return Ok(earlier
-            .filter(|folder| fence.covers(folder.as_deref()) || fence.covers(new_folder.as_deref()))
+            .filter(|folder| {
+                fence.covers_file(kind, folder.as_deref())
+                    || fence.covers_file(kind, new_folder.as_deref())
+            })
             .map(|_| "invalid: a file's first record is written once".to_owned()));
     }
     if kind == KIND_DELETION {
@@ -4083,13 +4155,20 @@ async fn files_fence_refusal(
         }
         let folders = state
             .db
-            .project_folders_named(community, &ids, &addresses)
+            .ordered_file_folders_named(community, &ids, &addresses)
             .await
             .map_err(db_error)?;
         return Ok(folders
             .iter()
-            .any(|folder| fence.covers(folder.as_deref()))
-            .then(|| "invalid: a project is deleted by its deleted field, not kind 5".to_owned()));
+            .find(|(kind, folder)| fence.covers_file(*kind, folder.as_deref()))
+            .map(|(kind, _)| {
+                let noun = if *kind == KIND_LL_PROJECT {
+                    "project"
+                } else {
+                    "file"
+                };
+                format!("invalid: a {noun} is deleted by its deleted field, not kind 5")
+            }));
     }
     Ok(None)
 }

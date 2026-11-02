@@ -32,6 +32,10 @@ pub use crate::channel_members::{
     ChannelIdentity, LargeChannelRoster, LockedMemberSnapshot, MemberRecord, UserRecord,
 };
 
+/// Why the Company Folder is never archived or deleted (SPEC §3.4). The relay
+/// refuses the event first; this is the store's backstop.
+pub const COMPANY_FOLDER_KEPT: &str = "the Company Folder is kept for good";
+
 /// A channel row as returned from the database.
 #[derive(Debug, Clone)]
 pub struct ChannelRecord {
@@ -89,6 +93,9 @@ pub struct ChannelRecord {
     /// join an unlisted open channel by naming it, and private channels are
     /// never listed to non-members.
     pub unlisted: bool,
+    /// Whether this is the workspace's Company Folder (SPEC §3.4). Only the
+    /// relay sets it, and nothing ever clears it.
+    pub company: bool,
 }
 
 impl ChannelRecord {
@@ -183,7 +190,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -246,7 +253,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -511,7 +518,7 @@ async fn get_channel_with_operation(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -600,7 +607,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -620,7 +627,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -690,6 +697,9 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         join_role: row.try_get("join_role")?,
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
+        // Selected by every channel-record query: the Company Folder's
+        // refusals depend on it.
+        company: row.try_get("company")?,
     })
 }
 
@@ -732,6 +742,11 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     }
     if channel.unlisted {
         tags.push(tag(&["unlisted"]));
+    }
+    // Estiva: the workspace's Company Folder, marked by the relay alone.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-workspace-has-one-company-folder-the-relay-marks-and-keeps.md
+    if channel.company {
+        tags.push(tag(&["company"]));
     }
     let join_role = ChannelJoinRole::parse_fail_closed(&channel.join_role);
     if !open || join_role == ChannelJoinRole::Guest {
@@ -1042,6 +1057,23 @@ async fn update_channel_on(
 
     // Build SET clause dynamically — only include fields that are provided.
     // Track parameter index for positional placeholders.
+    // The store's backstop for the Company Folder: never private, never
+    // ephemeral (SPEC §3.4). The relay refuses the event first.
+    if updates.visibility.as_deref() == Some("private")
+        || matches!(updates.ttl_seconds, Some(Some(_)))
+    {
+        let company: Option<bool> = sqlx::query_scalar(
+            "SELECT company FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        if company == Some(true) {
+            return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+        }
+    }
+
     let mut set_parts: Vec<String> = Vec::new();
     let mut param_idx: usize = 1;
     if updates.name.is_some() {
@@ -1254,7 +1286,7 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
     let tx = &mut *w.tx;
     let community_id = tx.community();
     let row = sqlx::query(
-        "SELECT archived_at FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
+        "SELECT archived_at, company FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
@@ -1264,6 +1296,9 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
     match row {
         None => return Err(DbError::ChannelNotFound(channel_id)),
         Some(r) => {
+            if archive && r.try_get::<bool, _>("company")? {
+                return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+            }
             let archived_at: Option<DateTime<Utc>> = r.try_get("archived_at")?;
             if archive && archived_at.is_some() {
                 return Err(DbError::AccessDenied(
@@ -1440,6 +1475,15 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
     }
     let channel_id = w.channel_id;
     let community_id = w.tx.community();
+    let company: Option<bool> =
+        sqlx::query_scalar("SELECT company FROM channels WHERE community_id = $1 AND id = $2")
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .fetch_optional(w.tx.conn())
+            .await?;
+    if company == Some(true) {
+        return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+    }
     sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(community_id.as_uuid())
         .bind(channel_id)
@@ -1452,7 +1496,8 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
 ///
 /// Returns the `(community_id, host, channel_id)` list that was archived. Idempotent — the
 /// `archived_at IS NULL` guard prevents double-archiving even if called
-/// concurrently from multiple relay pods.
+/// concurrently from multiple relay pods. The Company Folder is never archived
+/// (SPEC §3.4), whatever TTL it carries.
 pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<ReapedEphemeralChannel>> {
     let mut connection = crate::observability::acquire_writer(
         pool,
@@ -1466,6 +1511,7 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
            AND ch.ttl_deadline < NOW() \
            AND ch.archived_at IS NULL \
            AND ch.deleted_at IS NULL \
+           AND NOT ch.company \
            AND c.archived_at IS NULL \
          ORDER BY ch.community_id",
     )
@@ -1494,6 +1540,7 @@ pub async fn reap_expired_ephemeral_channels(pool: &PgPool) -> Result<Vec<Reaped
                  WHERE ch.community_id = $1 AND ch.community_id = c.id \
                    AND ch.ttl_seconds IS NOT NULL AND ch.ttl_deadline < NOW() \
                    AND ch.archived_at IS NULL AND ch.deleted_at IS NULL \
+                   AND NOT ch.company \
                    AND c.archived_at IS NULL \
                  RETURNING ch.community_id, c.host, ch.id",
             )
@@ -1843,7 +1890,19 @@ mod group_metadata_tag_tests {
             labels: Vec::new(),
             join_role: join_role.into(),
             unlisted: false,
+            company: false,
         }
+    }
+
+    /// `company` is a bare flag the relay alone publishes, on the Company
+    /// Folder only (SPEC §3.4).
+    #[test]
+    fn publishes_the_company_mark_on_the_company_folder_only() {
+        let company = vec!["company".to_string()];
+        let mut channel = channel("open", "member");
+        assert!(!group_metadata_tags(&channel, &[]).contains(&company));
+        channel.company = true;
+        assert!(group_metadata_tags(&channel, &[]).contains(&company));
     }
 
     fn flags(channel: &ChannelRecord) -> Vec<&'static str> {
@@ -2252,15 +2311,36 @@ mod postgres_tests {
         )
         .await
         .expect("create ephemeral channel");
+        // Estiva: a Company Folder carrying an expired TTL (set before the
+        // mark, which the store now refuses) in the same workspace is never
+        // reaped (SPEC §3.4).
+        let company = create_test_channel(
+            &pool,
+            community_id,
+            "test-reaper-company",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner_pk,
+            Some(60),
+        )
+        .await
+        .expect("create company channel");
+        sqlx::query("UPDATE channels SET company = TRUE WHERE community_id = $1 AND id = $2")
+            .bind(community_id)
+            .bind(company.id)
+            .execute(&pool)
+            .await
+            .expect("mark company channel");
 
         sqlx::query(
-            "UPDATE channels SET ttl_deadline = NOW() - interval '1 second' WHERE community_id = $1 AND id = $2",
+            "UPDATE channels SET ttl_deadline = NOW() - interval '1 second' WHERE community_id = $1 AND id = ANY($2)",
         )
         .bind(community_id)
-        .bind(channel.id)
+        .bind(vec![channel.id, company.id])
         .execute(&pool)
         .await
-        .expect("expire channel");
+        .expect("expire channels");
 
         let reaped = reap_expired_ephemeral_channels(&pool)
             .await
@@ -2273,6 +2353,17 @@ mod postgres_tests {
             }),
             "reaper should carry the archived row's community id and host"
         );
+        assert!(
+            !reaped.iter().any(|row| row.channel_id == company.id),
+            "the Company Folder is never reaped"
+        );
+        let archived: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT archived_at FROM channels WHERE id = $1")
+                .bind(company.id)
+                .fetch_one(&pool)
+                .await
+                .expect("load company channel");
+        assert_eq!(archived, None);
     }
 
     fn create_event(creator: &Keys, channel_id: Uuid) -> nostr::Event {

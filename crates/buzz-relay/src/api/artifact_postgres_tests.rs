@@ -741,3 +741,359 @@ async fn a_list_answers_newest_changes_as_a_plain_read() {
         "no change reaches someone outside the Folder: {body}"
     );
 }
+
+fn tag_of(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|p| (*p).to_owned()).collect()
+}
+
+fn signed(key: &Keys, kind: u16, tags: Vec<Vec<String>>, content: &str, at: u64) -> Event {
+    EventBuilder::new(Kind::Custom(kind), content)
+        .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+        .custom_created_at(nostr::Timestamp::from(at))
+        .sign_with_keys(key)
+        .unwrap()
+}
+
+impl Fixture {
+    /// An open stream the owner owns.
+    async fn folder(&self) -> Uuid {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by) VALUES($1,$2,$2::text,'open','stream',$3)")
+            .bind(self.community.as_uuid()).bind(id).bind(self.owner.public_key().as_bytes().as_slice()).execute(&self.pool).await.unwrap();
+        sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'owner')")
+            .bind(self.community.as_uuid()).bind(id).bind(self.owner.public_key().as_bytes().as_slice()).execute(&self.pool).await.unwrap();
+        id
+    }
+
+    fn tenant(&self) -> buzz_core::tenant::TenantContext {
+        buzz_core::tenant::TenantContext::resolved(self.community, self.host.clone())
+    }
+
+    /// The tags of the newest relay-signed `kind:39000` of `folder`, in this
+    /// fixture's workspace or in `community`.
+    async fn signed_metadata_in(
+        &self,
+        community: buzz_core::CommunityId,
+        folder: Uuid,
+    ) -> Vec<Vec<String>> {
+        let meta = self
+            .state
+            .db
+            .query_events(&buzz_db::event::EventQuery {
+                kinds: Some(vec![39000]),
+                d_tag: Some(folder.to_string()),
+                limit: Some(1),
+                ..buzz_db::event::EventQuery::for_community(community)
+            })
+            .await
+            .unwrap();
+        let event = &meta.first().expect("a signed kind:39000").event;
+        assert_eq!(event.pubkey, self.state.relay_keypair.public_key());
+        event.tags.iter().map(|t| t.as_slice().to_vec()).collect()
+    }
+
+    async fn signed_metadata(&self, folder: Uuid) -> Vec<Vec<String>> {
+        self.signed_metadata_in(self.community, folder).await
+    }
+}
+
+/// Estiva: the operator names an older workspace's Company Folder once
+/// (`BUZZ_COMPANY_FOLDER`): only a Folder with its relay-signed 30890 is
+/// marked, the mark never moves, and its 39000 is signed with the mark. A new
+/// workspace is born with a marked Folder that has its 39000 and 30890.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_company_folder_is_marked_once_and_born_with_a_workspace() {
+    use crate::handlers::company_folder::{announce_new_company_folder, mark_company_folder};
+    use buzz_db::company_folder::CompanyMark;
+    let f = Fixture::new().await;
+    let tenant = f.tenant();
+    let hq = f.folder().await;
+    assert_eq!(
+        mark_company_folder(&f.state, &tenant, hq).await.unwrap(),
+        CompanyMark::Ineligible,
+        "no kind:30890 yet"
+    );
+    crate::handlers::side_effects::emit_folder_state(&tenant, &f.state, hq, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        mark_company_folder(&f.state, &tenant, hq).await.unwrap(),
+        CompanyMark::Marked
+    );
+    assert!(f.signed_metadata(hq).await.contains(&tag_of(&["company"])));
+    assert_eq!(
+        mark_company_folder(&f.state, &tenant, hq).await.unwrap(),
+        CompanyMark::Kept
+    );
+    crate::handlers::side_effects::emit_folder_state(&tenant, &f.state, f.home, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        mark_company_folder(&f.state, &tenant, f.home)
+            .await
+            .unwrap(),
+        CompanyMark::Elsewhere(hq)
+    );
+
+    let host = format!("company-new-{}.local", Uuid::new_v4());
+    let owner = Keys::generate();
+    let write = f
+        .state
+        .db
+        .create_community_with_owner(&host, &owner.public_key().to_hex(), &f.state.relay_keypair)
+        .await
+        .unwrap();
+    let buzz_db::CreateCommunityWithOwnerResult::Created(created) = write.outcome else {
+        panic!("a new workspace");
+    };
+    let born = buzz_core::tenant::TenantContext::resolved(created.id, host);
+    announce_new_company_folder(&f.state, &born).await.unwrap();
+    let folder = f
+        .state
+        .db
+        .company_folder(created.id)
+        .await
+        .unwrap()
+        .expect("born with one");
+    let tags = f.signed_metadata_in(created.id, folder).await;
+    assert!(tags.contains(&tag_of(&["company"])), "{tags:?}");
+    assert!(tags.contains(&tag_of(&["public"])), "{tags:?}");
+    assert!(
+        crate::handlers::side_effects::load_folder_state(&born, &f.state, folder)
+            .await
+            .is_some(),
+        "born with its kind:30890"
+    );
+}
+
+/// Estiva: the Company Folder (SPEC §3.4) through ingest. A delete, an archive
+/// (by 9002, by a TTL, by a 1851 in either form) and a make-private are
+/// refused, naming the Company Folder; the same on another Folder lands. A
+/// rename lands and its relay-signed 39000 keeps the mark. A client's mark, on
+/// any Folder with any value, is refused. Mutation: drop the `channel.company`
+/// guard in validate_admin_event → RED (the 9008 lands); drop
+/// company_folder_archive_refusal → RED (the 1851 lands).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
+    let f = Fixture::new().await;
+    assert_eq!(
+        f.state
+            .db
+            .mark_company_folder(f.community, f.home)
+            .await
+            .unwrap(),
+        buzz_db::company_folder::CompanyMark::Marked
+    );
+    // Marked, but its state never signed (a start that failed midway): the
+    // next start signs its 39000 and its 30890 instead of calling it
+    // ineligible.
+    assert_eq!(
+        crate::handlers::company_folder::mark_company_folder(&f.state, &f.tenant(), f.home)
+            .await
+            .unwrap(),
+        buzz_db::company_folder::CompanyMark::Kept
+    );
+    assert!(
+        crate::handlers::side_effects::load_folder_state(&f.tenant(), &f.state, f.home)
+            .await
+            .is_some(),
+        "its kind:30890 signed"
+    );
+    let now = nostr::Timestamp::now().as_secs();
+    let t = tag_of;
+    let sign = |kind: u16, tags: Vec<Vec<String>>| signed(&f.owner, kind, tags, "", now);
+    let relay = f.state.relay_keypair.public_key().to_hex();
+    let address = |h: &str| format!("39000:{relay}:{h}");
+    // Each leaves the Folder open, then the archive, then the delete.
+    let unkeep = |folder: Uuid| {
+        let h = folder.to_string();
+        let a = address(&h);
+        vec![
+            sign(9002, vec![t(&["h", &h]), t(&["ttl", "3600"])]),
+            sign(9002, vec![t(&["h", &h]), t(&["visibility", "private"])]),
+            sign(
+                1851,
+                vec![
+                    t(&["a", &a]),
+                    t(&["field", "archived"]),
+                    t(&["value", "true"]),
+                    t(&["h", &h]),
+                ],
+            ),
+            sign(
+                1851,
+                vec![t(&["a", &a]), t(&["set", "archived", "yes"]), t(&["h", &h])],
+            ),
+            sign(9002, vec![t(&["h", &h]), t(&["archived", "true"])]),
+            sign(9008, vec![t(&["h", &h])]),
+        ]
+    };
+    for event in unkeep(f.home) {
+        let (status, body) = f.try_publish(&event).await;
+        assert_ne!(body["accepted"], true, "kind {}: {body}", event.kind);
+        assert!(
+            body.to_string().contains("Company Folder is kept for good"),
+            "kind {} {status}: {body}",
+            event.kind
+        );
+    }
+    let h = f.home.to_string();
+    f.publish(&sign(
+        1851,
+        vec![
+            t(&["a", &address(&h)]),
+            t(&["field", "archived"]),
+            t(&["value", ""]),
+            t(&["h", &h]),
+        ],
+    ))
+    .await;
+    // Controls: all but the delete on one Folder, the delete on an empty one
+    // (an archived Folder refuses a 9008 for being archived).
+    let mut controls = unkeep(f.folder().await);
+    controls.pop();
+    controls.extend(unkeep(f.folder().await).pop());
+    for event in controls {
+        f.publish(&event).await;
+    }
+
+    f.publish(&sign(9002, vec![t(&["h", &h]), t(&["name", "Estiva HQ"])]))
+        .await;
+    let tags = f.signed_metadata(f.home).await;
+    assert!(tags.contains(&t(&["company"])), "{tags:?}");
+    assert!(tags.contains(&t(&["name", "Estiva HQ"])), "{tags:?}");
+
+    let other = Uuid::new_v4().to_string();
+    for event in [
+        sign(9002, vec![t(&["h", &h]), t(&["company"])]),
+        sign(
+            9002,
+            vec![t(&["h", &h]), t(&["name", "x"]), t(&["company", "false"])],
+        ),
+        sign(
+            9007,
+            vec![t(&["h", &other]), t(&["name", "Second"]), t(&["company"])],
+        ),
+    ] {
+        let (_, body) = f.try_publish(&event).await;
+        assert_ne!(body["accepted"], true, "{body}");
+        assert!(body.to_string().contains("company mark"), "{body}");
+    }
+    assert_eq!(
+        f.state.db.company_folder(f.community).await.unwrap(),
+        Some(f.home)
+    );
+}
+
+/// Estiva: a named first record (`kind:30852`, SPEC §6.1) lands with one
+/// non-base `k` and is refused in any other shape. With the fence off it is
+/// kept in order from its first event: a `member:<P>` change needs no `prev`,
+/// a `title` change does, it is written once, and no kind:5 deletes it.
+/// Mutation: drop KIND_NAMED_FILE from `covers_file` → RED (the title change
+/// with no prev lands).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_named_first_record_lands_and_is_kept_in_order() {
+    let f = Fixture::new().await;
+    assert!(!f.state.config.files_fence.is_on());
+    let now = nostr::Timestamp::now().as_secs();
+    let h = f.home.to_string();
+    let t = tag_of;
+    let sign = |kind: u16, tags: Vec<Vec<String>>, content: &str, at: u64| {
+        signed(&f.owner, kind, tags, content, at)
+    };
+    let d = Uuid::new_v4().to_string();
+    let first = |tags: Vec<Vec<String>>, content: &str, at: u64| {
+        let mut all = vec![t(&["d", &d])];
+        all.extend(tags);
+        sign(30852, all, content, at)
+    };
+    // A second Folder the owner may write in: two `h`s must not authorize in
+    // one and file in the other.
+    let other = f.folder().await.to_string();
+    for (tags, content, want) in [
+        (vec![t(&["h", &h])], "", "exactly one k"),
+        (
+            vec![t(&["k", "a.b"]), t(&["k", "c.d"]), t(&["h", &h])],
+            "",
+            "exactly one k",
+        ),
+        (
+            vec![t(&["k", "osnova.project"]), t(&["h", &h])],
+            "",
+            "its own kind",
+        ),
+        (
+            vec![
+                t(&["k", "acme.invoice"]),
+                t(&["h", &h]),
+                t(&["buzz-channel", &h]),
+            ],
+            "",
+            "never buzz-channel",
+        ),
+        (
+            vec![t(&["k", "acme.invoice"]), t(&["h", &h]), t(&["h", &other])],
+            "",
+            "exactly one h",
+        ),
+        (
+            vec![t(&["k", "acme.invoice"]), t(&["h", &h])],
+            "text",
+            "content is empty",
+        ),
+    ] {
+        let (_, body) = f.try_publish(&first(tags, content, now - 10)).await;
+        assert_ne!(body["accepted"], true, "{body}");
+        assert!(body.to_string().contains(want), "{want}: {body}");
+    }
+    let kept = |title: &str| {
+        vec![
+            t(&["k", "acme.invoice"]),
+            t(&["h", &h]),
+            t(&["set", "title", title]),
+        ]
+    };
+    let root = first(kept("Invoice 1"), "", now - 10);
+    f.publish(&root).await;
+    let (_, body) = f.try_publish(&first(kept("Other"), "", now - 9)).await;
+    assert_ne!(body["accepted"], true, "{body}");
+    assert!(body.to_string().contains("written once"), "{body}");
+
+    let address = format!("30852:{}:{d}", f.owner.public_key().to_hex());
+    let change = |field: &str, prev: Option<&Event>, at: u64| {
+        let mut tags = vec![
+            t(&["a", &address]),
+            t(&["O", &d]),
+            t(&["h", &h]),
+            t(&["field", field]),
+            t(&["value", "v"]),
+        ];
+        if let Some(prev) = prev {
+            tags.push(t(&["prev", &prev.id.to_hex()]));
+        }
+        sign(1851, tags, "", at)
+    };
+    let member = format!("member:{}", f.peer.public_key().to_hex());
+    f.publish(&change(&member, None, now - 5)).await;
+    let (_, body) = f.try_publish(&change("title", None, now - 4)).await;
+    assert_ne!(body["accepted"], true, "{body}");
+    assert!(
+        body.to_string()
+            .contains("names the change it follows in prev"),
+        "{body}"
+    );
+    f.publish(&change("title", Some(&root), now - 3)).await;
+
+    for named in [t(&["a", &address]), t(&["e", &root.id.to_hex()])] {
+        let (_, body) = f.try_publish(&sign(5, vec![named], "", now - 2)).await;
+        assert_ne!(body["accepted"], true, "{body}");
+        assert!(body.to_string().contains("not kind 5"), "{body}");
+    }
+
+    let issue = sign(30851, vec![t(&["d", &d]), t(&["h", &h])], "", now);
+    let (_, body) = f.try_publish(&issue).await;
+    assert_ne!(body["accepted"], true, "one id, one file: {body}");
+}

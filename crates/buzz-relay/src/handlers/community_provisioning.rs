@@ -312,6 +312,12 @@ pub async fn provision_community(
             nip_fi_issuers,
         );
         fan_out_membership_snapshot(state, record.id, &record.host, write.snapshot).await;
+        // A failure is the caller's to retry: the same create is answered
+        // "created" again and signs what is still missing.
+        let tenant = TenantContext::resolved(record.id, record.host.clone());
+        crate::handlers::company_folder::announce_new_company_folder(state, &tenant)
+            .await
+            .map_err(|e| format!("failed to sign the Company Folder's state: {e}"))?;
         return Ok(ProvisionCommunityResponse {
             community_id: record.id.to_string(),
             host: record.host,

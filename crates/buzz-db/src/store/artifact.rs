@@ -35,14 +35,15 @@ pub const HEAD_UNAVAILABLE: &str = "artifact head unavailable";
 pub const IDENTITY_TAKEN: &str = "artifact identity is taken";
 
 /// File kinds whose `d` is a file's id: a Peek topic, a Leaf document, a
-/// project and an issue. No two first records, of any of these kinds and any
-/// authors, deleted ones included, share one; nor does a channel or an
-/// artifact.
-pub(crate) const OLD_FILE_KINDS: [i32; 4] = [
+/// project, an issue and a named first record. No two first records, of any
+/// of these kinds and any authors, deleted ones included, share one; nor does
+/// a channel or an artifact.
+pub(crate) const OLD_FILE_KINDS: [i32; 5] = [
     buzz_core::kind::KIND_FILE as i32,
     buzz_core::kind::KIND_DOCUMENT as i32,
     buzz_core::kind::KIND_LL_PROJECT as i32,
     buzz_core::kind::KIND_LL_ISSUE as i32,
+    buzz_core::kind::KIND_NAMED_FILE as i32,
 ];
 
 /// Lock `id` the way [`Db::accept_artifact`] locks an artifact's identity, so a

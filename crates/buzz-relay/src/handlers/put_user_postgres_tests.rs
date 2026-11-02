@@ -9,7 +9,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
 use crate::handlers::group_state_postgres_tests::{
-    community, create_channel, group_state_tags, http_auth, state,
+    community, create_team, group_state_tags, http_auth, state,
 };
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
@@ -119,7 +119,7 @@ async fn put_user_adds_each_person_and_reports_each_result() {
         Keys::generate(),
         Keys::generate(),
     );
-    let channel_id = create_channel(
+    let channel_id = create_team(
         &state,
         &tenant,
         &owner,
@@ -207,7 +207,7 @@ async fn put_user_reports_role_changes_as_updated() {
     let state = state().await;
     let tenant = community(&state, "put-user-updated").await;
     let (owner, existing, person) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let channel_id = create_channel(
+    let channel_id = create_team(
         &state,
         &tenant,
         &owner,
@@ -258,7 +258,7 @@ async fn put_user_refuses_the_event_when_nobody_can_be_added() {
     let state = state().await;
     let tenant = community(&state, "put-user-refused").await;
     let (owner, first, second) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let channel_id = create_team(&state, &tenant, &owner, &[]).await;
     refuse_third_party_adds(&state, &tenant, &first).await;
     refuse_third_party_adds(&state, &tenant, &second).await;
     let (first_hex, second_hex) = (first.public_key().to_hex(), second.public_key().to_hex());
@@ -330,7 +330,7 @@ async fn put_user_checks_each_persons_role_for_the_actor() {
         Keys::generate(),
         Keys::generate(),
     );
-    let channel_id = create_channel(
+    let channel_id = create_team(
         &state,
         &tenant,
         &owner,
@@ -394,7 +394,7 @@ async fn put_user_names_at_most_one_hundred_people() {
     let state = state().await;
     let tenant = community(&state, "put-user-cap").await;
     let owner = Keys::generate();
-    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let channel_id = create_team(&state, &tenant, &owner, &[]).await;
     let people: Vec<String> = (0..101)
         .map(|_| Keys::generate().public_key().to_hex())
         .collect();
@@ -449,7 +449,7 @@ async fn put_user_decides_each_person_after_the_ones_before() {
     let last_owner = "cannot demote the last owner — transfer ownership first";
 
     // Heir first: ownership moves in one event.
-    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let channel_id = create_team(&state, &tenant, &owner, &[]).await;
     let result = ingest(
         &state,
         &tenant,
@@ -479,7 +479,7 @@ async fn put_user_decides_each_person_after_the_ones_before() {
     );
 
     // Step down first: refused, the heir is still added.
-    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let channel_id = create_team(&state, &tenant, &owner, &[]).await;
     let result = ingest(
         &state,
         &tenant,
@@ -508,7 +508,7 @@ async fn put_user_decides_each_person_after_the_ones_before() {
     );
 
     // A policy-refused heir doesn't count: nobody can be added.
-    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let channel_id = create_team(&state, &tenant, &owner, &[]).await;
     let refused = match ingest(
         &state,
         &tenant,

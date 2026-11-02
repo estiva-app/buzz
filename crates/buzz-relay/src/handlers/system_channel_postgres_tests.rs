@@ -780,17 +780,18 @@ async fn membership_notices_reach_only_filters_that_know_their_type() {
     let outsider = Keys::generate();
     let mut outsider_rx = register(&outsider, &[("outsider", &json!({"#t": ["system"]}))]);
 
-    let system = create_channel(&f.state, &f.tenant, &owner, &[&["channel_type", "system"]]).await;
-    let ordinary = create_channel(&f.state, &f.tenant, &owner, &[]).await;
+    // The member joins: only a team takes an owner's add (kind:9000), and
+    // neither channel is one.
+    let system = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["visibility", "open"]],
+    )
+    .await;
+    let ordinary = create_channel(&f.state, &f.tenant, &owner, &[&["visibility", "open"]]).await;
     for channel in [system, ordinary] {
-        publish(
-            &f,
-            &owner,
-            9000,
-            "",
-            &[&["h", &channel.to_string()], &["p", &member_hex]],
-        )
-        .await;
+        publish(&f, &member, 9021, "", &[&["h", &channel.to_string()]]).await;
     }
     publish(
         &f,
@@ -1015,17 +1016,17 @@ async fn the_database_returns_only_legacy_type_notices_by_default() {
     let owner = Keys::generate();
     let member = Keys::generate();
     let member_hex = member.public_key().to_hex();
-    let system = create_channel(&f.state, &f.tenant, &owner, &[&["channel_type", "system"]]).await;
-    let ordinary = create_channel(&f.state, &f.tenant, &owner, &[]).await;
+    // The member joins: only a team takes an owner's add (kind:9000).
+    let system = create_channel(
+        &f.state,
+        &f.tenant,
+        &owner,
+        &[&["channel_type", "system"], &["visibility", "open"]],
+    )
+    .await;
+    let ordinary = create_channel(&f.state, &f.tenant, &owner, &[&["visibility", "open"]]).await;
     for channel in [system, ordinary] {
-        publish(
-            &f,
-            &owner,
-            9000,
-            "",
-            &[&["h", &channel.to_string()], &["p", &member_hex]],
-        )
-        .await;
+        publish(&f, &member, 9021, "", &[&["h", &channel.to_string()]]).await;
     }
     // Kindless, but global only: the notices are the only global events
     // that mention the member.

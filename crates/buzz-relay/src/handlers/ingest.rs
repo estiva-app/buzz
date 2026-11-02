@@ -976,7 +976,10 @@ fn validate_folder_command(event: &Event) -> Result<(), String> {
             "unknown folder op {op:?}: expected add, remove or set"
         ));
     }
-    Ok(())
+    match buzz_core::listing::role_refusal(&tag_lists(event)) {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
 }
 
 /// Which channel-write rule an event must pass.
@@ -3732,6 +3735,13 @@ async fn ingest_event_inner(
     // under the file's lock below; its shape is refused here.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
     let file_change = parse_file_change(&event)?;
+    if kind_u32 == KIND_LL_CHANGE {
+        if let Some(reason) =
+            buzz_core::fields::membership_change_refusal(&event.pubkey.to_hex(), &tag_lists(&event))
+        {
+            return Err(IngestError::Rejected(reason));
+        }
+    }
     if kind_u32 == KIND_NAMED_FILE {
         if let Some(reason) =
             buzz_core::fields::named_file_refusal(&tag_lists(&event), &event.content)

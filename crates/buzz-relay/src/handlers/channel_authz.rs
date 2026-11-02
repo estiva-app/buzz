@@ -419,7 +419,8 @@ mod tests {
                 Some(Member),
                 Ok(CheckAddPolicy),
             ),
-            // ── Open channels skip the membership gate; elevated grants stay elevated-only ──
+            // ── Open channels still need a member to add someone (Estiva);
+            // elevated grants stay elevated-only ──
             (
                 "open",
                 &[(1, "owner")],
@@ -427,7 +428,7 @@ mod tests {
                 None,
                 5,
                 Some(Member),
-                Ok(CheckAddPolicy),
+                Err(E::GuestCannotAdd),
             ),
             (
                 "open",
@@ -438,7 +439,8 @@ mod tests {
                 Some(Admin),
                 Err(E::ElevatedRoleGrantDenied),
             ),
-            // ── Changing an ACTIVE member's role is privileged on every visibility ──
+            // ── Changing an ACTIVE member's role is privileged on every
+            // visibility; a non-member is refused before that ──
             (
                 "open",
                 &[(1, "owner"), (2, "member")],
@@ -446,7 +448,7 @@ mod tests {
                 None,
                 2,
                 Some(Admin),
-                Err(E::RoleChangeDenied),
+                Err(E::GuestCannotAdd),
             ),
             (
                 "open",
@@ -520,7 +522,17 @@ mod tests {
                 Some(Owner),
                 Ok(Allow),
             ),
-            // ── Re-adding at the same role stays idempotent (huddle bot path) ──
+            // ── Re-adding at the same role stays idempotent (huddle bot path),
+            // for a member; a non-member re-adds nobody (Estiva) ──
+            (
+                "open",
+                &[(1, "owner"), (2, "bot"), (3, "member")],
+                3,
+                Some(Member),
+                2,
+                Some(MemberRole::Bot),
+                Ok(CheckAddPolicy),
+            ),
             (
                 "open",
                 &[(1, "owner"), (2, "bot")],
@@ -528,15 +540,15 @@ mod tests {
                 None,
                 2,
                 Some(MemberRole::Bot),
-                Ok(CheckAddPolicy),
+                Err(E::GuestCannotAdd),
             ),
             // An absent role tag requests no change, so the role-change gate
-            // never fires even for an unprivileged actor.
+            // never fires even for an unprivileged member.
             (
                 "open",
-                &[(1, "owner"), (2, "member")],
-                9,
-                None,
+                &[(1, "owner"), (2, "member"), (3, "member")],
+                3,
+                Some(Member),
                 2,
                 None,
                 Ok(CheckAddPolicy),
@@ -556,7 +568,8 @@ mod tests {
                 Some(Admin),
                 Err(E::SelfJoinAboveJoinRole),
             ),
-            // A non-member may still add someone else with an ordinary role.
+            // A non-member adds nobody but themselves, even in an open
+            // channel (Estiva: only a team's members add someone to it).
             (
                 "open",
                 &[(1, "owner")],
@@ -564,7 +577,16 @@ mod tests {
                 None,
                 5,
                 Some(Member),
-                Ok(CheckAddPolicy),
+                Err(E::GuestCannotAdd),
+            ),
+            (
+                "open",
+                &[(1, "owner")],
+                9,
+                None,
+                5,
+                None,
+                Err(E::GuestCannotAdd),
             ),
             // A guest cannot promote themselves.
             (
@@ -616,8 +638,7 @@ mod tests {
                 Some(Member),
                 Err(E::GuestCannotAdd),
             ),
-            // A non-member cannot promote a guest, although they may add a
-            // new member to an open channel.
+            // A non-member cannot promote a guest either.
             (
                 "open",
                 &[(1, "owner"), (2, "guest")],
@@ -625,7 +646,7 @@ mod tests {
                 None,
                 2,
                 Some(Member),
-                Err(E::RoleChangeDenied),
+                Err(E::GuestCannotAdd),
             ),
             (
                 "open",
@@ -666,8 +687,8 @@ mod tests {
         }
     }
 
-    /// Adding someone else is a write: guests never may, and non-members
-    /// may only where joining gives `member`. A joiner may ask for
+    /// Adding someone else is a write: guests and non-members never may. A
+    /// joiner may ask for
     /// `join_role` or lower.
     #[test]
     fn join_role_put_user_table() {
@@ -705,8 +726,9 @@ mod tests {
                 Err(E::GuestCannotAdd),
             ),
             (J::Member, Some(Guest), 5, None, Err(E::GuestCannotAdd)),
-            // A non-member may add others only where joining gives member.
-            (J::Member, None, 5, Some(Member), Ok(CheckAddPolicy)),
+            // A non-member adds nobody but themselves, whatever joining gives.
+            (J::Member, None, 5, Some(Member), Err(E::GuestCannotAdd)),
+            (J::Member, None, 5, None, Err(E::GuestCannotAdd)),
             (J::Guest, None, 5, Some(Guest), Err(E::GuestCannotAdd)),
             (J::Guest, None, 5, None, Err(E::GuestCannotAdd)),
             // A non-member joining an announce channel gets guest only.

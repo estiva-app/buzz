@@ -90,3 +90,5 @@ pub mod fields;
 
 /// Estiva: the words search reads of a file's current fields (SPEC §6.13, §13.3).
 pub mod file_search;
+/// Estiva: a Folder's listing and the roles its entries carry (SPEC §3.3).
+pub mod listing;

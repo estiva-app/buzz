@@ -66,6 +66,40 @@ pub(crate) async fn create_channel(
     channel_id
 }
 
+/// The owner starts the group's listing with an empty `kind:1852` `set`,
+/// which makes it a team: the only group a `kind:9000` goes into (Estiva,
+/// SPEC §3.3).
+pub(crate) async fn start_listing(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    owner: &Keys,
+    channel_id: Uuid,
+) {
+    let event = EventBuilder::new(Kind::Custom(1852), "")
+        .tags([
+            Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+            Tag::parse(["op", "set"]).unwrap(),
+        ])
+        .sign_with_keys(owner)
+        .expect("sign 1852");
+    let result = ingest_event(state, tenant, event, http_auth(owner))
+        .await
+        .unwrap_or_else(|error| panic!("start listing: {error:?}"));
+    assert!(result.accepted, "start listing: {}", result.message);
+}
+
+/// [`create_channel`], then [`start_listing`]: a team.
+pub(crate) async fn create_team(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    extra: &[&[&str]],
+) -> Uuid {
+    let channel_id = create_channel(state, tenant, keys, extra).await;
+    start_listing(state, tenant, keys, channel_id).await;
+    channel_id
+}
+
 /// The current relay-signed group-state event of `kind` for `channel_id`.
 pub(crate) async fn group_state_tags(
     state: &AppState,
@@ -198,7 +232,7 @@ async fn creator_tag_survives_ownership_transfer() {
     let tenant = community(&state, "group-state-creator").await;
     let creator = Keys::generate();
     let successor = Keys::generate();
-    let channel_id = create_channel(&state, &tenant, &creator, &[]).await;
+    let channel_id = create_team(&state, &tenant, &creator, &[]).await;
 
     // Add the successor as owner, then the creator leaves.
     let channel_hex = channel_id.to_string();
@@ -467,7 +501,7 @@ async fn admins_can_change_labels() {
     let tenant = community(&state, "group-state-label-admin").await;
     let owner = Keys::generate();
     let admin = Keys::generate();
-    let channel_id = create_channel(&state, &tenant, &owner, &[&["t", "keep"]]).await;
+    let channel_id = create_team(&state, &tenant, &owner, &[&["t", "keep"]]).await;
     let grant = EventBuilder::new(Kind::Custom(9000), "")
         .tags([
             Tag::parse(["h", &channel_id.to_string()]).unwrap(),

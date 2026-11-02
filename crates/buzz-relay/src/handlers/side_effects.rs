@@ -1506,8 +1506,62 @@ pub(crate) async fn validate_folder_command(
     {
         anyhow::bail!("only the group's owners and admins start its Folder listing");
     }
+    if folder_command_touches_roles(tenant, state, channel_id, event).await?
+        && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
+    {
+        anyhow::bail!("{ONLY_MEMBERS_MARK}");
+    }
     Ok(())
 }
+
+/// The refusal of a mark, an unmark, or a move or removal of a space, by
+/// somebody who is not a member of the team (SPEC §3.3).
+const ONLY_MEMBERS_MARK: &str = "only the team's members mark or unmark its spaces";
+
+/// Whether a `kind:1852` changes the team's marks, read against the listing
+/// the relay holds now (`buzz_core::listing::touches_roles`).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/anyone-may-join-an-open-team-and-only-its-members-add-or-mark.md
+async fn folder_command_touches_roles(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    event: &Event,
+) -> anyhow::Result<bool> {
+    let op = extract_tag_value(event, "op").unwrap_or_default();
+    let named = folder_entries(event);
+    let current = read_folder_state(tenant, state, channel_id)
+        .await?
+        .as_ref()
+        .map(folder_contents_of)
+        .unwrap_or_default();
+    Ok(buzz_core::listing::next(&op, &current, &named)
+        .is_some_and(|next| buzz_core::listing::touches_roles(&current, &next, &named)))
+}
+
+/// Whether `actor` is on the team's roster with a role that may write, the
+/// same test `decide_member_put` applies to adding someone.
+async fn is_posting_member(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    let members = state.db.get_members(tenant.community(), channel_id).await?;
+    Ok(members.iter().any(|m| {
+        m.pubkey == actor
+            && m.role
+                .parse::<MemberRole>()
+                .is_ok_and(|role| role.can_post())
+    }))
+}
+
+/// One lock per Folder, held while a command reads the listing and writes the
+/// next one, so two commands never build on the same listing and lose one —
+/// a mark included. Process-local: commands that reach two relay processes
+/// at once can still race, as every command did before.
+static FOLDER_COMMAND_LOCKS: std::sync::LazyLock<
+    dashmap::DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>,
+> = std::sync::LazyLock::new(dashmap::DashMap::new);
 
 /// Apply a `kind:1852` Folder command and emit the new `kind:30890` state.
 ///
@@ -1543,34 +1597,42 @@ async fn handle_folder_command(
     // the folder's, so it is preserved rather than sorted.
     let named = folder_entries(event);
 
+    let lock = FOLDER_COMMAND_LOCKS.entry(channel_id).or_default().clone();
+    let applied = {
+        let _held = lock.lock().await;
+        apply_folder_command(tenant, event, state, channel_id, &op, &named).await
+    };
+    drop(lock);
+    // Forget the Folder's lock once nobody holds or waits on it.
+    FOLDER_COMMAND_LOCKS.remove_if(&channel_id, |_, lock| Arc::strong_count(lock) == 1);
+    applied
+}
+
+/// Build a Folder's next listing from the one it holds and write it, under
+/// the Folder's lock.
+async fn apply_folder_command(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    op: &str,
+    named: &[FolderEntry],
+) -> anyhow::Result<()> {
     // One read of the existing state, used for both the contents and the name.
-    let existing = load_folder_state(tenant, state, channel_id).await;
+    let existing = read_folder_state(tenant, state, channel_id).await?;
     let current: Vec<FolderEntry> = existing
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    let next: Vec<FolderEntry> = match op.as_str() {
-        "set" => dedup_preserving_order(named),
-        "add" => {
-            let mut out = current.clone();
-            for address in named {
-                if !out.contains(&address) {
-                    out.push(address);
-                }
-            }
-            out
-        }
-        "remove" => current
-            .iter()
-            .filter(|a| !named.contains(a))
-            .cloned()
-            .collect(),
-        other => {
-            return Err(anyhow::anyhow!(
-                "unknown folder op {other:?}: expected add, remove or set"
-            ))
-        }
-    };
+    let next = buzz_core::listing::next(op, &current, named)
+        .ok_or_else(|| anyhow::anyhow!("unknown folder op {op:?}: expected add, remove or set"))?;
+    // Validated before it was stored, against the listing then; a member's
+    // mark may have landed since. Applying it now would undo that mark.
+    if buzz_core::listing::touches_roles(&current, &next, named)
+        && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
+    {
+        anyhow::bail!("{ONLY_MEMBERS_MARK}: not applied");
+    }
 
     // A command never names the Folder (`validate_folder_command`), so the
     // state keeps the name it has: moving a file must not blank it.
@@ -1581,24 +1643,17 @@ async fn handle_folder_command(
     Ok(())
 }
 
-/// One entry of a Folder's listing: `("a", <address>)` names an old-shape file
-/// by its address, `("o", <d>)` a file by its id (Estiva, record
-/// a-file-is-named-by-its-id-in-a-capital-and-small-tag). Both kinds share one
-/// order, and an entry is kept as its tag, so the state reads back as written.
-pub(crate) type FolderEntry = (String, String);
+/// One entry of a Folder's listing: `a` names an old-shape file by its
+/// address, `o` a file by its id (Estiva, record
+/// a-file-is-named-by-its-id-in-a-capital-and-small-tag), either with the role
+/// the team gave it. Both kinds share one order, and an entry is kept as its
+/// tag, so the state reads back as written.
+pub(crate) use buzz_core::listing::Entry as FolderEntry;
 
 /// The `a` and `o` entries an event names, in order, empty values skipped.
 fn folder_entries(event: &Event) -> Vec<FolderEntry> {
-    event
-        .tags
-        .iter()
-        .filter_map(|t| {
-            let name = t.kind().to_string();
-            let value = t.content()?;
-            (matches!(name.as_str(), "a" | "o") && !value.is_empty())
-                .then(|| (name, value.to_string()))
-        })
-        .collect()
+    let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    buzz_core::listing::entries(&tags)
 }
 
 #[cfg(test)]
@@ -1623,26 +1678,17 @@ mod folder_entry_tests {
             )
             .sign_with_keys(&Keys::generate())
             .unwrap();
-        let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+        let entries = folder_entries(&event);
+        let tags: Vec<Vec<&str>> = entries.iter().map(|e| e.to_tag()).collect();
         assert_eq!(
-            folder_entries(&event),
+            tags,
             vec![
-                pair("a", "30851:aa:x"),
-                pair("o", "5f0c"),
-                pair("a", "30840:aa:y")
+                vec!["a", "30851:aa:x"],
+                vec!["o", "5f0c"],
+                vec!["a", "30840:aa:y"]
             ]
         );
     }
-}
-
-fn dedup_preserving_order(addresses: Vec<FolderEntry>) -> Vec<FolderEntry> {
-    let mut out: Vec<FolderEntry> = Vec::with_capacity(addresses.len());
-    for address in addresses {
-        if !out.contains(&address) {
-            out.push(address);
-        }
-    }
-    out
 }
 
 /// The `30890` this relay currently holds for a Folder, if any.
@@ -1655,12 +1701,26 @@ pub(crate) async fn load_folder_state(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> Option<buzz_core::StoredEvent> {
-    state
-        .db
-        .query_events(&folder_state_query(tenant, channel_id))
+    read_folder_state(tenant, state, channel_id)
         .await
         .ok()
-        .and_then(|events| events.into_iter().next())
+        .flatten()
+}
+
+/// The `30890` this relay holds for a Folder. Unlike [`load_folder_state`],
+/// a failed read is an error, never "none": a rule that reads the listing
+/// must not decide on an empty one it never read.
+async fn read_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
+    Ok(state
+        .db
+        .query_events(&folder_state_query(tenant, channel_id))
+        .await?
+        .into_iter()
+        .next())
 }
 
 /// Whether this relay holds a `30890` for the Folder. Unlike
@@ -1670,11 +1730,9 @@ pub(crate) async fn holds_folder_state(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<bool> {
-    Ok(!state
-        .db
-        .query_events(&folder_state_query(tenant, channel_id))
+    Ok(read_folder_state(tenant, state, channel_id)
         .await?
-        .is_empty())
+        .is_some())
 }
 
 /// The relay-signed `kind:30890` listing of `channel_id`, if any.
@@ -1718,8 +1776,8 @@ pub(crate) async fn emit_folder_state(
     if let Some(name) = name {
         tags.push(Tag::parse(["name", name])?);
     }
-    for (tag, value) in contents {
-        tags.push(Tag::parse([tag.as_str(), value.as_str()])?);
+    for entry in contents {
+        tags.push(Tag::parse(entry.to_tag())?);
     }
 
     // An addressable replacement must not go backwards in time, and two
@@ -2126,6 +2184,20 @@ pub(crate) async fn validate_put_user(
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if channel.archived_at.is_some() {
         anyhow::bail!("channel is archived");
+    }
+    // Estiva: an add goes into a team only — a stream or forum holding its
+    // relay-signed listing (SPEC §3.3) — never a DM or another group, so an
+    // app allowed to add people to a team cannot add them anywhere else.
+    // Decided by Miky, 2026-11-02 (TEA-3).
+    use buzz_core::channel::ChannelType;
+    let is_team = (channel.channel_type == ChannelType::Stream.as_str()
+        || channel.channel_type == ChannelType::Forum.as_str())
+        && holds_folder_state(tenant, state, channel_id).await?;
+    if !is_team {
+        anyhow::bail!(
+            "only a team takes an add: this {} is not a team",
+            channel.channel_type
+        );
     }
     let targets = put_user_targets(event)?;
 

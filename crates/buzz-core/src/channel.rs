@@ -288,8 +288,8 @@ pub enum MemberPutDenial {
     NotAMember,
     /// A non-elevated actor asked for owner or admin.
     ElevatedRoleGrant,
-    /// A guest, or a non-member where joining does not give `member`, tried
-    /// to add someone else. Adding people is a write.
+    /// A guest or a non-member tried to add someone else. Adding people is
+    /// a write, and only a team's members add someone to it (Estiva).
     GuestCannotAdd,
     /// A non-member adding themselves asked for a role above `join_role`.
     SelfJoinAboveJoinRole,
@@ -300,7 +300,7 @@ pub enum MemberPutDenial {
 /// Decide a kind:9000 add or role change, and the role to store.
 ///
 /// This is the one definition of the admission rules: a guest never adds
-/// anyone; a non-member adds others only where joining gives `member`; a
+/// anyone; a non-member adds nobody but themselves; a
 /// joiner gets `join_role` or a lower role it asks for; only owners and admins
 /// grant elevated roles; and an active role changes only as
 /// [`MemberRole::may_change_role`] allows. With no `role` tag, an active member
@@ -331,11 +331,10 @@ pub fn decide_member_put(put: MemberPut<'_>) -> Result<MemberRole, MemberPutDeni
         return Err(MemberPutDenial::ElevatedRoleGrant);
     }
     if !put.target_is_actor {
-        let may_add = match put.actor_role {
-            Some(role) => role.can_post(),
-            None => put.join_role == ChannelJoinRole::Member,
-        };
-        if !may_add {
+        // Estiva: a non-member never adds someone else, where Buzz let them
+        // wherever joining gives `member`.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/anyone-may-join-an-open-team-and-only-its-members-add-or-mark.md
+        if !put.actor_role.is_some_and(|role| role.can_post()) {
             return Err(MemberPutDenial::GuestCannotAdd);
         }
     }

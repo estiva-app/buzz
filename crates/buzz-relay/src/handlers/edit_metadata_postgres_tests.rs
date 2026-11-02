@@ -468,14 +468,14 @@ async fn only_owners_and_admins_start_a_folder_listing() {
     let owner = Keys::generate();
     let member = Keys::generate();
     let group = create_channel(&state, &tenant, &owner, &[]).await;
-    let add = EventBuilder::new(Kind::Custom(9000), "")
-        .tags([
-            Tag::parse(["h", &group.to_string()]).unwrap(),
-            Tag::public_key(member.public_key()),
-        ])
-        .sign_with_keys(&owner)
-        .expect("sign 9000");
-    let (accepted, message) = outcome(ingest_event(&state, &tenant, add, http_auth(&owner)).await);
+    // The member joins: before its listing the group is no team, so nobody
+    // may add them (a 9000 goes into a team only).
+    let join = EventBuilder::new(Kind::Custom(9021), "")
+        .tags([Tag::parse(["h", &group.to_string()]).unwrap()])
+        .sign_with_keys(&member)
+        .expect("sign 9021");
+    let (accepted, message) =
+        outcome(ingest_event(&state, &tenant, join, http_auth(&member)).await);
     assert!(accepted, "{message}");
     let command = |channel: Uuid, signer: &Keys, d: &str| {
         EventBuilder::new(Kind::Custom(1852), "")

@@ -246,3 +246,45 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
         ]
     );
 }
+
+/// An outsider's mark that reaches the apply step, as one does when the
+/// listing or the roster changed after it was validated, is not applied.
+/// Mutation: drop the apply step's member check → the mark lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_outsiders_mark_is_not_applied_after_validation() {
+    let (state, tenant, owner, outsider, team) = team("space-apply").await;
+    let h = team.to_string();
+    let topic = format!("30840:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1852,
+            &[&["h", &h], &["op", "add"], &["a", &topic]],
+        )
+        .await,
+    );
+
+    let mark = signed(
+        &outsider,
+        1852,
+        &[&["h", &h], &["op", "add"], &["a", &topic, "", "space"]],
+    );
+    let applied =
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &mark, &state).await;
+    assert!(
+        applied
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("not applied")),
+        "{applied:?}"
+    );
+    let listing = group_state_tags(&state, &tenant, team, 30890).await;
+    assert!(
+        listing
+            .iter()
+            .any(|t| t.as_slice() == ["a", topic.as_str()]),
+        "{listing:?}"
+    );
+}

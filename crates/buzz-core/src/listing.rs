@@ -31,6 +31,17 @@ impl Entry {
         }
     }
 
+    /// Whether two entries name one file: the same tag and value, or an `o`
+    /// of `<d>` and an `a` ending `:<d>`. Two addresses are one file only
+    /// when they are equal, whatever their `d`.
+    pub fn is(&self, other: &Entry) -> bool {
+        if self.tag == other.tag {
+            self.value == other.value
+        } else {
+            self.file() == other.file()
+        }
+    }
+
     /// The entry as tag elements: the role, when there is one, after an empty
     /// third.
     pub fn to_tag(&self) -> Vec<&str> {
@@ -87,7 +98,7 @@ pub fn next(op: &str, current: &[Entry], named: &[Entry]) -> Option<Vec<Entry>> 
             return Some(
                 current
                     .iter()
-                    .filter(|e| !named.iter().any(|n| n.file() == e.file()))
+                    .filter(|e| !named.iter().any(|n| n.is(e)))
                     .cloned()
                     .collect(),
             )
@@ -95,7 +106,7 @@ pub fn next(op: &str, current: &[Entry], named: &[Entry]) -> Option<Vec<Entry>> 
         _ => return None,
     };
     for entry in named {
-        match out.iter_mut().find(|e| e.file() == entry.file()) {
+        match out.iter_mut().find(|e| e.is(entry)) {
             Some(listed) if op == "add" => listed.role = entry.role.clone(),
             Some(_) => {}
             None => out.push(entry.clone()),
@@ -108,9 +119,9 @@ pub fn next(op: &str, current: &[Entry], named: &[Entry]) -> Option<Vec<Entry>> 
 /// (SPEC §3.3): it names an entry with a role, or the listing it leaves gives
 /// an entry a role, or changes or removes one that carried one.
 pub fn touches_roles(current: &[Entry], next: &[Entry], named: &[Entry]) -> bool {
-    let role_of = |list: &[Entry], file: &str| {
+    let role_of = |list: &[Entry], entry: &Entry| {
         list.iter()
-            .find(|e| e.file() == file)
+            .find(|e| e.is(entry))
             .and_then(|e| e.role.clone())
     };
     named.iter().any(|e| e.role.is_some())
@@ -118,7 +129,7 @@ pub fn touches_roles(current: &[Entry], next: &[Entry], named: &[Entry]) -> bool
             .iter()
             .chain(next)
             .filter(|e| e.role.is_some())
-            .any(|e| role_of(current, e.file()) != role_of(next, e.file()))
+            .any(|e| role_of(current, e) != role_of(next, e))
 }
 
 #[cfg(test)]
@@ -214,6 +225,21 @@ mod tests {
                 vec![space(), other()],
                 vec![other()],
                 vec![space()],
+                false,
+            ),
+            // Two addresses sharing a `d` are two files.
+            (
+                "add",
+                vec![space()],
+                vec![e("a", "30851:bb:t1", None)],
+                vec![space(), e("a", "30851:bb:t1", None)],
+                false,
+            ),
+            (
+                "remove",
+                vec![space(), other()],
+                vec![e("a", "30851:bb:t1", None)],
+                vec![space(), other()],
                 false,
             ),
             // Marking, re-marking, unmarking, in either form.

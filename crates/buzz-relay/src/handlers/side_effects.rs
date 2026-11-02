@@ -1598,19 +1598,37 @@ async fn handle_folder_command(
     let named = folder_entries(event);
 
     let lock = FOLDER_COMMAND_LOCKS.entry(channel_id).or_default().clone();
-    let _held = lock.lock().await;
+    let applied = {
+        let _held = lock.lock().await;
+        apply_folder_command(tenant, event, state, channel_id, &op, &named).await
+    };
+    drop(lock);
+    // Forget the Folder's lock once nobody holds or waits on it.
+    FOLDER_COMMAND_LOCKS.remove_if(&channel_id, |_, lock| Arc::strong_count(lock) == 1);
+    applied
+}
 
+/// Build a Folder's next listing from the one it holds and write it, under
+/// the Folder's lock.
+async fn apply_folder_command(
+    tenant: &TenantContext,
+    event: &Event,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    op: &str,
+    named: &[FolderEntry],
+) -> anyhow::Result<()> {
     // One read of the existing state, used for both the contents and the name.
     let existing = load_folder_state(tenant, state, channel_id).await;
     let current: Vec<FolderEntry> = existing
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    let next = buzz_core::listing::next(&op, &current, &named)
+    let next = buzz_core::listing::next(op, &current, named)
         .ok_or_else(|| anyhow::anyhow!("unknown folder op {op:?}: expected add, remove or set"))?;
     // Validated before it was stored, against the listing then; a member's
     // mark may have landed since. Applying it now would undo that mark.
-    if buzz_core::listing::touches_roles(&current, &next, &named)
+    if buzz_core::listing::touches_roles(&current, &next, named)
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}: not applied");

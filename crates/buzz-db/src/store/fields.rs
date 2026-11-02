@@ -1,7 +1,7 @@
 //! Estiva: a file's fields, each kept in order (SPEC §6.2, §6.13).
 //!
-//! There is no heads table (`docs/database.md` holds new tenant-owned tables
-//! back for now). Each field's current change is folded from the stored
+//! There is no heads table: search keeps only the words of each file's current
+//! fields, in `file_search`. Each field's current change is folded from the stored
 //! `kind:1851`s whenever it is needed, reading their light tags only, never a
 //! `value`: under a per-file lock to check a change's `prev`, and for every
 //! file at once to answer a list. Deleted changes drop out by `deleted_at`.
@@ -45,7 +45,7 @@ const LIGHT_TAGS: &str = "jsonb_path_query_array(tags, \
 const ROOT_TAGS: &str = "jsonb_path_query_array(tags, \
      'strict $[*] ? (@.size() >= 2 && (@[0] == \"h\" || @[0] == \"buzz-channel\"))', '{}', true)";
 
-fn tags_of(value: serde_json::Value) -> Vec<Vec<String>> {
+pub(crate) fn tags_of(value: serde_json::Value) -> Vec<Vec<String>> {
     let serde_json::Value::Array(tags) = value else {
         return Vec::new();
     };
@@ -108,7 +108,7 @@ async fn load_root(
 /// `P` is left out, as a reader ignores it (§11.8). Every change stored since
 /// ingest parses changes is well formed; one stored before that a reader would
 /// skip could hide an older change of its field.
-async fn load_changes(
+pub(crate) async fn load_changes(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     addresses: &[String],
@@ -160,7 +160,7 @@ async fn load_changes(
 
 /// The per-file lock every checked change takes, so two changes to one file
 /// are checked one after the other.
-async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
+pub(crate) async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
     let key = crate::store::replaceable::event_replacement_lock_key(
         tx.community(),
         KIND_LL_CHANGE as i32,
@@ -281,6 +281,15 @@ pub(crate) async fn insert_change_checked(
         return Ok((stored, ChangeWriteStatus::Duplicate));
     }
     crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+    // Search reads the new words in this write, so they are findable once
+    // its `OK` is sent (§6.13).
+    if change
+        .fields
+        .iter()
+        .any(|f| buzz_core::file_search::changes_words(&f.name))
+    {
+        crate::store::file_search::reindex_file(&mut tx, &change.file).await?;
+    }
     tx.commit().await?;
     Ok((stored, ChangeWriteStatus::Inserted))
 }

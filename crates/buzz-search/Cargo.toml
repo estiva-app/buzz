@@ -9,6 +9,7 @@ description = "Postgres full-text search for Buzz, scoped by community"
 
 [dependencies]
 buzz-core   = { workspace = true }
+buzz-db     = { workspace = true }
 buzz-datastore-tracing = { workspace = true }
 sqlx        = { workspace = true }
 uuid        = { workspace = true }
@@ -17,6 +18,6 @@ tracing     = { workspace = true }
 metrics     = { workspace = true }
 
 [dev-dependencies]
-buzz-db     = { workspace = true }
+nostr       = { workspace = true }
 tokio       = { workspace = true }
 serde_json  = { workspace = true }

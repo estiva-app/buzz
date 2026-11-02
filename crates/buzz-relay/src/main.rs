@@ -1330,6 +1330,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         None
     };
 
+    // Estiva: fill the file search index, then advertise it (SPEC §6.13).
+    tokio::spawn(buzz_relay::file_search_backfill::run(Arc::clone(&state)));
+
     // Registration cleanup is independent of configured routes. Delivery is
     // opt-in, while accepted events populate the outbox transactionally.
     tokio::spawn(buzz_relay::operator_listener::run_reaper(Arc::clone(

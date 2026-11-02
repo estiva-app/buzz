@@ -438,6 +438,16 @@ async fn replace_parameterized_event_in_transaction_impl(
     if status == ParameterizedReplaceStatus::Inserted {
         crate::store::event_follow_up::after_admitted_insert(tx, incoming_id, kind_i32, channel_id)
             .await?;
+        // Estiva: a new first record can move a file's home or rename it, so
+        // search reads every field of it again in this write (§6.13).
+        if buzz_core::file_search::is_indexed_kind(kind_i32 as u32) {
+            let file = buzz_core::fields::FileAddress {
+                kind: kind_i32 as u32,
+                pubkey: event.pubkey.to_hex(),
+                d: d_tag.to_owned(),
+            };
+            crate::store::file_search::reindex_file(tx, &file).await?;
+        }
     }
 
     Ok(ParameterizedReplaceResult::new(

@@ -41,6 +41,10 @@ pub struct RelayInfo {
     /// Estiva's `omit` list option. The files fence is never advertised.
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub artifacts: serde_json::Value,
+    /// Estiva: the types the list read (`"fields": "newest"`) finds by their
+    /// words (SPEC §6.13), present once every file of them is indexed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_search: Option<serde_json::Value>,
     /// Relay operator's public key (hex), if published.
     pub pubkey: Option<String>,
     /// Contact address for the relay operator.
@@ -302,6 +306,7 @@ impl RelayInfo {
                     "max_offset": buzz_core::artifact::MAX_OFFSET, "max_filters": 1, "query_timeout_ms": 2000
                 })
             },
+            file_search: None,
             pubkey: None,
             contact: None,
             supported_nips,
@@ -396,6 +401,12 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
+    if state
+        .file_search_ready
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        info.file_search = Some(crate::api::bridge::file_search_descriptor());
+    }
     if let Ok(tenant) = crate::tenant::bind_community(&state.db, raw_host).await {
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_CHANNELS, MAX_INTENTS};
@@ -544,6 +555,24 @@ mod tests {
         }
         assert_ne!(docs[0], docs[1], "enforce advertises NIP-FI");
         assert_eq!(docs[2], docs[1]);
+    }
+
+    /// Estiva: `file_search` is advertised only once the backfill has indexed
+    /// every file (SPEC §6.13); before, an app searches by title.
+    #[tokio::test]
+    async fn file_search_is_advertised_only_after_the_backfill() {
+        use std::sync::atomic::Ordering;
+        let state =
+            crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
+        let doc = |state| async move {
+            serde_json::to_value(super::nip11_document(state, "relay.example").await).unwrap()
+        };
+        assert!(doc(&state).await.get("file_search").is_none());
+        state.file_search_ready.store(true, Ordering::Release);
+        assert_eq!(
+            doc(&state).await["file_search"],
+            serde_json::json!({"types": ["osnova.project"], "max_page_size": 20})
+        );
     }
 
     use super::*;

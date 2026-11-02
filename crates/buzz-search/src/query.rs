@@ -330,9 +330,9 @@ fn push_word_start_tsquery(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]
     }
 }
 
-/// How many typed words appear as whole words, for ranking: "Leaf 1" lists
-/// "Leaf 1" above "Leaf probe 123830".
-fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) {
+/// How many typed words appear as whole words of `column`, for ranking:
+/// "Leaf 1" lists "Leaf 1" above "Leaf probe 123830".
+fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, column: &str, terms: &[Term]) {
     let words: Vec<&String> = terms
         .iter()
         .filter_map(|t| match t {
@@ -349,11 +349,57 @@ fn push_whole_word_count(qb: &mut QueryBuilder<sqlx::Postgres>, terms: &[Term]) 
         if i > 0 {
             qb.push(" + ");
         }
-        qb.push("(search_tsv @@ plainto_tsquery('simple', ");
+        qb.push(format!("({column} @@ plainto_tsquery('simple', "));
         qb.push_bind(word.clone());
         qb.push("))::int");
     }
     qb.push(")");
+}
+
+/// Estiva: the [`SearchMode::WordStart`] rule as SQL for the search over a
+/// file's current fields (SPEC §6.13), so both searches read typing alike.
+#[derive(Debug)]
+pub struct WordStartSql {
+    terms: Vec<Term>,
+}
+
+impl WordStartSql {
+    /// The typed text's terms; `None` when it names no word to find, which
+    /// matches nothing (an exclusion-only query included).
+    pub fn new(text: &str) -> Option<Self> {
+        let terms = parse_word_start(&normalized_search_text(text)?);
+        has_positive_term(&terms).then_some(Self { terms })
+    }
+}
+
+impl buzz_db::file_search::SearchSql for WordStartSql {
+    fn push_tsquery(&self, qb: &mut QueryBuilder<sqlx::Postgres>) {
+        push_word_start_tsquery(qb, &self.terms);
+    }
+    fn push_any_tsquery(&self, qb: &mut QueryBuilder<sqlx::Postgres>) {
+        // `new` keeps only typing with a word or phrase, so this is never empty.
+        let positive = self
+            .terms
+            .iter()
+            .filter(|t| matches!(t, Term::Word(_) | Term::Phrase(_)));
+        for (i, term) in positive.enumerate() {
+            if i > 0 {
+                qb.push(" || ");
+            }
+            match term {
+                Term::Word(word) => push_prefix_lexemes(qb, word),
+                Term::Phrase(phrase) => {
+                    qb.push("phraseto_tsquery('simple', ");
+                    qb.push_bind(phrase.clone());
+                    qb.push(")");
+                }
+                Term::Exclude(_) | Term::ExcludePhrase(_) => {}
+            }
+        }
+    }
+    fn push_whole_words(&self, qb: &mut QueryBuilder<sqlx::Postgres>, column: &str) {
+        push_whole_word_count(qb, column, &self.terms);
+    }
 }
 fn normalized_search_text(q: &str) -> Option<String> {
     let trimmed = q.trim();
@@ -439,7 +485,7 @@ pub async fn search(pool: &PgPool, query: &SearchQuery) -> Result<SearchResult, 
     );
     if let Some(terms) = &word_start_terms {
         qb.push(", ");
-        push_whole_word_count(&mut qb, terms);
+        push_whole_word_count(&mut qb, "search_tsv", terms);
         qb.push(" AS whole_words");
     }
     qb.push(" FROM events CROSS JOIN LATERAL (SELECT ");

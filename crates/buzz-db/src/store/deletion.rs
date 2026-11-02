@@ -88,6 +88,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "delivery_log",
     "event_mentions",
     "events",
+    "file_search",
     "git_repo_names",
     "join_policy_acceptances",
     "moderation_actions",
@@ -149,6 +150,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "delivery_log",
     "artifact_heads",
     "artifact_revisions",
+    "file_search",
     "events",
     "parameterized_event_watermarks",
     "git_repo_names",
@@ -4430,7 +4432,10 @@ mod postgres_tests {
         })
         .await
         .expect("connect isolated migration DB");
-        crate::migration::run_migrations_through(&db.pool, 66)
+        // Every migration, so each table in `EXPECTED_SCOPED_TABLES` exists:
+        // a later one may add a tenant table with no fence (Estiva: 1005's
+        // `file_search`).
+        crate::migration::run_migrations(&db.pool)
             .await
             .expect("migrate with fence objects present");
         let store = db.deletion_store();
@@ -4501,10 +4506,12 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
             store.validate_catalog().await.expect("deletion catalog");
             let inventory = store.inventory_schema(community).await.expect("inventory");
             assert_eq!(inventory.scoped_tables.len(), EXPECTED_SCOPED_TABLES.len());
+            // Estiva: `file_search` is the one tenant table created with no
+            // fence (docs/database.md's checklist).
             assert_eq!(
                 inventory.fenced_tables.len(),
                 if objects_present {
-                    EXPECTED_SCOPED_TABLES.len()
+                    EXPECTED_SCOPED_TABLES.len() - 1
                 } else {
                     0
                 }
@@ -8487,6 +8494,109 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
         .fetch_one(&db.pool)
         .await
         .expect("count relay admin rows")
+    }
+
+    async fn file_search_rows(db: &Db, community: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM file_search WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(&db.pool)
+            .await
+            .expect("count file_search rows")
+    }
+
+    /// Estiva: `file_search` is a tenant table with no fence. Its only writer,
+    /// `file_search::reindex_file`, needs an `AdmittedTx`, which deletion
+    /// refuses once quiescing starts; the purge removes its rows, and logical
+    /// verification fails on one left behind.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn file_search_writes_stop_at_quiescing_and_the_purge_removes_its_rows() {
+        let (db, store) = store().await;
+        let (request, _) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        let seed = |d: &'static str| {
+            sqlx::query(
+                "INSERT INTO file_search \
+                   (community_id, file_kind, file_pubkey, file_d, home, search_tsv, search_text) \
+                 VALUES ($1, 30850, $2, $3, NULL, to_tsvector('simple', 'launch'), '')",
+            )
+            .bind(community)
+            .bind([7u8; 32].as_slice())
+            .bind(d)
+        };
+        seed("p1").execute(&db.pool).await.expect("seed row");
+        let live = store
+            .inventory_schema(request.community_id)
+            .await
+            .expect("inventory");
+        assert_eq!(live.row_counts.get("file_search"), Some(&1));
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        assert!(
+            crate::begin_community_write_transaction(
+                &db.pool,
+                request.community_id,
+                crate::observability::WriterOperation::Maintenance,
+            )
+            .await
+            .is_err(),
+            "no admitted transaction, so no index write, once quiescing starts"
+        );
+        // The backfill, the other writer, skips a community whose deletion
+        // has started and writes nothing.
+        assert_eq!(
+            db.backfill_file_search(request.community_id)
+                .await
+                .expect("backfill skips a quiescing community"),
+            crate::file_search::BackfillCount::default()
+        );
+        assert_eq!(file_search_rows(&db, community).await, 1);
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(
+                &token,
+                &empty_storage_manifest(request.community_id),
+            )
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("file_search"), Some(&1));
+        assert_eq!(file_search_rows(&db, community).await, 0);
+
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        seed("straggler")
+            .execute(&db.pool)
+            .await
+            .expect("seed straggler");
+        let err = store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect_err("a straggler file_search row must fail verification");
+        assert!(
+            err.to_string().contains("file_search"),
+            "unexpected verification error: {err}"
+        );
     }
 
     /// Report-backed staff actions FK `moderation_reports`, and outbox rows FK

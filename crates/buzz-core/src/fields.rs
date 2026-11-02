@@ -43,10 +43,50 @@ pub const TEXT_FIELD: &str = "description";
 /// The field whose `true` takes a file off a list (§6.5).
 pub const DELETED_FIELD: &str = "deleted";
 
-/// Who is on a file is kept beside it (§11.8): never in a `set`, never needs a
-/// `prev`, never a field's current change.
+/// The prefix of a person's level on a place, `follow:<P>` (§11.8).
+pub const FOLLOW_PREFIX: &str = "follow:";
+
+/// Who is on a file, and at what level, is kept beside it (§11.8): never in a
+/// `set`, never needs a `prev`, never a field's current change.
 pub fn is_member_field(name: &str) -> bool {
-    name.starts_with("member:")
+    name.starts_with("member:") || name.starts_with(FOLLOW_PREFIX)
+}
+
+/// The relay's refusal of a `kind:1851` that sets a membership field the
+/// wrong way (§11.8), whatever its `a` names — a team's chat is its `39000`
+/// address, which [`parse_change`] does not keep: a `member:` or `follow:`
+/// inside a `set`; a `follow:<P>` not signed by `P`, where `P` is the
+/// signer's lowercase hex exactly; and a `follow:<P>` whose value is not
+/// `all`, `important` or empty, since not following is never public.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-level-on-a-place-is-theirs-alone.md
+pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<String> {
+    let named = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+    };
+    if named("set")
+        .filter_map(|t| t.get(1))
+        .any(|name| is_member_field(name))
+    {
+        return Some(invalid("member: and follow: are never in a set"));
+    }
+    for name in named("field").filter_map(|t| t.get(1)) {
+        let Some(person) = name.strip_prefix(FOLLOW_PREFIX) else {
+            continue;
+        };
+        if person != signer {
+            return Some("restricted: only the person a follow: field names may set it".into());
+        }
+        match named("value")
+            .next()
+            .and_then(|t| t.get(1))
+            .map(String::as_str)
+        {
+            Some("all" | "important" | "") => {}
+            _ => return Some(invalid("follow: is all, important or empty")),
+        }
+    }
+    None
 }
 
 /// The file a change's `a` names.
@@ -202,7 +242,7 @@ pub fn parse_change(
                 .filter(|n| !n.is_empty())
                 .ok_or_else(|| invalid("set names no field"))?;
             if is_member_field(name) {
-                return Err(invalid("member: is never in a set"));
+                return Err(invalid("member: and follow: are never in a set"));
             }
             if tag.len() < 3 {
                 return Err(invalid("set carries no value"));
@@ -602,7 +642,7 @@ mod tests {
             ),
             (
                 tags(&[&["a", &a], &["O", D], &["set", "member:ab", "true"]]),
-                "member: is never",
+                "never in a set",
             ),
             (tags(&[&["a", &a], &["set", "title", "x"]]), "needs O"),
             (
@@ -876,5 +916,73 @@ mod tests {
                 "{t:?}: {got:?}"
             );
         }
+    }
+
+    /// Only `P` sets `follow:<P>`, to all, important or empty, on any place —
+    /// a team's chat (`39000`) included — and no membership field is in a set.
+    #[test]
+    fn a_level_is_its_persons_own() {
+        let me = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let chat = format!("39000:{}:{FOLDER}", "ef".repeat(32));
+        let level = |place: &str, who: &str, value: &str| {
+            tags(&[
+                &["a", place],
+                &["field", &format!("follow:{who}")],
+                &["value", value],
+                &["h", FOLDER],
+            ])
+        };
+        let a = addr();
+        let cases: Vec<(Vec<Vec<String>>, Option<&str>)> = vec![
+            (level(&a, &me, "all"), None),
+            (level(&a, &me, "important"), None),
+            (level(&a, &me, ""), None),
+            (level(&chat, &me, "important"), None),
+            (level(&a, &other, "important"), Some("restricted")),
+            (level(&chat, &other, "all"), Some("restricted")),
+            (level(&a, &me.to_uppercase(), "all"), Some("restricted")),
+            (level(&a, &me, "none"), Some("all, important or empty")),
+            (
+                tags(&[&["a", &a], &["field", &format!("follow:{me}")]]),
+                Some("all, important or empty"),
+            ),
+            (
+                tags(&[
+                    &["a", &chat],
+                    &["O", FOLDER],
+                    &["set", &format!("follow:{me}"), "all"],
+                ]),
+                Some("never in a set"),
+            ),
+            (
+                tags(&[
+                    &["a", &chat],
+                    &["O", FOLDER],
+                    &["set", &format!("member:{other}"), "true"],
+                ]),
+                Some("never in a set"),
+            ),
+            (level(&a, &me, "all")[..1].to_vec(), None),
+            (
+                tags(&[
+                    &["a", &a],
+                    &["field", &format!("member:{other}")],
+                    &["value", "true"],
+                ]),
+                None,
+            ),
+        ];
+        for (t, want) in cases {
+            let got = membership_change_refusal(&me, &t);
+            match want {
+                None => assert_eq!(got, None, "{t:?}"),
+                Some(want) => assert!(
+                    got.as_deref().is_some_and(|r| r.contains(want)),
+                    "{t:?}: {got:?}"
+                ),
+            }
+        }
+        assert!(is_member_field(&format!("follow:{me}")));
     }
 }

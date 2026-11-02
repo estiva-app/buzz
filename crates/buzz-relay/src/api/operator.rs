@@ -1527,10 +1527,11 @@ mod postgres_tests {
         assert!(meta.tags.iter().any(|t| t.as_slice() == ["company"]));
         assert!(signed(30890).await.is_some(), "born with its kind:30890");
 
-        let entry = (
-            "a".to_string(),
-            format!("30851:{}:x", owner.public_key().to_hex()),
-        );
+        let entry = buzz_core::listing::Entry {
+            tag: "a".to_string(),
+            value: format!("30851:{}:x", owner.public_key().to_hex()),
+            role: None,
+        };
         crate::handlers::side_effects::emit_folder_state(
             &tenant,
             &state,
@@ -1548,7 +1549,7 @@ mod postgres_tests {
             listing
                 .tags
                 .iter()
-                .any(|t| t.as_slice() == [entry.0.as_str(), entry.1.as_str()]),
+                .any(|t| t.as_slice() == [entry.tag.as_str(), entry.value.as_str()]),
             "a retry kept the listing: {:?}",
             listing.tags
         );

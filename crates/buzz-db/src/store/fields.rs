@@ -311,6 +311,9 @@ pub struct NewestChanges {
     /// The `deleted` field's current change, when it has one; the list reads
     /// its value to leave a deleted file out.
     pub deleted: Option<String>,
+    /// The text's current change, when it has one; opening a file returns it
+    /// to a reader of the file's home (`"text": true`).
+    pub text: Option<String>,
 }
 
 impl Db {
@@ -368,7 +371,8 @@ impl Db {
                 let heads = fields::fold_heads(&listed.root, changes.iter().copied());
                 let ids = fields::listed_change_ids(&heads, changes.iter().copied());
                 let deleted = heads.get(fields::DELETED_FIELD).map(|head| head.id.clone());
-                (listed.file.clone(), NewestChanges { ids, deleted })
+                let text = heads.get(fields::TEXT_FIELD).map(|head| head.id.clone());
+                (listed.file.clone(), NewestChanges { ids, deleted, text })
             })
             .collect())
     }

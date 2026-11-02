@@ -3872,7 +3872,10 @@ async fn ingest_event_inner(
             buzz_db::fields::ChangeWriteStatus::Refused(reason)
                 if reason.starts_with("conflict:") =>
             {
-                return Err(IngestError::CanvasConflict(reason));
+                return Err(IngestError::CanvasConflict(
+                    conflict_for_signer(state, tenant.community(), &event, channel_id, reason)
+                        .await?,
+                ));
             }
             buzz_db::fields::ChangeWriteStatus::Refused(reason) => {
                 return Err(IngestError::Rejected(reason));
@@ -4100,6 +4103,34 @@ async fn company_folder_archive_refusal(
             crate::handlers::side_effects::COMPANY_FOLDER_KEPT
         )
     }))
+}
+
+/// A stale-`prev` refusal names the field's current change only to a signer
+/// who can read the file's home (SPEC §6.2): a change that reached the check
+/// folds into its file, so its Folder is the home. Anyone else gets
+/// `conflict: <field>` and reads the field again.
+async fn conflict_for_signer(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    event: &Event,
+    home: Option<uuid::Uuid>,
+    reason: String,
+) -> Result<String, IngestError> {
+    let Some(bare) = buzz_core::fields::conflict_without_current(&reason) else {
+        return Ok(reason);
+    };
+    let Some(home) = home else {
+        return Ok(bare);
+    };
+    let readable = state
+        .get_accessible_channel_ids_cached(community, &event.pubkey.to_bytes())
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+    Ok(if readable.contains(&home) {
+        reason
+    } else {
+        bare
+    })
 }
 
 /// The files fence's refusals that read what is stored (SPEC §6.13), checked

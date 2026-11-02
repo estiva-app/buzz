@@ -742,6 +742,126 @@ async fn a_list_answers_newest_changes_as_a_plain_read() {
     );
 }
 
+/// Estiva: opening a file (`"text": true` beside `#d`, SPEC §6.13, C40) reads
+/// its first record, one change per field and exactly one text, the current
+/// one, however many saves it had; never without `#d`; and to someone who
+/// cannot read its home, no text, though the record is stored workspace-wide.
+/// Mutation: add the text's change whether or not it was asked for → RED (the
+/// plain list carries text). The home check is backed by the re-entered read:
+/// a change filed in the private Folder never reaches the peer either way.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn opening_a_file_reads_one_text_only_for_readers_of_its_home() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let folder = f.private.to_string();
+    let now = nostr::Timestamp::now().as_secs();
+    let root = signed(
+        &f.owner,
+        30850,
+        vec![
+            tag_of(&["d", &d]),
+            tag_of(&["name", "Atlas"]),
+            tag_of(&["buzz-channel", &folder]),
+        ],
+        "",
+        now - 100,
+    );
+    f.publish(&root).await;
+    let a = format!("30850:{}:{d}", f.owner.public_key().to_hex());
+    let change = |field: &str, value: &str, prev: &Event, at: u64| {
+        signed(
+            &f.owner,
+            1851,
+            vec![
+                tag_of(&["a", &a]),
+                tag_of(&["O", &d]),
+                tag_of(&["field", field]),
+                tag_of(&["value", value]),
+                tag_of(&["h", &folder]),
+                tag_of(&["prev", &prev.id.to_hex()]),
+            ],
+            "",
+            at,
+        )
+    };
+    let title = change("title", "Atlas plan", &root, now - 90);
+    f.publish(&title).await;
+    let mut text = root.clone();
+    for i in 0..40 {
+        text = change(
+            buzz_core::fields::TEXT_FIELD,
+            &format!("save {i}"),
+            &text,
+            now - 80 + i,
+        );
+        f.publish(&text).await;
+    }
+    let open = json!([{"fields": "newest", "kinds": [30850], "#d": [d], "text": true}]);
+    let ids = |body: &Value| -> Vec<String> {
+        let mut ids: Vec<String> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_owned())
+            .collect();
+        ids.sort();
+        ids
+    };
+
+    let (status, body) = f.request("/query", open.clone()).await;
+    assert!(status.is_success(), "{body}");
+    let mut expected = vec![root.id.to_hex(), title.id.to_hex(), text.id.to_hex()];
+    expected.sort();
+    assert_eq!(ids(&body), expected, "one change per field, one text");
+
+    let (_, body) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30850], "#d": [d]}]),
+        )
+        .await;
+    let mut expected = vec![root.id.to_hex(), title.id.to_hex()];
+    expected.sort();
+    assert_eq!(ids(&body), expected, "a list carries no text");
+
+    let (status, body) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30850], "text": true}]),
+        )
+        .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+    // Stored workspace-wide, so the peer reads the record; its home is the
+    // private Folder, so the peer gets no text.
+    let (status, body) = f.request_as(&f.peer, "/query", open).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        ids(&body),
+        vec![root.id.to_hex()],
+        "home unreadable: {body}"
+    );
+
+    // A file whose text was never changed opens with none: its seed is it.
+    let d2 = Uuid::new_v4().to_string();
+    let untouched = signed(
+        &f.owner,
+        30850,
+        vec![tag_of(&["d", &d2]), tag_of(&["h", &folder])],
+        "",
+        now - 10,
+    );
+    f.publish(&untouched).await;
+    let (_, body) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30850], "#d": [d2], "text": true}]),
+        )
+        .await;
+    assert_eq!(ids(&body), vec![untouched.id.to_hex()]);
+}
+
 /// Estiva: the list read with `search` (SPEC §6.13) answers the signed records
 /// and, beside them, a match per file in rank order, with the words around a
 /// text match; someone who cannot read the project's home finds nothing; a

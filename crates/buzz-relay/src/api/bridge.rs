@@ -6,7 +6,7 @@
 mod fields;
 mod read_state_snapshot;
 
-pub(crate) use fields::file_search_descriptor;
+pub(crate) use fields::{file_list_descriptor, file_search_descriptor};
 
 use std::sync::Arc;
 

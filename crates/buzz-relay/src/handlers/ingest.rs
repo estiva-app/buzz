@@ -955,7 +955,8 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
 
 /// Is this Folder command one the relay knows how to apply?
 ///
-/// Only the `op`, because everything else is already covered: the `h` is
+/// The `op`, and a move's `from` (`buzz_core::listing::move_source_refusal`);
+/// everything else is already covered: the `h` is
 /// enforced by `requires_h_channel_scope`, membership by the channel gate, and
 /// the addresses are opaque to the relay — a Folder lists files it does not
 /// own and cannot resolve, which is the whole point of §5.1's "one home, many
@@ -970,12 +971,13 @@ fn validate_folder_command(event: &Event) -> Result<(), String> {
         .iter()
         .find(|t| t.kind().to_string() == "op")
         .and_then(|t| t.content().map(|v| v.to_string()))
-        .ok_or_else(|| "folder command requires an op tag: add, remove or set".to_string())?;
-    if !matches!(op.as_str(), "add" | "remove" | "set") {
+        .ok_or_else(|| "folder command requires an op tag: add, remove, set or move".to_string())?;
+    if !matches!(op.as_str(), "add" | "remove" | "set" | "move") {
         return Err(format!(
-            "unknown folder op {op:?}: expected add, remove or set"
+            "unknown folder op {op:?}: expected add, remove, set or move"
         ));
     }
+    buzz_core::listing::move_source_refusal(&op, &tag_lists(event)).map_or(Ok(()), Err)?;
     match buzz_core::listing::role_refusal(&tag_lists(event)) {
         Some(reason) => Err(reason),
         None => Ok(()),
@@ -3231,6 +3233,9 @@ async fn ingest_event_inner(
 
     // kind:9000 is checked person by person; the plan carries each result
     // through storage to `apply_put_user`.
+    // The team a `kind:1852` move takes its files from: the move is stored
+    // and applied in one commit below.
+    let mut folder_move: Option<Uuid> = None;
     let put_user = if kind_u32 == KIND_NIP29_PUT_USER {
         Some(
             crate::handlers::side_effects::validate_put_user(tenant, &event, state)
@@ -3244,6 +3249,14 @@ async fn ingest_event_inner(
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
         }
         if kind_u32 == buzz_core::kind::KIND_FOLDER_COMMAND {
+            // A move writes the source's list too: the same gates as a write
+            // in it (token scope, membership or an open team, not archived),
+            // as the `h` gate covers the target.
+            folder_move = crate::handlers::side_effects::move_source(&event)
+                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            if let Some(source) = folder_move {
+                check_channel_write(tenant, state, &auth, source).await?;
+            }
             crate::handlers::side_effects::validate_folder_command(tenant, &event, state)
                 .await
                 .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
@@ -3826,6 +3839,18 @@ async fn ingest_event_inner(
                 }
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
+    } else if let (Some(source), Some(target)) = (folder_move, channel_id) {
+        // One commit stores the move and both teams' listings, after it is
+        // checked again under both teams' locks; a refusal there stores
+        // nothing and is the client's error.
+        crate::handlers::side_effects::persist_folder_move(tenant, &event, state, source, target)
+            .await
+            .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
+                Some(buzz_db::DbError::AccessDenied(reason)) => {
+                    IngestError::Rejected(format!("invalid: {reason}"))
+                }
+                _ => IngestError::Internal(format!("error: folder move failed: {e}")),
+            })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.
         // channel_id is None for global kinds (0, 1, 3) due to step 5b above.
@@ -3959,9 +3984,10 @@ async fn ingest_event_inner(
         });
     }
 
-    // Workflow deletion and kind:9002 applied their changes in the insert's
-    // own transaction above.
-    let persisted_atomically = workflow_deletion || kind_u32 == KIND_NIP29_EDIT_METADATA;
+    // Workflow deletion, kind:9002 and a Folder move applied their changes in
+    // the insert's own transaction above.
+    let persisted_atomically =
+        workflow_deletion || kind_u32 == KIND_NIP29_EDIT_METADATA || folder_move.is_some();
     let mut message = String::new();
     if let Some(plan) = put_user {
         message = crate::handlers::side_effects::apply_put_user(tenant, &event, state, plan).await;

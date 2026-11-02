@@ -21,6 +21,8 @@ mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
 #[cfg(test)]
+mod folder_move_postgres_tests;
+#[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
 /// NIP-IA identity archive request handler (kinds 9035–9036).
 pub mod identity_archive;
@@ -55,7 +57,7 @@ mod system_channel_postgres_tests;
 /// Per-filter query scope for system channels.
 pub(crate) mod system_channels;
 #[cfg(test)]
-mod team_rules_postgres_tests;
+pub(crate) mod team_rules_postgres_tests;
 
 /// Extract an optional TTL (in seconds) from a Nostr event's `ttl` tag,
 /// applying the server-side override when configured.

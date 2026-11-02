@@ -4432,7 +4432,10 @@ mod postgres_tests {
         })
         .await
         .expect("connect isolated migration DB");
-        crate::migration::run_migrations_through(&db.pool, 66)
+        // Every migration, so each table in `EXPECTED_SCOPED_TABLES` exists:
+        // a later one may add a tenant table with no fence (Estiva: 1005's
+        // `file_search`).
+        crate::migration::run_migrations(&db.pool)
             .await
             .expect("migrate with fence objects present");
         let store = db.deletion_store();
@@ -4503,10 +4506,12 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
             store.validate_catalog().await.expect("deletion catalog");
             let inventory = store.inventory_schema(community).await.expect("inventory");
             assert_eq!(inventory.scoped_tables.len(), EXPECTED_SCOPED_TABLES.len());
+            // Estiva: `file_search` is the one tenant table created with no
+            // fence (docs/database.md's checklist).
             assert_eq!(
                 inventory.fenced_tables.len(),
                 if objects_present {
-                    EXPECTED_SCOPED_TABLES.len()
+                    EXPECTED_SCOPED_TABLES.len() - 1
                 } else {
                     0
                 }

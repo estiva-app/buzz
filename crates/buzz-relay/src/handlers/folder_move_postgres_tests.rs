@@ -320,6 +320,92 @@ async fn a_move_refused_under_the_lock_reaches_the_mover_and_stores_nothing() {
     assert_eq!(listed_by(&state, &tenant, &[to, third], &topic).await, 1);
 }
 
+/// A move names two different teams however its `from` is spelled, and any
+/// `a` ending in a topic's id names that topic, whatever its kind: the source
+/// must list it, so an alias cannot carry another team's topic onto a second
+/// list. Each is refused and stores nothing.
+/// Mutations: drop the `source == target` check → the move to itself is
+/// accepted → RED; count only `30840:`
+/// addresses as topics → the alias lands on the target → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_move_names_two_teams_and_every_alias_of_a_topic() {
+    let Teams {
+        state,
+        tenant,
+        owner,
+        from,
+        to,
+        project,
+        ..
+    } = teams("folder-move-alias").await;
+    let (h, source) = (to.to_string(), from.to_string());
+    let pk = owner.public_key().to_hex();
+    // A topic this relay holds, listed by a third team.
+    let elsewhere = create_team(&state, &tenant, &owner, &[]).await.to_string();
+    let d = Uuid::new_v4().to_string();
+    let theirs = format!("30840:{pk}:{d}");
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            30840,
+            &[&["d", &d], &["h", &elsewhere], &["title", "bug"]],
+        )
+        .await,
+    );
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1852,
+            &[&["h", &elsewhere], &["op", "add"], &["a", &theirs]],
+        )
+        .await,
+    );
+    let alias = format!("1:{pk}:{d}");
+
+    // Out of the team that lists the project and back into it, `from`
+    // upper-cased; then the project with the alias, to the other team.
+    let (to_itself, carried) = (source.to_uppercase(), project.as_str());
+    for (target, from_tag, named, why) in [
+        (
+            &source,
+            to_itself.as_str(),
+            vec![["a", carried]],
+            "two different teams",
+        ),
+        (
+            &h,
+            source.as_str(),
+            vec![["a", carried], ["a", alias.as_str()]],
+            "does not list",
+        ),
+    ] {
+        let head = [["h", target.as_str()], ["op", "move"], ["from", from_tag]];
+        let tags: Vec<&[&str]> = head.iter().chain(&named).map(|t| t.as_slice()).collect();
+        let event = signed(&owner, 1852, &tags);
+        let result = crate::handlers::ingest::ingest_event(
+            &state,
+            &tenant,
+            event.clone(),
+            crate::handlers::group_state_postgres_tests::http_auth(&owner),
+        )
+        .await;
+        refused(&result, why);
+        assert!(!stored(&state, &tenant, &event).await, "{why}");
+    }
+    assert_eq!(
+        entries(&state, &tenant, to).await,
+        Vec::<Vec<String>>::new()
+    );
+    assert!(entries(&state, &tenant, from)
+        .await
+        .contains(&entry("a", &project)));
+}
+
 /// How many of `teams` list `topic`.
 async fn listed_by(state: &AppState, tenant: &TenantContext, teams: &[Uuid], topic: &str) -> usize {
     let mut count = 0;

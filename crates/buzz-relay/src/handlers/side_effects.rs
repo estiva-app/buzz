@@ -1551,6 +1551,9 @@ async fn validate_move(
     source: Uuid,
     target: Uuid,
 ) -> anyhow::Result<()> {
+    if source == target {
+        anyhow::bail!("a move's from and h are two different teams");
+    }
     ensure_folder_channel(tenant, state, source).await?;
     // A resent move is answered as a duplicate by the store step: checked
     // now, it would be refused for the files it already moved.
@@ -1605,9 +1608,9 @@ async fn plan_move(
 }
 
 /// The addresses and ids of the topics (`kind:30840`) among `entries`; an `o`
-/// names a topic when this relay holds one by that id. A topic's address is
-/// looked up by its id too, so an address under another author still finds
-/// the listing of the topic this relay holds. One query for all of them.
+/// names a topic when this relay holds one by that id. Any `a` is looked up
+/// by its id too, whatever its kind and author, as a listing matches an `a`
+/// to an `o` by id: `1:x:<topic id>` names the topic. One query for all.
 async fn topics_named(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1617,12 +1620,10 @@ async fn topics_named(
     let (mut addresses, mut ids) = (Vec::new(), Vec::new());
     let mut by_id = Vec::new();
     for entry in entries {
-        if entry.tag != "a" {
-            by_id.push(entry.value.clone());
-        } else if entry.value.starts_with(&format!("{topic_kind}:")) {
+        by_id.push(entry.file().to_string());
+        if entry.tag == "a" && entry.value.starts_with(&format!("{topic_kind}:")) {
             addresses.push(entry.value.clone());
             ids.push(entry.file().to_string());
-            by_id.push(entry.file().to_string());
         }
     }
     by_id.sort_unstable();

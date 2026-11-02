@@ -102,7 +102,7 @@ pub fn move_source_refusal(op: &str, tags: &[Vec<String>]) -> Option<String> {
     };
     let sources = value_of(MOVE_SOURCE);
     match (op, sources.as_slice()) {
-        ("move", [source]) if source.is_empty() => Some("a move's from names a team".into()),
+        ("move", [""]) => Some("a move's from names a team".into()),
         ("move", [source]) if value_of("h").contains(source) => {
             Some("a move's from and h are two different teams".into())
         }
@@ -419,9 +419,11 @@ mod tests {
     }
 
     /// (op, tags, refused because)
+    type SourceCase = (&'static str, Vec<Vec<String>>, Option<&'static str>);
+
     #[test]
     fn a_move_names_one_source_other_than_its_team() {
-        let cases: Vec<(&str, Vec<Vec<String>>, Option<&str>)> = vec![
+        let cases: Vec<SourceCase> = vec![
             ("move", tags(&[&["h", "t"], &["from", "s"]]), None),
             ("move", tags(&[&["h", "t"]]), Some("exactly one from")),
             (

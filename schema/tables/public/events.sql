@@ -24,15 +24,19 @@ CREATE TABLE events (
     -- Privacy: encrypted/private routing wrappers and p-gated membership notices
     -- must never be discoverable through NIP-50 full-text search. NULL tsvector
     -- never matches `@@`.
-    -- Keep in sync with migrations (final state: 0001 + 0005 + 0014 + 0033 + 1002;
-    -- 1001 adds NIP-22 kind:1111 to 0008's fresh-install allowlist, which
+    -- Keep in sync with migrations (final state: 0001 + 0005 + 0014 + 0033 + 1002
+    -- + 1003; 1001 adds NIP-22 kind:1111 to 0008's fresh-install allowlist, which
     -- this skip-set never excluded, so it changes nothing here; 1002 indexes
     -- objects by title, an issue also by ref, and a kind:1851 title/ref
-    -- change by its value, never their content). 1001/1002 are the Estiva
-    -- fork's; see migrations/FORK.md.
+    -- change by its value, never their content; 1003 indexes a project by its
+    -- root `name` as well as `title`). 1001–1003 are the Estiva fork's; see
+    -- migrations/FORK.md.
     search_tsv  TSVECTOR GENERATED ALWAYS AS (
         CASE WHEN kind IN (1059, 30179, 30300, 30350, 30622, 44100, 44101, 44200) THEN NULL::tsvector
              WHEN kind = 30078 THEN NULL::tsvector
+             WHEN kind = 30850 THEN to_tsvector('simple',
+                 COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "name" && @.size() >= 2)[1]', '{}', true) #>> '{}', '')
+                 || ' ' || COALESCE(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "title" && @.size() >= 2)[1]', '{}', true) #>> '{}', ''))
              WHEN kind = 1851 THEN CASE
                  WHEN ((jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "field" && @.size() >= 2)[1]', '{}', true) #>> '{}') = 'title'
                        AND (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2)[1]', '{}', true) #>> '{}') ~ '^3[0-9]{4}:'

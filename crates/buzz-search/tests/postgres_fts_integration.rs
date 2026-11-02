@@ -1555,6 +1555,33 @@ async fn objects_are_searchable_by_title_and_ref() {
         folder,
     )
     .await;
+    // A project root keeps its name in `name` (1003, SPEC §5.2 and TYPES.md
+    // `osnova.project`); a record older than that carries `title` instead.
+    // Either is found, and a root with only one of them is not NULL.
+    let named_project = insert_tagged(
+        &pool,
+        c,
+        30850,
+        json!([
+            ["d", "p1"],
+            ["name", "Widgets 2: build 1 — messages"],
+            ["summary", "summaryonly words"],
+            ["buzz-channel", "f"],
+            ["key", "WBM"]
+        ]),
+        "",
+        folder,
+    )
+    .await;
+    let titled_project = insert_tagged(
+        &pool,
+        c,
+        30850,
+        json!([["d", "p2"], ["title", "pelicanword roadmap"], ["h", "f"]]),
+        "",
+        folder,
+    )
+    .await;
     let message = insert_tagged(&pool, c, 9, json!([]), "zebrafile in a message", folder).await;
 
     // None of these may be found.
@@ -1660,6 +1687,23 @@ async fn objects_are_searchable_by_title_and_ref() {
     .await;
     zebra_prefix.sort();
     assert_eq!(zebra_prefix, expected, "prefix finds the same two");
+    for (q, mode) in [
+        ("Widgets 2", Prefix),
+        ("build", Prefix),
+        ("buil", Prefix),
+        ("messages", FullText),
+    ] {
+        assert_eq!(
+            search_ids(&pool, c, q, any(), mode).await,
+            vec![named_project],
+            "a project by a word of its root name: {q}"
+        );
+    }
+    assert_eq!(
+        search_ids(&pool, c, "pelicanword", any(), FullText).await,
+        vec![titled_project],
+        "an older project root by its title"
+    );
     assert_eq!(
         search_ids(
             &pool,
@@ -1689,6 +1733,8 @@ async fn objects_are_searchable_by_title_and_ref() {
         "malformedword",
         "appdataword",
         "privatetitleword",
+        "summaryonly",
+        "WBM",
     ] {
         assert!(
             search_ids(&pool, c, word, any(), FullText).await.is_empty(),

@@ -772,9 +772,10 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // Upstream's 1..=73, then the Estiva fork's 1001 and 1002 (see
+        // Upstream's 1..=73, then the Estiva fork's 1001, 1002 and 1003 (see
         // migrations/FORK.md), which sort last.
-        assert_eq!(migrations.len(), 75);
+        assert_eq!(migrations.len(), 76);
+        assert_eq!(migrations[75].version, 1003);
         assert_eq!(migrations[74].version, 1002);
         assert_eq!(migrations[73].version, 1001);
         assert_eq!(migrations[72].version, 73);
@@ -1403,6 +1404,33 @@ mod postgres_tests {
             desired_schema.as_str(),
         ] {
             assert_eq!(object_branches(synced), object_branches(object_fts));
+        }
+
+        // A project is searchable by its root `name` as well as `title`
+        // (1003): taken ahead of the existing expression, each tag COALESCEd
+        // so a root carrying only one is not NULL. The maintenance script and
+        // schema.sql carry the same branch.
+        assert_eq!(migrations[75].version, 1003);
+        let project_fts = migrations[75].sql.as_str();
+        assert!(project_fts.contains("ALTER TABLE events DROP COLUMN search_tsv"));
+        assert!(project_fts.contains("ELSE (%s)"));
+        assert!(project_fts.contains("CREATE INDEX idx_events_search_tsv"));
+        fn project_branch(sql: &str) -> String {
+            let start = sql.find("WHEN kind = 30850 THEN").expect("30850 branch");
+            let end_marker = "#>> '{}', ''))";
+            let end = start + sql[start..].find(end_marker).expect("30850 branch end");
+            sql[start..end + end_marker.len()]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        assert!(project_branch(project_fts).contains(r#"@[0] == "name""#));
+        assert!(project_branch(project_fts).contains(r#"@[0] == "title""#));
+        for synced in [
+            include_str!("../../../../scripts/maintenance/nip_rs_search_allowlist.sql"),
+            desired_schema.as_str(),
+        ] {
+            assert_eq!(project_branch(synced), project_branch(project_fts));
         }
 
         // pgschema intentionally reconciles DDL, not seed DML or table storage

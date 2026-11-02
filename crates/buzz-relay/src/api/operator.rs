@@ -1476,6 +1476,84 @@ mod postgres_tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
+    /// Estiva: a workspace created through the endpoint is born with its
+    /// Company Folder's relay-signed 39000 (with the mark) and 30890 (SPEC
+    /// §3.4), and a same-owner retry of the create keeps the Folder's listing.
+    /// Mutation: sign the empty 30890 on every announce → RED (the retry wipes
+    /// the entry).
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_created_workspace_is_born_with_its_company_folder_and_a_retry_keeps_its_listing() {
+        let operator = Keys::generate();
+        let owner = Keys::generate();
+        let Some(state) = operator_test_state(std::slice::from_ref(&operator)).await else {
+            return;
+        };
+        let host = format!("company-{}.example", Uuid::new_v4().simple());
+        let response = provision_community(Arc::clone(&state), &operator, &host, &owner).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let community = CommunityId::from_uuid(
+            read_json(response).await["community_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .expect("community_id"),
+        );
+        let tenant = buzz_core::tenant::TenantContext::resolved(community, host.clone());
+        let folder = state
+            .db
+            .company_folder(community)
+            .await
+            .unwrap()
+            .expect("born with a Company Folder");
+        let signed = |kind: u32| {
+            let state = Arc::clone(&state);
+            async move {
+                state
+                    .db
+                    .query_events(&EventQuery {
+                        kinds: Some(vec![kind as i32]),
+                        d_tags: Some(vec![folder.to_string()]),
+                        limit: Some(1),
+                        ..EventQuery::for_community(community)
+                    })
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .map(|stored| stored.event)
+            }
+        };
+        let meta = signed(39000).await.expect("a signed kind:39000");
+        assert!(meta.tags.iter().any(|t| t.as_slice() == ["company"]));
+        assert!(signed(30890).await.is_some(), "born with its kind:30890");
+
+        let entry = (
+            "a".to_string(),
+            format!("30851:{}:x", owner.public_key().to_hex()),
+        );
+        crate::handlers::side_effects::emit_folder_state(
+            &tenant,
+            &state,
+            folder,
+            std::slice::from_ref(&entry),
+            None,
+        )
+        .await
+        .unwrap();
+        let retry = provision_community(Arc::clone(&state), &operator, &host, &owner).await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(read_json(retry).await["status"], "created");
+        let listing = signed(30890).await.expect("still listed");
+        assert!(
+            listing
+                .tags
+                .iter()
+                .any(|t| t.as_slice() == [entry.0.as_str(), entry.1.as_str()]),
+            "a retry kept the listing: {:?}",
+            listing.tags
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn owner_delete_endpoint_accepts_archived_owner_intent_without_running_inventory() {

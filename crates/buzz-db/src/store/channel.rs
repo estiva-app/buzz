@@ -1057,6 +1057,23 @@ async fn update_channel_on(
 
     // Build SET clause dynamically — only include fields that are provided.
     // Track parameter index for positional placeholders.
+    // The store's backstop for the Company Folder: never private, never
+    // ephemeral (SPEC §3.4). The relay refuses the event first.
+    if updates.visibility.as_deref() == Some("private")
+        || matches!(updates.ttl_seconds, Some(Some(_)))
+    {
+        let company: Option<bool> = sqlx::query_scalar(
+            "SELECT company FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?;
+        if company == Some(true) {
+            return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+        }
+    }
+
     let mut set_parts: Vec<String> = Vec::new();
     let mut param_idx: usize = 1;
     if updates.name.is_some() {
@@ -2294,15 +2311,36 @@ mod postgres_tests {
         )
         .await
         .expect("create ephemeral channel");
+        // Estiva: a Company Folder carrying an expired TTL (set before the
+        // mark, which the store now refuses) in the same workspace is never
+        // reaped (SPEC §3.4).
+        let company = create_test_channel(
+            &pool,
+            community_id,
+            "test-reaper-company",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner_pk,
+            Some(60),
+        )
+        .await
+        .expect("create company channel");
+        sqlx::query("UPDATE channels SET company = TRUE WHERE community_id = $1 AND id = $2")
+            .bind(community_id)
+            .bind(company.id)
+            .execute(&pool)
+            .await
+            .expect("mark company channel");
 
         sqlx::query(
-            "UPDATE channels SET ttl_deadline = NOW() - interval '1 second' WHERE community_id = $1 AND id = $2",
+            "UPDATE channels SET ttl_deadline = NOW() - interval '1 second' WHERE community_id = $1 AND id = ANY($2)",
         )
         .bind(community_id)
-        .bind(channel.id)
+        .bind(vec![channel.id, company.id])
         .execute(&pool)
         .await
-        .expect("expire channel");
+        .expect("expire channels");
 
         let reaped = reap_expired_ephemeral_channels(&pool)
             .await
@@ -2315,6 +2353,17 @@ mod postgres_tests {
             }),
             "reaper should carry the archived row's community id and host"
         );
+        assert!(
+            !reaped.iter().any(|row| row.channel_id == company.id),
+            "the Company Folder is never reaped"
+        );
+        let archived: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT archived_at FROM channels WHERE id = $1")
+                .bind(company.id)
+                .fetch_one(&pool)
+                .await
+                .expect("load company channel");
+        assert_eq!(archived, None);
     }
 
     fn create_event(creator: &Keys, channel_id: Uuid) -> nostr::Event {

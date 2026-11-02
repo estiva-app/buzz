@@ -60,16 +60,17 @@ pub async fn mark_configured_company_folder(state: &Arc<AppState>, folder: Uuid)
 /// Mark `folder` as `tenant`'s Company Folder and sign its `kind:39000`. Only
 /// an open stream with its relay-signed `kind:30890` is marked, and only while
 /// no Folder is. When it already is the Company Folder its metadata is signed
-/// again.
+/// again, and its `kind:30890` too if it has none.
 pub(crate) async fn mark_company_folder(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     folder: Uuid,
 ) -> anyhow::Result<CompanyMark> {
-    if crate::handlers::side_effects::load_folder_state(tenant, state, folder)
-        .await
-        .is_none()
-    {
+    if state.db.company_folder(tenant.community()).await? == Some(folder) {
+        announce_company_folder(state, tenant, folder).await?;
+        return Ok(CompanyMark::Kept);
+    }
+    if !crate::handlers::side_effects::holds_folder_state(tenant, state, folder).await? {
         return Ok(CompanyMark::Ineligible);
     }
     let mark = state
@@ -85,6 +86,7 @@ pub(crate) async fn mark_company_folder(
 /// Sign the state of a new workspace's Company Folder, made in the
 /// workspace's own transaction: its NIP-29 metadata (carrying the mark) and an
 /// empty `kind:30890`, so it has state from birth like any Folder (§3.3).
+/// Safe to repeat: a retried set-up keeps the listing the Folder already has.
 pub async fn announce_new_company_folder(
     state: &Arc<AppState>,
     tenant: &TenantContext,
@@ -92,6 +94,18 @@ pub async fn announce_new_company_folder(
     let Some(folder) = state.db.company_folder(tenant.community()).await? else {
         return Ok(());
     };
-    crate::handlers::side_effects::emit_group_discovery_events(tenant, state, folder).await?;
-    crate::handlers::side_effects::emit_folder_state(tenant, state, folder, &[], None).await
+    announce_company_folder(state, tenant, folder).await
+}
+
+/// Sign the Company Folder's metadata, and an empty `kind:30890` only when the
+/// relay holds none: re-signing one would wipe its listing.
+async fn announce_company_folder(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    folder: Uuid,
+) -> anyhow::Result<()> {
+    if !crate::handlers::side_effects::holds_folder_state(tenant, state, folder).await? {
+        crate::handlers::side_effects::emit_folder_state(tenant, state, folder, &[], None).await?;
+    }
+    crate::handlers::side_effects::emit_group_discovery_events(tenant, state, folder).await
 }

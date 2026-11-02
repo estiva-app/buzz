@@ -886,6 +886,21 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
             .unwrap(),
         buzz_db::company_folder::CompanyMark::Marked
     );
+    // Marked, but its state never signed (a start that failed midway): the
+    // next start signs its 39000 and its 30890 instead of calling it
+    // ineligible.
+    assert_eq!(
+        crate::handlers::company_folder::mark_company_folder(&f.state, &f.tenant(), f.home)
+            .await
+            .unwrap(),
+        buzz_db::company_folder::CompanyMark::Kept
+    );
+    assert!(
+        crate::handlers::side_effects::load_folder_state(&f.tenant(), &f.state, f.home)
+            .await
+            .is_some(),
+        "its kind:30890 signed"
+    );
     let now = nostr::Timestamp::now().as_secs();
     let t = tag_of;
     let sign = |kind: u16, tags: Vec<Vec<String>>| signed(&f.owner, kind, tags, "", now);
@@ -995,6 +1010,9 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
         all.extend(tags);
         sign(30852, all, content, at)
     };
+    // A second Folder the owner may write in: two `h`s must not authorize in
+    // one and file in the other.
+    let other = f.folder().await.to_string();
     for (tags, content, want) in [
         (vec![t(&["h", &h])], "", "exactly one k"),
         (
@@ -1008,9 +1026,18 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
             "its own kind",
         ),
         (
-            vec![t(&["k", "acme.invoice"]), t(&["buzz-channel", &h])],
+            vec![
+                t(&["k", "acme.invoice"]),
+                t(&["h", &h]),
+                t(&["buzz-channel", &h]),
+            ],
             "",
+            "never buzz-channel",
+        ),
+        (
+            vec![t(&["k", "acme.invoice"]), t(&["h", &h]), t(&["h", &other])],
             "",
+            "exactly one h",
         ),
         (
             vec![t(&["k", "acme.invoice"]), t(&["h", &h])],

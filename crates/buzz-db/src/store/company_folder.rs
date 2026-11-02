@@ -84,7 +84,7 @@ impl Db {
     }
 
     /// Mark `channel` as the workspace's Company Folder, when none is marked
-    /// and it is an open stream, neither archived nor deleted. The caller has
+    /// and it is an open stream with no TTL, neither archived nor deleted. The caller has
     /// checked that it has its relay-signed `kind:30890`.
     #[datastore_span(name = "mark_company_folder", system = "postgresql")]
     pub async fn mark_company_folder(
@@ -116,6 +116,7 @@ impl Db {
             "UPDATE channels SET company = TRUE \
              WHERE community_id = $1 AND id = $2 \
                AND channel_type = 'stream' AND visibility = 'open' \
+               AND ttl_seconds IS NULL \
                AND archived_at IS NULL AND deleted_at IS NULL",
         )
         .bind(community.as_uuid())
@@ -208,10 +209,23 @@ mod tests {
         );
         assert!(!db.get_channel(community, other.id).await.unwrap().company);
 
-        // The store's backstop: never archived, never deleted.
+        // The store's backstop: never archived, deleted, private or ephemeral.
+        let update = |updates| db.update_channel(community, folder, updates);
         for result in [
             db.archive_channel(community, folder).await,
             db.soft_delete_channel(community, folder).await.map(|_| ()),
+            update(crate::channel::ChannelUpdate {
+                visibility: Some("private".into()),
+                ..Default::default()
+            })
+            .await
+            .map(|_| ()),
+            update(crate::channel::ChannelUpdate {
+                ttl_seconds: Some(Some(3600)),
+                ..Default::default()
+            })
+            .await
+            .map(|_| ()),
         ] {
             assert!(
                 matches!(&result, Err(DbError::AccessDenied(r)) if r == crate::channel::COMPANY_FOLDER_KEPT),
@@ -219,6 +233,13 @@ mod tests {
             );
         }
         assert!(db.archive_channel(community, other.id).await.is_ok());
+        let renamed = update(crate::channel::ChannelUpdate {
+            name: Some("Estiva HQ".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(renamed.company && renamed.visibility == "open" && renamed.ttl_seconds.is_none());
     }
 
     /// A workspace that predates the mark has none until the operator names
@@ -234,33 +255,46 @@ mod tests {
         let community = db.ensure_configured_community(&host).await.unwrap().id;
         assert_eq!(db.company_folder(community).await.unwrap(), None);
         let owner = nostr::Keys::generate().public_key().to_bytes();
-        let create = |name: &'static str, visibility| {
-            db.create_channel(
-                community,
-                name,
-                crate::channel::ChannelType::Stream,
-                visibility,
-                None,
-                &owner,
-                None,
-            )
+        let open = crate::channel::ChannelVisibility::Open;
+        let create = |name: &'static str, channel_type, visibility, ttl| {
+            db.create_channel(community, name, channel_type, visibility, None, &owner, ttl)
         };
-        let private = create("Private", crate::channel::ChannelVisibility::Private)
+        let stream = crate::channel::ChannelType::Stream;
+        let private = create(
+            "Private",
+            stream,
+            crate::channel::ChannelVisibility::Private,
+            None,
+        )
+        .await
+        .unwrap();
+        let forum = create("Forum", crate::channel::ChannelType::Forum, open, None)
             .await
             .unwrap();
-        let hq = create("HQ", crate::channel::ChannelVisibility::Open)
+        let dm = create("Dm", crate::channel::ChannelType::Dm, open, None)
             .await
             .unwrap();
-        assert_eq!(
-            db.mark_company_folder(community, private.id).await.unwrap(),
-            CompanyMark::Ineligible
-        );
-        assert_eq!(
-            db.mark_company_folder(community, Uuid::new_v4())
-                .await
-                .unwrap(),
-            CompanyMark::Ineligible
-        );
+        let ephemeral = create("Ephemeral", stream, open, Some(3600)).await.unwrap();
+        let archived = create("Archived", stream, open, None).await.unwrap();
+        db.archive_channel(community, archived.id).await.unwrap();
+        let deleted = create("Deleted", stream, open, None).await.unwrap();
+        db.soft_delete_channel(community, deleted.id).await.unwrap();
+        let hq = create("HQ", stream, open, None).await.unwrap();
+        for id in [
+            private.id,
+            forum.id,
+            dm.id,
+            ephemeral.id,
+            archived.id,
+            deleted.id,
+            Uuid::new_v4(),
+        ] {
+            assert_eq!(
+                db.mark_company_folder(community, id).await.unwrap(),
+                CompanyMark::Ineligible,
+                "{id}"
+            );
+        }
         assert_eq!(
             db.mark_company_folder(community, hq.id).await.unwrap(),
             CompanyMark::Marked

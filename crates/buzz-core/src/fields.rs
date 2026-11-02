@@ -484,7 +484,7 @@ pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
 
 /// Why a named first record (`kind:30852`, §6.1) is refused, from its tags and
 /// content: `d` not a lowercase UUID, no `k` or two, a `k` naming a base type,
-/// no `h`, a `buzz-channel`, or any content.
+/// no `h` or two, or one not a lowercase UUID, a `buzz-channel`, or any content.
 pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String> {
     let values = |name: &str| {
         tags.iter()
@@ -511,8 +511,14 @@ pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String>
             ))
         }
     }
-    if values("h").iter().all(|h| h.is_empty()) {
-        return Some(invalid("a named first record names its Folder in h"));
+    // One `h`: the Folder that authorizes the write is the one it is filed in.
+    match values("h").as_slice() {
+        [h] if lowercase_uuid(h) => {}
+        _ => {
+            return Some(invalid(
+                "a named first record names its Folder in exactly one h, a lowercase UUID",
+            ))
+        }
     }
     if !values("buzz-channel").is_empty() {
         return Some(invalid(
@@ -789,10 +795,37 @@ mod tests {
     #[test]
     fn a_named_first_record_has_its_shape() {
         let d = "a78e60b1-0000-4000-8000-000000000001";
+        // A Folder is a channel, named by its UUID.
+        const FOLDER: &str = "05bebd5b-0000-4000-8000-000000000002";
         let ok: &[&[&str]] = &[&["d", d], &["k", "acme.invoice"], &["h", FOLDER]];
         assert_eq!(named_file_refusal(&tags(ok), ""), None);
         let upper = d.to_uppercase();
+        let other = "05bebd5b-0000-4000-8000-000000000003";
         let cases: Vec<(Vec<Vec<String>>, &str, &str)> = vec![
+            (
+                tags(&[
+                    &["d", d],
+                    &["k", "acme.invoice"],
+                    &["h", FOLDER],
+                    &["h", other],
+                ]),
+                "",
+                "exactly one h",
+            ),
+            (
+                tags(&[&["d", d], &["k", "acme.invoice"], &["h", "junk"]]),
+                "",
+                "exactly one h",
+            ),
+            (
+                tags(&[
+                    &["d", d],
+                    &["k", "acme.invoice"],
+                    &["h", &FOLDER.to_uppercase()],
+                ]),
+                "",
+                "exactly one h",
+            ),
             (tags(&[&["d", d], &["h", FOLDER]]), "", "exactly one k"),
             (
                 tags(&[&["d", d], &["k", "a.b"], &["k", "c.d"], &["h", FOLDER]]),
@@ -809,7 +842,11 @@ mod tests {
                 "",
                 "its own kind",
             ),
-            (tags(&[&["d", d], &["k", "acme.invoice"]]), "", "in h"),
+            (
+                tags(&[&["d", d], &["k", "acme.invoice"]]),
+                "",
+                "exactly one h",
+            ),
             (
                 tags(&[
                     &["d", d],

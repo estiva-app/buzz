@@ -1500,11 +1500,7 @@ pub(crate) async fn validate_folder_command(
         Some(t) => anyhow::bail!("a {t} channel is not a Folder"),
         None => anyhow::bail!("channel not found"),
     }
-    let listed = !state
-        .db
-        .query_events(&folder_state_query(tenant, channel_id))
-        .await?
-        .is_empty();
+    let listed = holds_folder_state(tenant, state, channel_id).await?;
     if !listed
         && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
@@ -1665,6 +1661,20 @@ pub(crate) async fn load_folder_state(
         .await
         .ok()
         .and_then(|events| events.into_iter().next())
+}
+
+/// Whether this relay holds a `30890` for the Folder. Unlike
+/// [`load_folder_state`], a failed read is an error, never "none".
+pub(crate) async fn holds_folder_state(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<bool> {
+    Ok(!state
+        .db
+        .query_events(&folder_state_query(tenant, channel_id))
+        .await?
+        .is_empty())
 }
 
 /// The relay-signed `kind:30890` listing of `channel_id`, if any.

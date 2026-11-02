@@ -14,6 +14,20 @@ use crate::state::AppState;
 use buzz_core::tenant::TenantContext;
 use buzz_db::company_folder::CompanyMark;
 
+/// Warn at startup while the deployment's workspace has no Company Folder and
+/// `BUZZ_COMPANY_FOLDER` names none: the relay does not conform to SPEC §3.4
+/// until its operator names one.
+pub async fn warn_without_company_folder(state: &Arc<AppState>) {
+    let Ok(tenant) =
+        crate::tenant::bind_deployment_community(&state.db, &state.config.relay_url).await
+    else {
+        return;
+    };
+    if let Ok(None) = state.db.company_folder(tenant.community()).await {
+        warn!("this workspace has no Company Folder (SPEC §3.4): set BUZZ_COMPANY_FOLDER to the Folder that is its company's");
+    }
+}
+
 /// Mark `BUZZ_COMPANY_FOLDER` in the deployment's workspace, then sign its
 /// `kind:39000` with the mark (see [`mark_company_folder`]). Anything it does
 /// not mark is logged and left as it is. Run at every start, so a sign that

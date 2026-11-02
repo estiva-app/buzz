@@ -1202,14 +1202,25 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // Estiva: mark the operator-named Company Folder of a workspace that
     // predates the mark (SPEC §3.4). Never moves a mark already set.
-    if let Some(folder) = state.config.company_folder {
+    {
         let company_state = Arc::clone(&state);
+        let folder = state.config.company_folder;
         tokio::spawn(async move {
-            buzz_relay::handlers::company_folder::mark_configured_company_folder(
-                &company_state,
-                folder,
-            )
-            .await;
+            match folder {
+                Some(folder) => {
+                    buzz_relay::handlers::company_folder::mark_configured_company_folder(
+                        &company_state,
+                        folder,
+                    )
+                    .await
+                }
+                None => {
+                    buzz_relay::handlers::company_folder::warn_without_company_folder(
+                        &company_state,
+                    )
+                    .await
+                }
+            }
         });
     }
 

@@ -7,9 +7,11 @@
 --
 -- Everything SchemaBot cannot apply lives in this directory's other
 -- subdirectories: `types/`, `functions/`, `partitions/`, `triggers/` (including
--- write-fence attachment), `seeds/`, and the `community_write_fence.sql`
--- bootstrap. This file composes all of them into one fresh database, in load
--- order: types → functions → tables → partitions → triggers → seeds → fence.
+-- write-fence attachment, one explicit call per fenced table), and `seeds/`.
+-- This file composes all of them into one fresh database, in load order:
+-- types → functions → tables → partitions → triggers → seeds. Nothing attaches
+-- a fence to a table that does not name it, so a new tenant-owned table gets
+-- none here or in its migration (docs/database.md).
 --
 -- `./bin/pgschema apply --file schema/schema.sql` resolves the `\i` includes
 -- relative to this file (it refuses `..`). `pgschema` skips INSERTs and some
@@ -213,6 +215,3 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/operator_listener_outbox.sql
 \i seeds/relay_operator_audit.sql
 \i seeds/storage_accounting_snapshots.sql
-
--- Fence any community-scoped table that lacks an explicit attach.
-\i community_write_fence.sql

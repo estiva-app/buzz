@@ -17,7 +17,7 @@ use crate::handlers::group_state_postgres_tests::{
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
 
-fn signed(keys: &Keys, kind: u16, tags: &[&[&str]]) -> Event {
+pub(crate) fn signed(keys: &Keys, kind: u16, tags: &[&[&str]]) -> Event {
     EventBuilder::new(Kind::Custom(kind), "")
         .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
         .allow_self_tagging()
@@ -25,7 +25,7 @@ fn signed(keys: &Keys, kind: u16, tags: &[&[&str]]) -> Event {
         .expect("sign")
 }
 
-async fn send(
+pub(crate) async fn send(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     keys: &Keys,
@@ -35,14 +35,14 @@ async fn send(
     ingest_event(state, tenant, signed(keys, kind, tags), http_auth(keys)).await
 }
 
-fn refused(result: &Result<IngestResult, IngestError>, want: &str) {
+pub(crate) fn refused(result: &Result<IngestResult, IngestError>, want: &str) {
     match result {
         Ok(ok) => assert!(!ok.accepted && ok.message.contains(want), "{}", ok.message),
         Err(error) => assert!(format!("{error:?}").contains(want), "{error:?}"),
     }
 }
 
-fn accepted(result: &Result<IngestResult, IngestError>) {
+pub(crate) fn accepted(result: &Result<IngestResult, IngestError>) {
     match result {
         Ok(ok) => assert!(ok.accepted, "{}", ok.message),
         Err(error) => panic!("refused: {error:?}"),

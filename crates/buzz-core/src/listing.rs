@@ -129,17 +129,28 @@ pub struct Move {
 }
 
 /// A `move` of `named` from the `source` listing to the `target` one, or the
-/// refusal: a move names at least one entry, and only entries the source
-/// lists, so it never puts on the target a file it took from nowhere.
-pub fn moved(source: &[Entry], target: &[Entry], named: &[Entry]) -> Result<Move, String> {
+/// refusal: a move takes at least one entry off the source, and every topic it
+/// names, so it never puts on the target a topic it took from nowhere. Any
+/// other entry the source does not list (a project's issue, listed by being
+/// inside it) is only added to the target.
+pub fn moved(
+    source: &[Entry],
+    target: &[Entry],
+    named: &[Entry],
+    is_topic: impl Fn(&Entry) -> bool,
+) -> Result<Move, String> {
+    let listed = |n: &Entry| source.iter().any(|e| e.is(n));
     if named.is_empty() {
         return Err("a move names the files it moves".into());
     }
-    if let Some(stray) = named.iter().find(|n| !source.iter().any(|e| e.is(n))) {
+    if let Some(stray) = named.iter().find(|n| is_topic(n) && !listed(n)) {
         return Err(format!(
             "the team a move leaves does not list {}",
             stray.value
         ));
+    }
+    if !named.iter().any(listed) {
+        return Err("the team a move leaves lists none of its files".into());
     }
     let next_source = next("remove", source, named).unwrap_or_default();
     let next_target = next("add", target, named).unwrap_or_default();
@@ -364,36 +375,47 @@ mod tests {
         let plain = || e("a", A, None);
         let other = || e("o", "t9", None);
         let kept = || e("o", "k", None);
+        let topic = |_: &Entry| true;
 
         // A plain topic: neither side's marks change.
-        let m = moved(&[plain(), kept()], &[other()], &[e("o", "t1", None)]).unwrap();
+        let m = moved(&[plain(), kept()], &[other()], &[e("o", "t1", None)], topic).unwrap();
         assert_eq!(m.source, vec![kept()]);
         assert_eq!(m.target, vec![other(), e("o", "t1", None)]);
         assert!(!m.source_touches_roles && !m.target_touches_roles);
 
         // A space leaves without its mark: the source's marks change.
-        let m = moved(&[space()], &[], &[plain()]).unwrap();
+        let m = moved(&[space()], &[], &[plain()], topic).unwrap();
         assert_eq!((m.source, m.target.clone()), (vec![], vec![plain()]));
         assert!(m.source_touches_roles && !m.target_touches_roles);
 
         // Kept a space in the target: both sides' marks change.
-        let m = moved(&[space()], &[], &[space()]).unwrap();
+        let m = moved(&[space()], &[], &[space()], topic).unwrap();
         assert_eq!(m.target, vec![space()]);
         assert!(m.source_touches_roles && m.target_touches_roles);
 
         // Marked on arrival though it was plain: only the target's.
-        let m = moved(&[plain()], &[], &[space()]).unwrap();
+        let m = moved(&[plain()], &[], &[space()], topic).unwrap();
         assert!(!m.source_touches_roles && m.target_touches_roles);
 
         // Already on the target's list (a stray second listing): one entry.
-        let m = moved(&[plain()], &[plain()], &[plain()]).unwrap();
+        let m = moved(&[plain()], &[plain()], &[plain()], topic).unwrap();
         assert_eq!(m.target, vec![plain()]);
 
-        // Refused: nothing named, or an entry the source does not list.
-        assert!(moved(&[plain()], &[], &[]).is_err());
-        assert!(moved(&[plain()], &[], &[plain(), other()])
+        // A project and its issue: the source lists the project only, so the
+        // issue is only added to the target.
+        let issue = || e("o", "i1", None);
+        let only_a = |n: &Entry| n.value == A;
+        let m = moved(&[plain()], &[], &[plain(), issue()], only_a).unwrap();
+        assert_eq!((m.source, m.target), (vec![], vec![plain(), issue()]));
+
+        // Refused: nothing named, a topic the source does not list, or
+        // nothing the source lists at all.
+        assert!(moved(&[plain()], &[], &[], topic).is_err());
+        assert!(moved(&[plain()], &[], &[plain(), other()], topic)
             .is_err_and(|r| r.contains("does not list t9")));
-        assert!(moved(&[], &[plain()], &[plain()]).is_err());
+        assert!(moved(&[], &[plain()], &[plain()], topic).is_err());
+        assert!(moved(&[kept()], &[], &[issue()], |_: &Entry| false)
+            .is_err_and(|r| r.contains("lists none")));
     }
 
     /// (op, tags, refused because)

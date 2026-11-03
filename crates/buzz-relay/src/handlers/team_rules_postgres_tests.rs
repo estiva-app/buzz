@@ -159,7 +159,8 @@ async fn only_a_member_adds_someone() {
 /// without it unmarks, and the `o` form of a listed `a` is the same entry.
 /// Mutations: skip the member check → the outsider's mark lands → RED; drop
 /// the role when copying → no `space` on the 30890 → RED; treat `o` and `a`
-/// as two entries → two entries → RED.
+/// as two entries → two entries → RED; fold an `a` with an `o` by its `d`
+/// alone → the planted addresses absorb the add and go with the remove → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn only_members_mark_and_the_listing_keeps_the_mark() {
@@ -175,7 +176,18 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
             .collect()
     };
 
-    // The owner starts the listing, as a Folder's owner does.
+    // The topic exists, so its id is held at its address; the owner starts
+    // the listing, as a Folder's owner does.
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            30840,
+            &[&["d", &d], &["h", &h], &["title", "spec"]],
+        )
+        .await,
+    );
     accepted(
         &send(
             &state,
@@ -277,6 +289,37 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
         vec![
             vec!["a".to_string(), topic.clone()],
             vec!["a".to_string(), other.clone()]
+        ]
+    );
+
+    // An address with the topic's id but another kind, or another author,
+    // is another entry: it absorbs no add by id, and a remove by id takes
+    // the topic off and leaves it.
+    let planted = format!("30851:{}:{d}", owner.public_key().to_hex());
+    let stranger = format!("30840:{}:{d}", outsider.public_key().to_hex());
+    for (op, entry) in [
+        ("add", ["a", planted.as_str()]),
+        ("add", ["a", stranger.as_str()]),
+        ("add", ["o", d.as_str()]),
+        ("remove", ["o", d.as_str()]),
+    ] {
+        accepted(
+            &send(
+                &state,
+                &tenant,
+                &outsider,
+                1852,
+                &[&["h", &h], &["op", op], &entry],
+            )
+            .await,
+        );
+    }
+    assert_eq!(
+        entries(listing().await),
+        vec![
+            vec!["a".to_string(), other.clone()],
+            vec!["a".to_string(), planted.clone()],
+            vec!["a".to_string(), stranger.clone()],
         ]
     );
 }

@@ -1699,10 +1699,10 @@ async fn live_topics(
 /// somebody who is not a member of the team (SPEC §3.3).
 const ONLY_MEMBERS_MARK: &str = "only the team's members mark or unmark its spaces";
 
-/// The refusal of a topic another team lists (SPEC §3.3): a move takes it off
-/// that team's list first.
+/// The refusal of a topic another team lists (SPEC §3.3): it comes by a move
+/// from that team. Apps match `listed by one team`.
 const ONE_TEAM_PER_TOPIC: &str =
-    "a topic is listed by one team: take it off the other team's list first";
+    "a topic is listed by one team: move it from the other team instead";
 
 /// The refusal of a `remove` (or a `set` leaving it out) of a live topic no
 /// other team lists (SPEC §3.3 "A topic leaves a team only by moving"): it
@@ -1808,7 +1808,7 @@ fn topics_named(
 /// moving (or once deleted or archived), and goes first to its home. Checked
 /// at the gate and again under the team's lock, as another command may have
 /// changed a list in between.
-// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-lives-in-exactly-one-team.md
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-always-has-a-team-and-moves-in-one-action.md
 async fn list_change_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -2001,6 +2001,7 @@ async fn removes_a_staying_topic(
 /// its `h` names, or the Company team (§3.4) when its `h` is not a team. With
 /// no Company team marked, a relay that does not conform to §3.4, `None`:
 /// any team is home, so the topic is never stranded off every list.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-archived-teams-list-is-kept-by-the-server-and-a-topic-made-outside-a-team-is-the-company-teams.md
 async fn home_of(
     tenant: &TenantContext,
     state: &Arc<AppState>,

@@ -320,16 +320,17 @@ async fn a_move_refused_under_the_lock_reaches_the_mover_and_stores_nothing() {
     assert_eq!(listed_by(&state, &tenant, &[to, third], &topic).await, 1);
 }
 
-/// A move names two different teams however its `from` is spelled, and any
-/// `a` ending in a topic's id names that topic, whatever its kind: the source
-/// must list it, so an alias cannot carry another team's topic onto a second
-/// list. Each is refused and stores nothing.
+/// A move names two different teams however its `from` is spelled, and a
+/// topic named by its id must be listed by the source at its own address: an
+/// address there with the id and another kind is not the topic, so it cannot
+/// carry another team's topic onto a second list. Each is refused and stores
+/// nothing.
 /// Mutations: drop the `source == target` check → the move to itself is
-/// accepted → RED; count only `30840:`
-/// addresses as topics → the alias lands on the target → RED.
+/// accepted → RED; fold an `a` with an `o` by its `d` alone → the planted
+/// address counts as listing the topic and it lands on the target → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_move_names_two_teams_and_every_alias_of_a_topic() {
+async fn a_move_names_two_teams_and_a_planted_address_of_a_topic() {
     let Teams {
         state,
         tenant,
@@ -365,10 +366,23 @@ async fn a_move_names_two_teams_and_every_alias_of_a_topic() {
         )
         .await,
     );
-    let alias = format!("1:{pk}:{d}");
+    // Listed here under an address with the topic's id and another kind: not
+    // the topic, so the source does not list the topic named by its id.
+    let planted = format!("30851:{pk}:{d}");
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1852,
+            &[&["h", &source], &["op", "add"], &["a", &planted]],
+        )
+        .await,
+    );
 
     // Out of the team that lists the project and back into it, `from`
-    // upper-cased; then the project with the alias, to the other team.
+    // upper-cased; then the project with the topic by its id, to the other
+    // team.
     let (to_itself, carried) = (source.to_uppercase(), project.as_str());
     for (target, from_tag, named, why) in [
         (
@@ -380,7 +394,7 @@ async fn a_move_names_two_teams_and_every_alias_of_a_topic() {
         (
             &h,
             source.as_str(),
-            vec![["a", carried], ["a", alias.as_str()]],
+            vec![["a", carried], ["o", d.as_str()]],
             "does not list",
         ),
     ] {

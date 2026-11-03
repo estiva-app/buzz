@@ -1585,13 +1585,17 @@ async fn plan_move(
     ) else {
         return Ok(Err("a move needs both teams' listings".into()));
     };
-    let (_, topic_ids) = topics_named(tenant, state, &named.iter().collect::<Vec<_>>()).await?;
-    let plan = match buzz_core::listing::moved(
-        &folder_contents_of(&from),
-        &folder_contents_of(&to),
-        named,
-        |entry| topic_ids.iter().any(|id| id == entry.file()),
-    ) {
+    let (from, to) = (folder_contents_of(&from), folder_contents_of(&to));
+    let holders = holders_of(tenant, state, from.iter().chain(&to).chain(named)).await?;
+    // A topic is a `30840` address, or an id this relay holds as one.
+    let topic = format!("{}:", buzz_core::kind::KIND_FILE);
+    let is_topic = |entry: &FolderEntry| match entry.tag.as_str() {
+        "a" => entry.value.starts_with(&topic),
+        _ => holders
+            .address_of(&entry.value)
+            .is_some_and(|address| address.starts_with(&topic)),
+    };
+    let plan = match buzz_core::listing::moved(&from, &to, named, is_topic, &holders) {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -1607,50 +1611,29 @@ async fn plan_move(
     Ok(Ok(plan))
 }
 
-/// The addresses and ids of the topics (`kind:30840`) among `entries`; an `o`
-/// names a topic when this relay holds one by that id. Any `a` is looked up
-/// by its id too, whatever its kind and author, as a listing matches an `a`
-/// to an `o` by id: `1:x:<topic id>` names the topic. One query for all.
-async fn topics_named(
+/// Who holds each id the `o` entries name: the full address of the file of
+/// the five file kinds whose first record carries it (SPEC §3.3), so an `a`
+/// is folded with an `o` only when it is that address, never because its `d`
+/// matches. A deleted file still holds its id, so a removal by address after
+/// a delete still takes its `o` off. One query for all, every row; no `o`, no
+/// query.
+async fn holders_of<'e>(
     tenant: &TenantContext,
     state: &Arc<AppState>,
-    entries: &[&FolderEntry],
-) -> anyhow::Result<(Vec<String>, Vec<String>)> {
-    let topic_kind = buzz_core::kind::KIND_FILE;
-    let (mut addresses, mut ids) = (Vec::new(), Vec::new());
-    let mut by_id = Vec::new();
-    for entry in entries {
-        by_id.push(entry.file().to_string());
-        if entry.tag == "a" && entry.value.starts_with(&format!("{topic_kind}:")) {
-            addresses.push(entry.value.clone());
-            ids.push(entry.file().to_string());
-        }
-    }
-    by_id.sort_unstable();
-    by_id.dedup();
-    if by_id.is_empty() {
-        return Ok((addresses, ids));
-    }
-    let topics = state
-        .db
-        .query_events(&buzz_db::event::EventQuery {
-            kinds: Some(vec![topic_kind as i32]),
-            d_tags: Some(by_id),
-            ..buzz_db::event::EventQuery::for_community(tenant.community())
-        })
-        .await?;
-    for topic in &topics {
-        let Some(d) = extract_tag_value(&topic.event, "d") else {
-            continue;
-        };
-        addresses.push(format!("{topic_kind}:{}:{d}", topic.event.pubkey.to_hex()));
-        ids.push(d);
-    }
-    for values in [&mut addresses, &mut ids] {
-        values.sort_unstable();
-        values.dedup();
-    }
-    Ok((addresses, ids))
+    entries: impl Iterator<Item = &'e FolderEntry>,
+) -> anyhow::Result<buzz_core::listing::Holders> {
+    let mut ids: Vec<String> = entries
+        .filter(|entry| entry.tag == "o")
+        .map(|entry| entry.value.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(buzz_core::listing::Holders::new(
+        state
+            .db
+            .file_addresses_holding(tenant.community(), &ids)
+            .await?,
+    ))
 }
 
 /// The refusal of a mark, an unmark, or a move or removal of a space, by
@@ -1673,8 +1656,9 @@ async fn folder_command_touches_roles(
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    Ok(buzz_core::listing::next(&op, &current, &named)
-        .is_some_and(|next| buzz_core::listing::touches_roles(&current, &next, &named)))
+    let holders = holders_of(tenant, state, current.iter().chain(&named)).await?;
+    Ok(buzz_core::listing::next(&op, &current, &named, &holders)
+        .is_some_and(|next| buzz_core::listing::touches_roles(&current, &next, &named, &holders)))
 }
 
 /// Whether `actor` is on the team's roster with a role that may write, the
@@ -1844,11 +1828,12 @@ async fn apply_folder_command(
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    let next = buzz_core::listing::next(op, &current, named)
+    let holders = holders_of(tenant, state, current.iter().chain(named)).await?;
+    let next = buzz_core::listing::next(op, &current, named, &holders)
         .ok_or_else(|| anyhow::anyhow!("unknown folder op {op:?}: expected add, remove or set"))?;
     // Validated before it was stored, against the listing then; a member's
     // mark may have landed since. Applying it now would undo that mark.
-    if buzz_core::listing::touches_roles(&current, &next, named)
+    if buzz_core::listing::touches_roles(&current, &next, named, &holders)
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}: not applied");

@@ -1493,16 +1493,25 @@ pub(crate) async fn validate_folder_command(
     if let Some(source) = move_source(event)? {
         return validate_move(tenant, event, state, source, channel_id).await;
     }
-    let listed = holds_folder_state(tenant, state, channel_id).await?;
-    if !listed
+    let listing = read_folder_state(tenant, state, channel_id).await?;
+    if listing.is_none()
         && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("only the group's owners and admins start its Folder listing");
     }
-    if folder_command_touches_roles(tenant, state, channel_id, event).await?
+    let op = extract_tag_value(event, "op").unwrap_or_default();
+    let named = folder_entries(event);
+    let current = listing.as_ref().map(folder_contents_of).unwrap_or_default();
+    let holders = holders_of_every_id(tenant, state, current.iter().chain(&named)).await?;
+    if folder_command_touches_roles(&op, &current, &named, &holders)
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}");
+    }
+    if lists_another_teams_topic(tenant, state, channel_id, &op, &current, &named, &holders)
+        .await?
+    {
+        anyhow::bail!("{ONE_TEAM_PER_TOPIC}");
     }
     Ok(())
 }
@@ -1588,13 +1597,7 @@ async fn plan_move(
     let (from, to) = (folder_contents_of(&from), folder_contents_of(&to));
     let holders = holders_of(tenant, state, from.iter().chain(&to).chain(named)).await?;
     // A topic is a `30840` address, or an id this relay holds as one.
-    let topic = format!("{}:", buzz_core::kind::KIND_FILE);
-    let is_topic = |entry: &FolderEntry| match entry.tag.as_str() {
-        "a" => entry.value.starts_with(&topic),
-        _ => holders
-            .address_of(&entry.value)
-            .is_some_and(|address| address.starts_with(&topic)),
-    };
+    let is_topic = |entry: &FolderEntry| topic_address_of(entry, &holders).is_some();
     let plan = match buzz_core::listing::moved(&from, &to, named, is_topic, &holders) {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
@@ -1640,25 +1643,136 @@ async fn holders_of<'e>(
 /// somebody who is not a member of the team (SPEC §3.3).
 const ONLY_MEMBERS_MARK: &str = "only the team's members mark or unmark its spaces";
 
+/// The refusal of a topic another team lists (SPEC §3.3): a move takes it off
+/// that team's list first.
+const ONE_TEAM_PER_TOPIC: &str =
+    "a topic is listed by one team: take it off the other team's list first";
+
 /// Whether a `kind:1852` changes the team's marks, read against the listing
 /// the relay holds now (`buzz_core::listing::touches_roles`).
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/anyone-may-join-an-open-team-and-only-its-members-add-or-mark.md
-async fn folder_command_touches_roles(
+fn folder_command_touches_roles(
+    op: &str,
+    current: &[FolderEntry],
+    named: &[FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> bool {
+    buzz_core::listing::next(op, current, named, holders)
+        .is_some_and(|next| buzz_core::listing::touches_roles(current, &next, named, holders))
+}
+
+/// [`holders_of`] for every id `entries` name, by `o` or as an address's `d`:
+/// what the topic rules read, as they ask whether an `a` is the address of the
+/// file holding its `d`. One query for all.
+async fn holders_of_every_id<'e>(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    entries: impl Iterator<Item = &'e FolderEntry>,
+) -> anyhow::Result<buzz_core::listing::Holders> {
+    let mut ids: Vec<String> = entries.map(|entry| entry.file().to_string()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(buzz_core::listing::Holders::new(
+        state
+            .db
+            .file_addresses_holding(tenant.community(), &ids)
+            .await?,
+    ))
+}
+
+/// The address of the topic (`kind:30840`) an entry names, or `None` when it
+/// names anything else: an `a` that is a topic's address, or an `o` of an id
+/// a topic holds (SPEC §3.3). An `a` with a topic's id under another kind or
+/// author is another file's address, not the topic's.
+fn topic_address_of<'e>(
+    entry: &'e FolderEntry,
+    holders: &'e buzz_core::listing::Holders,
+) -> Option<&'e str> {
+    let address = match entry.tag.as_str() {
+        "a" => entry.value.as_str(),
+        _ => holders.address_of(&entry.value)?,
+    };
+    address
+        .starts_with(&format!("{}:", buzz_core::kind::KIND_FILE))
+        .then_some(address)
+}
+
+/// Every form a listing holds the topics among `entries` in: each topic's
+/// address (in `a`), and its id (in `o`) when the file holding the id is at
+/// that address, so an `o` and an `a` are one topic exactly where a listing
+/// folds them (SPEC §3.3).
+fn topics_named(
+    entries: &[&FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> (Vec<String>, Vec<String>) {
+    let (mut addresses, mut ids) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let Some(address) = topic_address_of(entry, holders) else {
+            continue;
+        };
+        addresses.push(address.to_string());
+        let id = address.splitn(3, ':').nth(2).unwrap_or_default();
+        if let Some(held) = holders
+            .address_of(id)
+            .filter(|held| held.eq_ignore_ascii_case(address))
+        {
+            addresses.push(held.to_string());
+            ids.push(id.to_string());
+        }
+    }
+    for values in [&mut addresses, &mut ids] {
+        values.sort_unstable();
+        values.dedup();
+    }
+    (addresses, ids)
+}
+
+/// Whether an `add` or `set` puts on the team's list a topic another team's
+/// `kind:30890` lists, in either form. An entry the team lists already is not
+/// new, so re-marking or unmarking it is never refused.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-lives-in-exactly-one-team.md
+async fn lists_another_teams_topic(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
-    event: &Event,
+    op: &str,
+    current: &[FolderEntry],
+    named: &[FolderEntry],
+    holders: &buzz_core::listing::Holders,
 ) -> anyhow::Result<bool> {
-    let op = extract_tag_value(event, "op").unwrap_or_default();
-    let named = folder_entries(event);
-    let current = read_folder_state(tenant, state, channel_id)
-        .await?
-        .as_ref()
-        .map(folder_contents_of)
-        .unwrap_or_default();
-    let holders = holders_of(tenant, state, current.iter().chain(&named)).await?;
-    Ok(buzz_core::listing::next(&op, &current, &named, &holders)
-        .is_some_and(|next| buzz_core::listing::touches_roles(&current, &next, &named, &holders)))
+    if op != "add" && op != "set" {
+        return Ok(false);
+    }
+    let new: Vec<&FolderEntry> = named
+        .iter()
+        .filter(|n| !current.iter().any(|e| e.is(n, holders)))
+        .collect();
+    let (addresses, ids) = topics_named(&new, holders);
+    let team = channel_id.to_string();
+    for (tag, values) in [("a", addresses), ("o", ids)] {
+        if values.is_empty() {
+            continue;
+        }
+        // At most one is this team's own (an entry it lists in the other
+        // form under another author), so two find any other team's.
+        let listings = state
+            .db
+            .query_events(&buzz_db::event::EventQuery {
+                kinds: Some(vec![KIND_FOLDER_STATE as i32]),
+                pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
+                tag_values: vec![(tag.to_string(), values)],
+                limit: Some(2),
+                ..buzz_db::event::EventQuery::for_community(tenant.community())
+            })
+            .await?;
+        if listings
+            .iter()
+            .any(|l| extract_tag_value(&l.event, "d").as_deref() != Some(team.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `actor` is on the team's roster with a role that may write, the
@@ -1828,7 +1942,7 @@ async fn apply_folder_command(
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    let holders = holders_of(tenant, state, current.iter().chain(named)).await?;
+    let holders = holders_of_every_id(tenant, state, current.iter().chain(named)).await?;
     let next = buzz_core::listing::next(op, &current, named, &holders)
         .ok_or_else(|| anyhow::anyhow!("unknown folder op {op:?}: expected add, remove or set"))?;
     // Validated before it was stored, against the listing then; a member's
@@ -1837,6 +1951,10 @@ async fn apply_folder_command(
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}: not applied");
+    }
+    // Another team may have listed the topic since, under its own lock.
+    if lists_another_teams_topic(tenant, state, channel_id, op, &current, named, &holders).await? {
+        anyhow::bail!("{ONE_TEAM_PER_TOPIC}: not applied");
     }
 
     // A command never names the Folder (`validate_folder_command`), so the

@@ -395,6 +395,87 @@ async fn a_listing_past_one_page_folds_every_id() {
     assert!(left.is_empty(), "{} left: {left:?}", left.len());
 }
 
+/// A topic is listed by one team: a second team's add of it is refused in
+/// either form, also where it is applied, until the first team takes it off
+/// its list; the first team re-marks it freely, and an issue is not a topic.
+/// Mutations: drop the check → the second team lists it → RED; skip the `o`
+/// form → the add by id lands → RED; drop the apply step's check → RED; count
+/// the team's own listing → the re-mark is refused → RED; fold an address
+/// with the topic by its `d` alone → the borrowed address is refused → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_topic_is_listed_by_one_team() {
+    let (state, tenant, owner, other_owner, first) = team("one-team-topic").await;
+    let second = create_team(&state, &tenant, &other_owner, &[]).await;
+    let (h1, h2) = (first.to_string(), second.to_string());
+    let d = Uuid::new_v4().to_string();
+    let topic = format!("30840:{}:{d}", owner.public_key().to_hex());
+    let issue = format!("30851:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            30840,
+            &[&["d", &d], &["h", &h1], &["title", "bug"]],
+        )
+        .await,
+    );
+    let list = |keys: &Keys, h: &str, op: &str, entry: &[&str]| {
+        signed(keys, 1852, &[&["h", h], &["op", op], entry])
+    };
+    let ingest = |event: Event| ingest_event(&state, &tenant, event, http_auth(&owner));
+
+    accepted(&ingest(list(&owner, &h1, "add", &["a", &topic, "", "space"])).await);
+    accepted(&ingest(list(&owner, &h1, "add", &["a", &issue])).await);
+
+    // The second team cannot list it, by address or by id, nor in a set. An
+    // address under another author that ends in its id is another file's
+    // (SPEC §3.3): it lands, and lists nothing the first team does.
+    let other = |event: Event| ingest_event(&state, &tenant, event, http_auth(&other_owner));
+    let borrowed = format!("30840:{}:{d}", other_owner.public_key().to_hex());
+    accepted(&other(list(&other_owner, &h2, "add", &["a", &borrowed])).await);
+    for (op, entry) in [
+        ("add", vec!["a", topic.as_str()]),
+        ("add", vec!["o", d.as_str()]),
+        ("set", vec!["o", d.as_str()]),
+    ] {
+        refused(
+            &other(list(&other_owner, &h2, op, &entry)).await,
+            "listed by one team",
+        );
+    }
+    // Nor where the add is applied, when it got past validation.
+    let late = list(&other_owner, &h2, "add", &["o", &d]);
+    let applied =
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &late, &state).await;
+    assert!(
+        applied
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("not applied")),
+        "{applied:?}"
+    );
+    // An issue is not a topic: two teams may list it.
+    accepted(&other(list(&other_owner, &h2, "add", &["a", &issue])).await);
+    // The first team unmarks and re-marks its own topic.
+    accepted(&ingest(list(&owner, &h1, "add", &["o", &d])).await);
+    accepted(&ingest(list(&owner, &h1, "add", &["a", &topic, "", "space"])).await);
+
+    // A move: off the first team's list, then onto the second's.
+    accepted(&ingest(list(&owner, &h1, "remove", &["a", &topic])).await);
+    accepted(&other(list(&other_owner, &h2, "add", &["o", &d])).await);
+    let listing = group_state_tags(&state, &tenant, second, 30890).await;
+    assert!(
+        listing.iter().any(|t| t.as_slice() == ["o", d.as_str()]),
+        "{listing:?}"
+    );
+    // And now the first team is the second one.
+    refused(
+        &ingest(list(&owner, &h1, "add", &["a", &topic])).await,
+        "listed by one team",
+    );
+}
+
 /// An outsider's mark that reaches the apply step, as one does when the
 /// listing or the roster changed after it was validated, is not applied.
 /// Mutation: drop the apply step's member check → the mark lands → RED.

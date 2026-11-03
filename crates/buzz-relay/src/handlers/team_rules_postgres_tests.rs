@@ -694,12 +694,14 @@ async fn a_topic_leaves_a_team_only_by_moving() {
     );
 }
 
-/// An address names a topic only as written, its author in lower-case hex
-/// (NIP-01): one in upper case is refused, and one whose id differs in case
-/// is another file, so neither moves a topic onto a list it could then be
-/// listed beside (move it off home in upper case, add it back by id).
-/// Mutation: drop the author check in `address_refusal` → the move lands →
-/// RED; compare ignoring case in `Entry::is` → the upper-case id moves → RED.
+/// An address names a topic only in NIP-01's one spelling: another spelling
+/// apps read as the topic (an author in upper case, `030840:`, `nostr:`) is
+/// refused, and an id that differs in case is another file. So none puts a
+/// topic on a second team's list (move it off home in upper case, add it back
+/// by id; or add it to the other team as `030840:`).
+/// Mutation: drop the author check in `is_canonical_address` → the move lands
+/// → RED; drop the kind check → the `030840:` add lands → RED; compare
+/// ignoring case in `Entry::is` → the upper-case id moves → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn an_address_names_a_topic_only_as_written() {
@@ -723,18 +725,17 @@ async fn an_address_names_a_topic_only_as_written() {
         &command(&state, &tenant, &owner, &there, "move", &tags).await,
         "lower-case",
     );
-    refused(
-        &command(
-            &state,
-            &tenant,
-            &owner,
-            &there,
-            "add",
-            &[&["a", &upper_author]],
-        )
-        .await,
-        "lower-case",
-    );
+    let topic = format!("30840:{author}:{d}");
+    for spelling in [
+        upper_author.clone(),
+        format!("0{topic}"),
+        format!("nostr:{topic}"),
+    ] {
+        refused(
+            &command(&state, &tenant, &owner, &there, "add", &[&["a", &spelling]]).await,
+            "lower-case",
+        );
+    }
     let tags: [&[&str]; 2] = [&["from", &h], &["a", &upper_id]];
     refused(
         &command(&state, &tenant, &owner, &there, "move", &tags).await,

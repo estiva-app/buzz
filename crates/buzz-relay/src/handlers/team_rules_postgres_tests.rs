@@ -694,6 +694,55 @@ async fn a_topic_leaves_a_team_only_by_moving() {
     );
 }
 
+/// An address names a topic only as written, its author in lower-case hex
+/// (NIP-01): one in upper case is refused, and one whose id differs in case
+/// is another file, so neither moves a topic onto a list it could then be
+/// listed beside (move it off home in upper case, add it back by id).
+/// Mutation: drop the author check in `address_refusal` → the move lands →
+/// RED; compare ignoring case in `Entry::is` → the upper-case id moves → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_address_names_a_topic_only_as_written() {
+    let (state, tenant, owner, _, home) = team("address-as-written").await;
+    let away = create_team(&state, &tenant, &owner, &[]).await;
+    let (h, there) = (home.to_string(), away.to_string());
+    let (d, _) = new_topic(&state, &tenant, &owner, &h).await;
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["o", &d]]).await);
+    let lists = || async {
+        (
+            entries(&state, &tenant, home).await,
+            entries(&state, &tenant, away).await,
+        )
+    };
+    let before = lists().await;
+    let author = owner.public_key().to_hex();
+    let upper_author = format!("30840:{}:{d}", author.to_uppercase());
+    let upper_id = format!("30840:{author}:{}", d.to_uppercase());
+    let tags: [&[&str]; 2] = [&["from", &h], &["a", &upper_author]];
+    refused(
+        &command(&state, &tenant, &owner, &there, "move", &tags).await,
+        "lower-case",
+    );
+    refused(
+        &command(
+            &state,
+            &tenant,
+            &owner,
+            &there,
+            "add",
+            &[&["a", &upper_author]],
+        )
+        .await,
+        "lower-case",
+    );
+    let tags: [&[&str]; 2] = [&["from", &h], &["a", &upper_id]];
+    refused(
+        &command(&state, &tenant, &owner, &there, "move", &tags).await,
+        "does not list",
+    );
+    assert_eq!(before, lists().await);
+}
+
 /// A topic on no team's list goes first to its home: the team it was made
 /// in, or the Company team when its `h` is not a team. Anywhere else an add
 /// or a set is refused and changes no list; at home it lands, and from there

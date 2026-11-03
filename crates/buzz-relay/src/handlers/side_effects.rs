@@ -1487,6 +1487,9 @@ pub(crate) async fn validate_folder_command(
     if event.tags.iter().any(|t| t.kind().to_string() == "name") {
         anyhow::bail!("a Folder command never carries a name");
     }
+    if let Some(reason) = buzz_core::listing::address_refusal(&folder_entries(event)) {
+        anyhow::bail!("{reason}");
+    }
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     ensure_folder_channel(tenant, state, channel_id).await?;
@@ -1689,7 +1692,7 @@ async fn live_topics(
                 buzz_core::kind::KIND_FILE,
                 topic.event.pubkey.to_hex()
             );
-            let named = addresses.iter().any(|a| a.eq_ignore_ascii_case(&address));
+            let named = addresses.iter().any(|a| *a == address);
             named.then_some((topic, address))
         })
         .collect())
@@ -1787,10 +1790,7 @@ fn topics_named(
         };
         addresses.push(address.to_string());
         let id = address.splitn(3, ':').nth(2).unwrap_or_default();
-        if let Some(held) = holders
-            .address_of(id)
-            .filter(|held| held.eq_ignore_ascii_case(address))
-        {
+        if let Some(held) = holders.address_of(id).filter(|held| *held == address) {
             addresses.push(held.to_string());
             ids.push(id.to_string());
         }
@@ -1984,9 +1984,7 @@ async fn removes_a_staying_topic(
         let forms: Vec<&FolderEntry> = gone
             .iter()
             .copied()
-            .filter(|e| {
-                topic_address_of(e, holders).is_some_and(|a| a.eq_ignore_ascii_case(&address))
-            })
+            .filter(|e| topic_address_of(e, holders).is_some_and(|a| a == address))
             .collect();
         let (mut addresses, ids) = topics_named(&forms, holders);
         addresses.push(address);

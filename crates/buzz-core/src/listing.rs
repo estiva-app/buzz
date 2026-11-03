@@ -79,10 +79,11 @@ impl Entry {
             ("a", _) => (self, other),
             _ => (other, self),
         };
-        // A pubkey is compared as hex, whatever case the entry was written in.
+        // As written: an author in another case is refused at the gate
+        // (`address_refusal`), and an id in another case is another file's.
         holders
             .address_of(&id.value)
-            .is_some_and(|held| held.eq_ignore_ascii_case(&address.value))
+            .is_some_and(|held| held == address.value)
     }
 
     /// The entry as tag elements: the role, when there is one, after an empty
@@ -128,6 +129,18 @@ pub fn role_refusal(tags: &[Vec<String>]) -> Option<String> {
                 None
             }
         })
+}
+
+/// The refusal of an `a` entry whose author is not in lower-case hex (NIP-01):
+/// a listing names a file by its address as written, so another case would be
+/// a second spelling of one file that no other team's listing matches.
+pub fn address_refusal(entries: &[Entry]) -> Option<String> {
+    entries
+        .iter()
+        .filter(|e| e.tag == "a")
+        .filter_map(|e| e.value.split(':').nth(1))
+        .any(|author| author.bytes().any(|b| b.is_ascii_uppercase()))
+        .then(|| "a list entry's address names its author in lower-case hex".into())
 }
 
 /// The tag a `move` names the team its files leave by; its `h` is the team

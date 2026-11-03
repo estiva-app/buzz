@@ -293,26 +293,31 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     );
 
     // An address with the topic's id but another kind, or another author,
-    // is another entry: it absorbs no add by id, and a remove by id takes
-    // the topic off and leaves it.
+    // is another entry: it absorbs no add by id, and once the topic is
+    // deleted (a live one leaves only by moving), a remove by id takes the
+    // topic off and leaves it.
     let planted = format!("30851:{}:{d}", owner.public_key().to_hex());
     let stranger = format!("30840:{}:{d}", outsider.public_key().to_hex());
-    for (op, entry) in [
-        ("add", ["a", planted.as_str()]),
-        ("add", ["a", stranger.as_str()]),
-        ("add", ["o", d.as_str()]),
-        ("remove", ["o", d.as_str()]),
+    for (keys, kind, tags) in [
+        (
+            &outsider,
+            1852,
+            vec![vec!["op", "add"], vec!["a", &planted]],
+        ),
+        (
+            &outsider,
+            1852,
+            vec![vec!["op", "add"], vec!["a", &stranger]],
+        ),
+        (&outsider, 1852, vec![vec!["op", "add"], vec!["o", &d]]),
+        (&owner, 5, vec![vec!["a", &topic]]),
+        (&outsider, 1852, vec![vec!["op", "remove"], vec!["o", &d]]),
     ] {
-        accepted(
-            &send(
-                &state,
-                &tenant,
-                &outsider,
-                1852,
-                &[&["h", &h], &["op", op], &entry],
-            )
-            .await,
-        );
+        let team = ["h", h.as_str()];
+        let tags: Vec<&[&str]> = std::iter::once(&team[..])
+            .chain(tags.iter().map(Vec::as_slice))
+            .collect();
+        accepted(&send(&state, &tenant, keys, kind, &tags).await);
     }
     assert_eq!(
         entries(listing().await),
@@ -357,7 +362,8 @@ async fn a_remove_by_address_after_a_delete_takes_the_id_off() {
 }
 
 /// Every `o` on a listing past one page of the relay's reads is still held
-/// at its address: removing 101 topics by address takes every `o` off.
+/// at its address: removing 101 deleted topics by address takes every `o`
+/// off (a live one leaves only by moving).
 /// Mutation: read the holders through a capped page (100) → one `o` stays → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -382,6 +388,11 @@ async fn a_listing_past_one_page_folds_every_id() {
         .map(|d| format!("30840:{}:{d}", owner.public_key().to_hex()))
         .collect();
     for (op, tag, values) in [("add", "o", &ids), ("remove", "a", &addresses)] {
+        if op == "remove" {
+            for address in &addresses {
+                accepted(&send(&state, &tenant, &owner, 5, &[&["h", &h], &["a", address]]).await);
+            }
+        }
         let mut tags: Vec<Vec<&str>> = vec![vec!["h", &h], vec!["op", op]];
         tags.extend(values.iter().map(|v| vec![tag, v.as_str()]));
         let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
@@ -461,9 +472,15 @@ async fn a_topic_is_listed_by_one_team() {
     accepted(&ingest(list(&owner, &h1, "add", &["o", &d])).await);
     accepted(&ingest(list(&owner, &h1, "add", &["a", &topic, "", "space"])).await);
 
-    // A move: off the first team's list, then onto the second's.
-    accepted(&ingest(list(&owner, &h1, "remove", &["a", &topic])).await);
-    accepted(&other(list(&other_owner, &h2, "add", &["o", &d])).await);
+    // A move: off the first team's list and onto the second's, in one write.
+    accepted(
+        &ingest(signed(
+            &owner,
+            1852,
+            &[&["h", &h2], &["op", "move"], &["from", &h1], &["o", &d]],
+        ))
+        .await,
+    );
     let listing = group_state_tags(&state, &tenant, second, 30890).await;
     assert!(
         listing.iter().any(|t| t.as_slice() == ["o", d.as_str()]),
@@ -516,4 +533,343 @@ async fn an_outsiders_mark_is_not_applied_after_validation() {
             .any(|t| t.as_slice() == ["a", topic.as_str()]),
         "{listing:?}"
     );
+}
+
+/// A signed event of its own id, made `ago` seconds back, so two changes to
+/// one field in a test are ordered.
+/// Each topic a command names is checked, past one page of the relay's reads:
+/// an add of 101 topics whose oldest was made in another team is refused for
+/// that one and changes no list; without it, the 100 made here land.
+/// Mutation: read the named topics through a capped page (100) → the oldest
+/// is never read and the add lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn every_topic_a_command_names_is_checked() {
+    let (state, tenant, owner, other_owner, here) = team("topic-many").await;
+    let away = create_team(&state, &tenant, &other_owner, &[]).await;
+    let (h, h_away) = (here.to_string(), away.to_string());
+    // The oldest, so a newest-first page of 100 would leave it out.
+    let d = Uuid::new_v4().to_string();
+    let tags: [&[&str]; 3] = [&["d", &d], &["h", &h_away], &["title", "away"]];
+    let made_away = signed_ago(&other_owner, 30840, &tags, 60);
+    accepted(&ingest_event(&state, &tenant, made_away, http_auth(&other_owner)).await);
+    let mut topics = vec![format!("30840:{}:{d}", other_owner.public_key().to_hex())];
+    for _ in 0..100 {
+        topics.push(new_topic(&state, &tenant, &owner, &h).await.1);
+    }
+    let named: Vec<[&str; 2]> = topics.iter().map(|t| ["a", t.as_str()]).collect();
+    let named: Vec<&[&str]> = named.iter().map(|n| &n[..]).collect();
+
+    refused(
+        &command(&state, &tenant, &owner, &h, "add", &named).await,
+        "goes first to its home",
+    );
+    assert!(entries(&state, &tenant, here).await.is_empty());
+    accepted(&command(&state, &tenant, &owner, &h, "add", &named[1..]).await);
+    assert_eq!(entries(&state, &tenant, here).await.len(), 100);
+}
+
+fn signed_ago(keys: &Keys, kind: u16, tags: &[&[&str]], ago: u64) -> Event {
+    EventBuilder::new(Kind::Custom(kind), Uuid::new_v4().to_string())
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .custom_created_at(nostr::Timestamp::from(
+            nostr::Timestamp::now().as_secs() - ago,
+        ))
+        .sign_with_keys(keys)
+        .expect("sign")
+}
+
+/// The `a` and `o` entries of a team's current listing.
+async fn entries(state: &AppState, tenant: &TenantContext, team: Uuid) -> Vec<Vec<String>> {
+    group_state_tags(state, tenant, team, 30890)
+        .await
+        .into_iter()
+        .filter(|t| t[0] == "a" || t[0] == "o")
+        .collect()
+}
+
+/// A new topic made in `h`, and its id and address.
+async fn new_topic(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    h: &str,
+) -> (String, String) {
+    let d = Uuid::new_v4().to_string();
+    let tags: [&[&str]; 3] = [&["d", &d], &["h", h], &["title", "topic"]];
+    accepted(&send(state, tenant, keys, 30840, &tags).await);
+    let address = format!("30840:{}:{d}", keys.public_key().to_hex());
+    (d, address)
+}
+
+/// A `kind:1852` of `op` on team `h` naming `named`.
+async fn command(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    h: &str,
+    op: &str,
+    named: &[&[&str]],
+) -> Result<IngestResult, IngestError> {
+    let head: [&[&str]; 2] = [&["h", h], &["op", op]];
+    let tags: Vec<&[&str]> = head.iter().chain(named).copied().collect();
+    ingest_event(
+        state,
+        tenant,
+        signed_ago(keys, 1852, &tags, 0),
+        http_auth(keys),
+    )
+    .await
+}
+
+/// A topic leaves a team only by moving: a remove of a live topic no other
+/// team lists, by address or by id, or a set leaving it out, is refused and
+/// changes no list. Beside it, a project comes off freely, and a topic comes
+/// off once it is deleted or archived by its author, or moves away.
+/// Mutation: drop the remove check in `list_change_refusal` → the remove
+/// lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_topic_leaves_a_team_only_by_moving() {
+    let (state, tenant, owner, _, team) = team("topic-leaves-by-moving").await;
+    let other = create_team(&state, &tenant, &owner, &[]).await;
+    let h = team.to_string();
+    let (d, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    for entry in [["a", topic.as_str()], ["a", project.as_str()]] {
+        accepted(&command(&state, &tenant, &owner, &h, "add", &[&entry]).await);
+    }
+    let lists = || async {
+        (
+            entries(&state, &tenant, team).await,
+            entries(&state, &tenant, other).await,
+        )
+    };
+    let before = lists().await;
+    for (op, entry) in [
+        ("remove", ["a", topic.as_str()]),
+        ("remove", ["o", d.as_str()]),
+        ("set", ["a", project.as_str()]),
+    ] {
+        refused(
+            &command(&state, &tenant, &owner, &h, op, &[&entry]).await,
+            "a topic leaves a team only by moving: move it to another team instead",
+        );
+    }
+    assert_eq!(before, lists().await);
+
+    // A project is not a topic: it comes off.
+    accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &project]]).await);
+    // A deleted topic is unlisted.
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            5,
+            &[&["a", &topic], &["k", "30840"]],
+        )
+        .await,
+    );
+    accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &topic]]).await);
+    // A topic its author archived comes off (pending Miky).
+    let (_, archived) = new_topic(&state, &tenant, &owner, &h).await;
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &archived]]).await);
+    let archive: [&[&str]; 4] = [
+        &["a", &archived],
+        &["field", "archived"],
+        &["value", "true"],
+        &["h", &h],
+    ];
+    accepted(&send(&state, &tenant, &owner, 1851, &archive).await);
+    accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &archived]]).await);
+    // A live topic moves to another team.
+    let (moving, _) = new_topic(&state, &tenant, &owner, &h).await;
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["o", &moving]]).await);
+    let tags: [&[&str]; 2] = [&["from", &h], &["o", &moving]];
+    accepted(&command(&state, &tenant, &owner, &other.to_string(), "move", &tags).await);
+    assert_eq!(
+        lists().await,
+        (Vec::new(), vec![vec!["o".to_string(), moving]])
+    );
+}
+
+/// A topic on no team's list goes first to its home: the team it was made
+/// in, or the Company team when its `h` is not a team. Anywhere else an add
+/// or a set is refused and changes no list; at home it lands, and from there
+/// it moves.
+/// Mutation: drop the home check in `list_change_refusal` → the add away
+/// from home lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_topic_on_no_list_goes_first_to_its_home() {
+    let (state, tenant, owner, other_owner, home) = team("topic-home").await;
+    let away = create_team(&state, &tenant, &other_owner, &[]).await;
+    let company = create_team(&state, &tenant, &owner, &[]).await;
+    crate::handlers::company_folder::mark_company_folder(&state, &tenant, company)
+        .await
+        .expect("mark the Company Folder");
+    let (h, h_away, h_company) = (home.to_string(), away.to_string(), company.to_string());
+    let (d, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let lists = || async {
+        (
+            entries(&state, &tenant, home).await,
+            entries(&state, &tenant, away).await,
+            entries(&state, &tenant, company).await,
+        )
+    };
+    let before = lists().await;
+    let want = "a topic on no team's list goes first to its home: the team it was made in, or the Company team";
+    for (keys, h, op, entry) in [
+        (&other_owner, &h_away, "add", ["o", d.as_str()]),
+        (&other_owner, &h_away, "set", ["a", topic.as_str()]),
+        (&owner, &h_company, "add", ["a", topic.as_str()]),
+    ] {
+        refused(
+            &command(&state, &tenant, keys, h, op, &[&entry]).await,
+            want,
+        );
+    }
+    assert_eq!(before, lists().await);
+
+    // At home it lands, and from there it moves.
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["o", &d]]).await);
+    let tags: [&[&str]; 2] = [&["from", &h], &["o", &d]];
+    accepted(&command(&state, &tenant, &owner, &h_away, "move", &tags).await);
+
+    // A topic made in a group that is not a team (it holds no listing): its
+    // home is the Company team.
+    let nowhere = create_channel(&state, &tenant, &owner, &[])
+        .await
+        .to_string();
+    let (loose, _) = new_topic(&state, &tenant, &owner, &nowhere).await;
+    refused(
+        &command(&state, &tenant, &owner, &h, "add", &[&["o", &loose]]).await,
+        want,
+    );
+    accepted(
+        &command(
+            &state,
+            &tenant,
+            &owner,
+            &h_company,
+            "add",
+            &[&["o", &loose]],
+        )
+        .await,
+    );
+}
+
+/// An archived team keeps its topics: an add, remove or set of a topic in
+/// it, and a move into or out of it, are refused saying it is archived and
+/// change neither list, also where an add is applied, whether an owner's
+/// `kind:1851` or its `kind:9002` archived it. A project still goes in; an
+/// archive from somebody who is not the team's owner or admin is ignored;
+/// restored, it takes adds and moves again.
+/// Mutations: drop the archive check in `list_change_refusal` or in
+/// `plan_move` → the add or the move lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_archived_team_keeps_its_topics() {
+    let (state, tenant, owner, outsider, team) = team("archived-team").await;
+    let other = create_team(&state, &tenant, &owner, &[]).await;
+    let (h, h_other) = (team.to_string(), other.to_string());
+    let (d, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let (waiting, _) = new_topic(&state, &tenant, &owner, &h).await;
+    let (theirs, _) = new_topic(&state, &tenant, &owner, &h_other).await;
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &topic]]).await);
+    accepted(&command(&state, &tenant, &owner, &h_other, "add", &[&["o", &theirs]]).await);
+    let relay = state.relay_keypair.public_key().to_hex();
+    let archive = |keys: &Keys, folder: &str, value: &str, ago: u64| {
+        let address = format!("39000:{relay}:{folder}");
+        let event = signed_ago(
+            keys,
+            1851,
+            &[
+                &["a", &address],
+                &["field", "archived"],
+                &["value", value],
+                &["h", folder],
+            ],
+            ago,
+        );
+        ingest_event(&state, &tenant, event, http_auth(keys))
+    };
+    // Somebody who is not the other team's owner or admin archives it: a
+    // reader ignores that, and so does the relay.
+    accepted(&archive(&outsider, &h_other, "true", 10).await);
+    accepted(&archive(&owner, &h, "true", 10).await);
+
+    let lists = || async {
+        (
+            entries(&state, &tenant, team).await,
+            entries(&state, &tenant, other).await,
+        )
+    };
+    let before = lists().await;
+    let want = format!("team {team} is archived; its list does not change");
+    for (target, op, named) in [
+        (&h, "add", vec![["o", waiting.as_str()]]),
+        (&h, "remove", vec![["a", topic.as_str()]]),
+        (&h, "set", vec![]),
+        (&h, "add", vec![["a", topic.as_str()]]),
+        (
+            &h_other,
+            "move",
+            vec![["from", h.as_str()], ["o", d.as_str()]],
+        ),
+        (
+            &h,
+            "move",
+            vec![["from", h_other.as_str()], ["o", theirs.as_str()]],
+        ),
+    ] {
+        let named: Vec<&[&str]> = named.iter().map(|t| t.as_slice()).collect();
+        refused(
+            &command(&state, &tenant, &owner, target, op, &named).await,
+            &want,
+        );
+    }
+    assert_eq!(before, lists().await);
+    // Nor where an add is applied, when it got past validation.
+    let late = signed_ago(
+        &owner,
+        1852,
+        &[&["h", &h], &["op", "add"], &["o", &waiting]],
+        0,
+    );
+    let applied =
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &late, &state).await;
+    assert!(
+        applied
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains(&format!("{want}: not applied"))),
+        "{applied:?}"
+    );
+    assert_eq!(before, lists().await);
+
+    // A project still goes into it (pending Miky).
+    let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &project]]).await);
+
+    // Restored, it takes adds and moves again.
+    accepted(&archive(&owner, &h, "", 0).await);
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["o", &waiting]]).await);
+    let tags: [&[&str]; 2] = [&["from", &h], &["o", &d]];
+    accepted(&command(&state, &tenant, &owner, &h_other, "move", &tags).await);
+    assert!(entries(&state, &tenant, other)
+        .await
+        .contains(&vec!["o".to_string(), d.clone()]));
+
+    // Archived by its kind:9002, nothing moves out of it either: the write
+    // gate refuses the source first ("channel is archived").
+    let tags: [&[&str]; 2] = [&["h", &h], &["archived", "true"]];
+    accepted(&send(&state, &tenant, &owner, 9002, &tags).await);
+    let before = lists().await;
+    let tags: [&[&str]; 2] = [&["from", &h], &["o", &waiting]];
+    refused(
+        &command(&state, &tenant, &owner, &h_other, "move", &tags).await,
+        "is archived",
+    );
+    assert_eq!(before, lists().await);
 }

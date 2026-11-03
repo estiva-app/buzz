@@ -79,10 +79,11 @@ impl Entry {
             ("a", _) => (self, other),
             _ => (other, self),
         };
-        // A pubkey is compared as hex, whatever case the entry was written in.
+        // As written: an author in another case is refused at the gate
+        // (`address_refusal`), and an id in another case is another file's.
         holders
             .address_of(&id.value)
-            .is_some_and(|held| held.eq_ignore_ascii_case(&address.value))
+            .is_some_and(|held| held == address.value)
     }
 
     /// The entry as tag elements: the role, when there is one, after an empty
@@ -128,6 +129,32 @@ pub fn role_refusal(tags: &[Vec<String>]) -> Option<String> {
                 None
             }
         })
+}
+
+/// The refusal of an `a` entry not in NIP-01's one spelling, `<kind>:<author>:<d>`
+/// with the kind in plain decimal and the author in lower-case hex: a listing
+/// names a file by its address as written, so another spelling (`030840:`,
+/// `nostr:`, an `naddr`, an author in upper case), which apps read as the same
+/// file, would be one no other team's listing matches.
+pub fn address_refusal(entries: &[Entry]) -> Option<String> {
+    entries
+        .iter()
+        .any(|e| e.tag == "a" && !is_canonical_address(&e.value))
+        .then(|| {
+            "a list entry's address is <kind>:<author>:<d>, the kind in decimal and the author in lower-case hex".into()
+        })
+}
+
+fn is_canonical_address(value: &str) -> bool {
+    let mut parts = value.splitn(3, ':');
+    let (Some(kind), Some(author), Some(_)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    kind.parse::<u32>().is_ok_and(|k| k.to_string() == kind)
+        && author.len() == 64
+        && author
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The tag a `move` names the team its files leave by; its `h` is the team

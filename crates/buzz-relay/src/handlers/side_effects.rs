@@ -1487,22 +1487,34 @@ pub(crate) async fn validate_folder_command(
     if event.tags.iter().any(|t| t.kind().to_string() == "name") {
         anyhow::bail!("a Folder command never carries a name");
     }
+    if let Some(reason) = buzz_core::listing::address_refusal(&folder_entries(event)) {
+        anyhow::bail!("{reason}");
+    }
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     ensure_folder_channel(tenant, state, channel_id).await?;
     if let Some(source) = move_source(event)? {
         return validate_move(tenant, event, state, source, channel_id).await;
     }
-    let listed = holds_folder_state(tenant, state, channel_id).await?;
-    if !listed
+    let listing = read_folder_state(tenant, state, channel_id).await?;
+    if listing.is_none()
         && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("only the group's owners and admins start its Folder listing");
     }
-    if folder_command_touches_roles(tenant, state, channel_id, event).await?
+    let op = extract_tag_value(event, "op").unwrap_or_default();
+    let named = folder_entries(event);
+    let current = listing.as_ref().map(folder_contents_of).unwrap_or_default();
+    let holders = holders_of_every_id(tenant, state, current.iter().chain(&named)).await?;
+    if folder_command_touches_roles(&op, &current, &named, &holders)
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}");
+    }
+    if let Some(reason) =
+        list_change_refusal(tenant, state, channel_id, &op, &current, &named, &holders).await?
+    {
+        anyhow::bail!("{reason}");
     }
     Ok(())
 }
@@ -1579,6 +1591,13 @@ async fn plan_move(
     target: Uuid,
     named: &[FolderEntry],
 ) -> anyhow::Result<Result<buzz_core::listing::Move, String>> {
+    // An archived team keeps its list: nothing moves into or out of it (§6.5).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-archived-teams-list-is-kept-by-the-server-and-a-topic-made-outside-a-team-is-the-company-teams.md
+    for team in [source, target] {
+        if team_is_archived(tenant, state, team).await? {
+            return Ok(Err(team_archived(team)));
+        }
+    }
     let (Some(from), Some(to)) = (
         read_folder_state(tenant, state, source).await?,
         read_folder_state(tenant, state, target).await?,
@@ -1588,13 +1607,7 @@ async fn plan_move(
     let (from, to) = (folder_contents_of(&from), folder_contents_of(&to));
     let holders = holders_of(tenant, state, from.iter().chain(&to).chain(named)).await?;
     // A topic is a `30840` address, or an id this relay holds as one.
-    let topic = format!("{}:", buzz_core::kind::KIND_FILE);
-    let is_topic = |entry: &FolderEntry| match entry.tag.as_str() {
-        "a" => entry.value.starts_with(&topic),
-        _ => holders
-            .address_of(&entry.value)
-            .is_some_and(|address| address.starts_with(&topic)),
-    };
+    let is_topic = |entry: &FolderEntry| topic_address_of(entry, &holders).is_some();
     let plan = match buzz_core::listing::moved(&from, &to, named, is_topic, &holders) {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
@@ -1636,29 +1649,417 @@ async fn holders_of<'e>(
     ))
 }
 
+/// The live topics (`kind:30840`, not deleted) `entries` name, each with its
+/// full address: an entry names one only at that address (an `a`) or by the
+/// id held there (an `o`), never by an `a` that only ends in its id (SPEC
+/// §3.3). One query for all, every row, so a command naming more topics than
+/// a page holds has each one checked; none when no entry names a topic.
+async fn live_topics(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    entries: &[&FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> anyhow::Result<Vec<(StoredEvent, String)>> {
+    let addresses: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| topic_address_of(entry, holders))
+        .collect();
+    let mut ids: Vec<String> = addresses
+        .iter()
+        .filter_map(|address| address.splitn(3, ':').nth(2).map(str::to_string))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let topics = state
+        .db
+        .query_events(&buzz_db::event::EventQuery {
+            kinds: Some(vec![buzz_core::kind::KIND_FILE as i32]),
+            d_tags: Some(ids),
+            limit: Some(i64::MAX),
+            max_limit: Some(i64::MAX),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await?;
+    Ok(topics
+        .into_iter()
+        .filter_map(|topic| {
+            let d = extract_tag_value(&topic.event, "d")?;
+            let address = format!(
+                "{}:{}:{d}",
+                buzz_core::kind::KIND_FILE,
+                topic.event.pubkey.to_hex()
+            );
+            let named = addresses.iter().any(|a| *a == address);
+            named.then_some((topic, address))
+        })
+        .collect())
+}
+
 /// The refusal of a mark, an unmark, or a move or removal of a space, by
 /// somebody who is not a member of the team (SPEC §3.3).
 const ONLY_MEMBERS_MARK: &str = "only the team's members mark or unmark its spaces";
 
+/// The refusal of a topic another team lists (SPEC §3.3): it comes by a move
+/// from that team. Apps match `listed by one team`.
+const ONE_TEAM_PER_TOPIC: &str =
+    "a topic is listed by one team: move it from the other team instead";
+
+/// The refusal of a `remove` (or a `set` leaving it out) of a live topic no
+/// other team lists (SPEC §3.3 "A topic leaves a team only by moving"): it
+/// leaves by a move, or once it is deleted or archived.
+const TOPIC_LEAVES_BY_MOVING: &str =
+    "a topic leaves a team only by moving: move it to another team instead";
+
+/// The refusal of an `add` or `set` listing a topic no team lists anywhere
+/// but its home (SPEC §3.3 "A topic no team lists has a home").
+const TOPIC_GOES_HOME_FIRST: &str = "a topic on no team's list goes first to its home: the team it was made in, or the Company team";
+
+/// The refusal of a command that would change an archived team's list (SPEC
+/// §6.5 "No relay lock, but for a team's list"), after `team <id> `.
+const TEAM_ARCHIVED: &str = "is archived; its list does not change";
+
+/// [`TEAM_ARCHIVED`] for `team`. Apps match the word `archived`.
+fn team_archived(team: Uuid) -> String {
+    format!("team {team} {TEAM_ARCHIVED}")
+}
+
 /// Whether a `kind:1852` changes the team's marks, read against the listing
 /// the relay holds now (`buzz_core::listing::touches_roles`).
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/anyone-may-join-an-open-team-and-only-its-members-add-or-mark.md
-async fn folder_command_touches_roles(
+fn folder_command_touches_roles(
+    op: &str,
+    current: &[FolderEntry],
+    named: &[FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> bool {
+    buzz_core::listing::next(op, current, named, holders)
+        .is_some_and(|next| buzz_core::listing::touches_roles(current, &next, named, holders))
+}
+
+/// [`holders_of`] for every id `entries` name, by `o` or as an address's `d`:
+/// what the topic rules read, as they ask whether an `a` is the address of the
+/// file holding its `d`. One query for all.
+async fn holders_of_every_id<'e>(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    entries: impl Iterator<Item = &'e FolderEntry>,
+) -> anyhow::Result<buzz_core::listing::Holders> {
+    let mut ids: Vec<String> = entries.map(|entry| entry.file().to_string()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(buzz_core::listing::Holders::new(
+        state
+            .db
+            .file_addresses_holding(tenant.community(), &ids)
+            .await?,
+    ))
+}
+
+/// The address of the topic (`kind:30840`) an entry names, or `None` when it
+/// names anything else: an `a` that is a topic's address, or an `o` of an id
+/// a topic holds (SPEC §3.3). An `a` with a topic's id under another kind or
+/// author is another file's address, not the topic's.
+fn topic_address_of<'e>(
+    entry: &'e FolderEntry,
+    holders: &'e buzz_core::listing::Holders,
+) -> Option<&'e str> {
+    let address = match entry.tag.as_str() {
+        "a" => entry.value.as_str(),
+        _ => holders.address_of(&entry.value)?,
+    };
+    address
+        .starts_with(&format!("{}:", buzz_core::kind::KIND_FILE))
+        .then_some(address)
+}
+
+/// Every form a listing holds the topics among `entries` in: each topic's
+/// address (in `a`), and its id (in `o`) when the file holding the id is at
+/// that address, so an `o` and an `a` are one topic exactly where a listing
+/// folds them (SPEC §3.3).
+fn topics_named(
+    entries: &[&FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> (Vec<String>, Vec<String>) {
+    let (mut addresses, mut ids) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let Some(address) = topic_address_of(entry, holders) else {
+            continue;
+        };
+        addresses.push(address.to_string());
+        let id = address.splitn(3, ':').nth(2).unwrap_or_default();
+        if let Some(held) = holders.address_of(id).filter(|held| *held == address) {
+            addresses.push(held.to_string());
+            ids.push(id.to_string());
+        }
+    }
+    for values in [&mut addresses, &mut ids] {
+        values.sort_unstable();
+        values.dedup();
+    }
+    (addresses, ids)
+}
+
+/// Why the relay refuses an `add`, `remove` or `set` on a team's list, read
+/// against the listing it holds now, or `None` (SPEC §3.3, §6.5): an archived
+/// team keeps its topics; a topic is listed by one team, leaves it only by
+/// moving (or once deleted or archived), and goes first to its home. Checked
+/// at the gate and again under the team's lock, as another command may have
+/// changed a list in between.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-always-has-a-team-and-moves-in-one-action.md
+async fn list_change_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
-    event: &Event,
+    op: &str,
+    current: &[FolderEntry],
+    named: &[FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> anyhow::Result<Option<String>> {
+    let Some(next) = buzz_core::listing::next(op, current, named, holders) else {
+        return Ok(None);
+    };
+    let gone: Vec<&FolderEntry> = current
+        .iter()
+        .filter(|e| !next.iter().any(|n| n.is(e, holders)))
+        .collect();
+    let changed: Vec<&FolderEntry> = named.iter().chain(gone.iter().copied()).collect();
+    if archive_keeps(tenant, state, &changed, holders).await?
+        && team_is_archived(tenant, state, channel_id).await?
+    {
+        return Ok(Some(team_archived(channel_id)));
+    }
+    // An entry the team lists already is not new, so re-marking or
+    // unmarking it is never refused for another team's list or its home.
+    let new: Vec<&FolderEntry> = match op {
+        "add" | "set" => named
+            .iter()
+            .filter(|n| !current.iter().any(|e| e.is(n, holders)))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if lists_another_teams_topic(tenant, state, channel_id, &new, holders).await? {
+        return Ok(Some(ONE_TEAM_PER_TOPIC.into()));
+    }
+    if removes_a_staying_topic(tenant, state, channel_id, &gone, holders).await? {
+        return Ok(Some(TOPIC_LEAVES_BY_MOVING.into()));
+    }
+    // Past the check above no other team lists a new topic, and this one
+    // does not yet: each is on no team's list, so it may come only home.
+    for (topic, _) in live_topics(tenant, state, &new, holders).await? {
+        if home_of(tenant, state, &topic)
+            .await?
+            .is_some_and(|home| home != channel_id)
+        {
+            return Ok(Some(TOPIC_GOES_HOME_FIRST.into()));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether an archived team keeps `changed` as they are: they name one of its
+/// topics (SPEC §6.5). A project, an issue or a page, and a deleted file,
+/// still come and go. The one place that chooses which entries an archived
+/// team keeps: `Ok(!changed.is_empty())` would keep the whole list.
+async fn archive_keeps(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    changed: &[&FolderEntry],
+    holders: &buzz_core::listing::Holders,
 ) -> anyhow::Result<bool> {
-    let op = extract_tag_value(event, "op").unwrap_or_default();
-    let named = folder_entries(event);
-    let current = read_folder_state(tenant, state, channel_id)
+    Ok(!live_topics(tenant, state, changed, holders)
         .await?
-        .as_ref()
-        .map(folder_contents_of)
-        .unwrap_or_default();
-    let holders = holders_of(tenant, state, current.iter().chain(&named)).await?;
-    Ok(buzz_core::listing::next(&op, &current, &named, &holders)
-        .is_some_and(|next| buzz_core::listing::touches_roles(&current, &next, &named, &holders)))
+        .is_empty())
+}
+
+/// Whether the team is archived (SPEC §3.2 `archived`, §6.5): its `kind:9002`
+/// archived it, or the newest `archived` change on its address that carries
+/// its own `h`, from one of its owners or admins, is `true`.
+async fn team_is_archived(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    team: Uuid,
+) -> anyhow::Result<bool> {
+    if state
+        .db
+        .get_channel(tenant.community(), team)
+        .await?
+        .archived_at
+        .is_some()
+    {
+        return Ok(true);
+    }
+    let admins = state
+        .db
+        .get_members(tenant.community(), team)
+        .await?
+        .into_iter()
+        .filter(|m| m.role == "owner" || m.role == "admin")
+        .map(|m| m.pubkey)
+        .collect();
+    let address = format!(
+        "{}:{}:{team}",
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+        state.relay_keypair.public_key().to_hex()
+    );
+    archived_by(tenant, state, address, admins, Some(team)).await
+}
+
+/// Whether the newest `kind:1851` naming `address` in its `a` that changes
+/// `archived` (as `field`/`value` or as a `set`), from one of `authors` and in
+/// `channel` when given, sets it to `true`; an empty value restores (§6.5).
+async fn archived_by(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: String,
+    authors: Vec<Vec<u8>>,
+    channel: Option<Uuid>,
+) -> anyhow::Result<bool> {
+    if authors.is_empty() {
+        return Ok(false);
+    }
+    let mut newest: Option<StoredEvent> = None;
+    for form in ["field", "set"] {
+        let found = state
+            .db
+            .query_events(&buzz_db::event::EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_LL_CHANGE as i32]),
+                channel_id: channel,
+                authors: Some(authors.clone()),
+                tag_values: vec![("a".into(), vec![address.clone()])],
+                custom_tag: Some((form.into(), "archived".into())),
+                limit: Some(1),
+                ..buzz_db::event::EventQuery::for_community(tenant.community())
+            })
+            .await?;
+        for change in found {
+            // The store's order: newest first, then the smaller id.
+            let key = |c: &StoredEvent| (c.event.created_at, std::cmp::Reverse(c.event.id));
+            if newest.as_ref().is_none_or(|n| key(&change) > key(n)) {
+                newest = Some(change);
+            }
+        }
+    }
+    Ok(newest.is_some_and(|change| archived_value(&change.event).as_deref() == Some("true")))
+}
+
+/// The value a change gives `archived`, in either form.
+fn archived_value(event: &Event) -> Option<String> {
+    let tags: Vec<&[String]> = event.tags.iter().map(|t| t.as_slice()).collect();
+    if let Some(set) = tags
+        .iter()
+        .find(|t| t.len() >= 2 && t[0] == "set" && t[1] == "archived")
+    {
+        return Some(set.get(2).cloned().unwrap_or_default());
+    }
+    let first = |name: &str| tags.iter().find(|t| t.first().is_some_and(|n| n == name));
+    first("field")
+        .filter(|t| t.get(1).is_some_and(|f| f == "archived"))
+        .map(|_| {
+            first("value")
+                .and_then(|t| t.get(1).cloned())
+                .unwrap_or_default()
+        })
+}
+
+/// Whether `gone` takes off the team's list a live topic that stays: not
+/// archived by its author, and listed by no other team (SPEC §3.3 "A topic
+/// leaves a team only by moving"). A deleted topic is not live.
+async fn removes_a_staying_topic(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    gone: &[&FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> anyhow::Result<bool> {
+    for (topic, address) in live_topics(tenant, state, gone, holders).await? {
+        let author = topic.event.pubkey.to_bytes().to_vec();
+        if archived_by(tenant, state, address.clone(), vec![author], None).await? {
+            continue;
+        }
+        // The forms it leaves in, and its own address: another team lists it
+        // in any form a listing folds with it.
+        let forms: Vec<&FolderEntry> = gone
+            .iter()
+            .copied()
+            .filter(|e| topic_address_of(e, holders).is_some_and(|a| a == address))
+            .collect();
+        let (mut addresses, ids) = topics_named(&forms, holders);
+        addresses.push(address);
+        if !another_team_lists(tenant, state, channel_id, addresses, ids).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A topic's home (SPEC §3.3 "A topic no team lists has a home"): the team
+/// its `h` names, or the Company team (§3.4) when its `h` is not a team. With
+/// no Company team marked, a relay that does not conform to §3.4, `None`:
+/// any team is home, so the topic is never stranded off every list.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-archived-teams-list-is-kept-by-the-server-and-a-topic-made-outside-a-team-is-the-company-teams.md
+async fn home_of(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    topic: &StoredEvent,
+) -> anyhow::Result<Option<Uuid>> {
+    if let Some(h) = extract_h_tag_channel(&topic.event) {
+        if holds_folder_state(tenant, state, h).await? {
+            return Ok(Some(h));
+        }
+    }
+    Ok(state.db.company_folder(tenant.community()).await?)
+}
+
+/// Whether `new` puts on the team's list a topic another team's `kind:30890`
+/// lists, in either form.
+async fn lists_another_teams_topic(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    new: &[&FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> anyhow::Result<bool> {
+    let (addresses, ids) = topics_named(new, holders);
+    another_team_lists(tenant, state, channel_id, addresses, ids).await
+}
+
+/// Whether a team other than `channel_id` lists any of `addresses` (in `a`)
+/// or `ids` (in `o`).
+async fn another_team_lists(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    addresses: Vec<String>,
+    ids: Vec<String>,
+) -> anyhow::Result<bool> {
+    let team = channel_id.to_string();
+    for (tag, values) in [("a", addresses), ("o", ids)] {
+        if values.is_empty() {
+            continue;
+        }
+        // At most one is this team's own (an entry it lists in the other
+        // form under another author), so two find any other team's.
+        let listings = state
+            .db
+            .query_events(&buzz_db::event::EventQuery {
+                kinds: Some(vec![KIND_FOLDER_STATE as i32]),
+                pubkey: Some(state.relay_keypair.public_key().to_bytes().to_vec()),
+                tag_values: vec![(tag.to_string(), values)],
+                limit: Some(2),
+                ..buzz_db::event::EventQuery::for_community(tenant.community())
+            })
+            .await?;
+        if listings
+            .iter()
+            .any(|l| extract_tag_value(&l.event, "d").as_deref() != Some(team.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `actor` is on the team's roster with a role that may write, the
@@ -1828,7 +2229,7 @@ async fn apply_folder_command(
         .as_ref()
         .map(folder_contents_of)
         .unwrap_or_default();
-    let holders = holders_of(tenant, state, current.iter().chain(named)).await?;
+    let holders = holders_of_every_id(tenant, state, current.iter().chain(named)).await?;
     let next = buzz_core::listing::next(op, &current, named, &holders)
         .ok_or_else(|| anyhow::anyhow!("unknown folder op {op:?}: expected add, remove or set"))?;
     // Validated before it was stored, against the listing then; a member's
@@ -1837,6 +2238,13 @@ async fn apply_folder_command(
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!("{ONLY_MEMBERS_MARK}: not applied");
+    }
+    // Another team may have listed the topic since, under its own lock, or
+    // the team been archived.
+    if let Some(reason) =
+        list_change_refusal(tenant, state, channel_id, op, &current, named, &holders).await?
+    {
+        anyhow::bail!("{reason}: not applied");
     }
 
     // A command never names the Folder (`validate_folder_command`), so the

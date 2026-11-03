@@ -394,7 +394,7 @@ async fn folder_command_refuses_a_name_and_a_dm() {
         let mut tags = vec![
             Tag::parse(["h", &channel.to_string()]).unwrap(),
             Tag::parse(["op", "add"]).unwrap(),
-            Tag::parse(["a", "30023:00:doc"]).unwrap(),
+            Tag::parse(["a", &format!("30023:{}:doc", owner.public_key().to_hex())]).unwrap(),
         ];
         if !extra.is_empty() {
             tags.push(Tag::parse(extra.iter().copied()).unwrap());
@@ -482,7 +482,7 @@ async fn only_owners_and_admins_start_a_folder_listing() {
             .tags([
                 Tag::parse(["h", &channel.to_string()]).unwrap(),
                 Tag::parse(["op", "add"]).unwrap(),
-                Tag::parse(["a", &format!("30023:00:{d}")]).unwrap(),
+                Tag::parse(["a", &format!("30023:{}:{d}", signer.public_key().to_hex())]).unwrap(),
             ])
             .sign_with_keys(signer)
             .expect("sign 1852")

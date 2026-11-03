@@ -416,6 +416,39 @@ impl Db {
         Ok(row.map(|(tags,)| Root::folder_of(&tags_of(tags))))
     }
 
+    /// Every address of a file kind written with one of `ids` as its `d`,
+    /// deleted versions included (a deleted file still holds its id, §6.1),
+    /// each once, as `kind:pubkey:d`. Unbounded by a page: one row per
+    /// address, and the relay keeps one address per id.
+    pub async fn file_addresses_holding(
+        &self,
+        community: CommunityId,
+        ids: &[String],
+    ) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let kinds: Vec<i32> = fields::FILE_KINDS.iter().map(|k| *k as i32).collect();
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let rows: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(
+            "SELECT DISTINCT kind, pubkey, d_tag FROM events \
+             WHERE community_id = $1 AND kind = ANY($2) AND d_tag = ANY($3)",
+        )
+        .bind(community.as_uuid())
+        .bind(&kinds)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(kind, pubkey, d)| format!("{kind}:{}:{d}", hex::encode(pubkey)))
+            .collect())
+    }
+
     /// The kind and Folder of each project or named first record a deletion
     /// names: by `a` (its address), and by `e` (its first record, or a change
     /// whose `a` names one). The fence refuses a `kind:5` naming one (§6.13);

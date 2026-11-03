@@ -1612,9 +1612,11 @@ async fn plan_move(
 }
 
 /// Who holds each id the `o` entries name: the full address of the file of
-/// [`FOLDER_FILE_KINDS`] whose first record carries it (SPEC §3.3), so an `a`
+/// the five file kinds whose first record carries it (SPEC §3.3), so an `a`
 /// is folded with an `o` only when it is that address, never because its `d`
-/// matches. One query for all; no `o`, no query.
+/// matches. A deleted file still holds its id, so a removal by address after
+/// a delete still takes its `o` off. One query for all, every row; no `o`, no
+/// query.
 async fn holders_of<'e>(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1626,27 +1628,12 @@ async fn holders_of<'e>(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    if ids.is_empty() {
-        return Ok(Default::default());
-    }
-    let files = state
-        .db
-        .query_events(&buzz_db::event::EventQuery {
-            kinds: Some(FOLDER_FILE_KINDS.iter().map(|k| *k as i32).collect()),
-            d_tags: Some(ids),
-            ..buzz_db::event::EventQuery::for_community(tenant.community())
-        })
-        .await?;
-    Ok(buzz_core::listing::Holders::new(files.iter().filter_map(
-        |file| {
-            let d = extract_tag_value(&file.event, "d")?;
-            Some(format!(
-                "{}:{}:{d}",
-                file.event.kind.as_u16(),
-                file.event.pubkey.to_hex()
-            ))
-        },
-    )))
+    Ok(buzz_core::listing::Holders::new(
+        state
+            .db
+            .file_addresses_holding(tenant.community(), &ids)
+            .await?,
+    ))
 }
 
 /// The refusal of a mark, an unmark, or a move or removal of a space, by

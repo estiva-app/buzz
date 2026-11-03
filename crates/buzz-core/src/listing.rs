@@ -79,7 +79,10 @@ impl Entry {
             ("a", _) => (self, other),
             _ => (other, self),
         };
-        holders.address_of(&id.value) == Some(address.value.as_str())
+        // A pubkey is compared as hex, whatever case the entry was written in.
+        holders
+            .address_of(&id.value)
+            .is_some_and(|held| held.eq_ignore_ascii_case(&address.value))
     }
 
     /// The entry as tag elements: the role, when there is one, after an empty

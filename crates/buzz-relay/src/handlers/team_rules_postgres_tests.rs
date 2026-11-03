@@ -324,6 +324,77 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     );
 }
 
+/// A deleted topic still holds its id: removing it by its address after the
+/// `kind:5` takes its `o` entry off the listing (SPEC §3.3, §6.1).
+/// Mutation: read the holders without deleted files → the `o` stays → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_remove_by_address_after_a_delete_takes_the_id_off() {
+    let (state, tenant, owner, _, team) = team("space-deleted").await;
+    let h = team.to_string();
+    let d = Uuid::new_v4().to_string();
+    let topic = format!("30840:{}:{d}", owner.public_key().to_hex());
+    for (kind, tags) in [
+        (
+            30840,
+            vec![vec!["d", &d], vec!["h", &h], vec!["title", "gone"]],
+        ),
+        (1852, vec![vec!["h", &h], vec!["op", "add"], vec!["o", &d]]),
+        (5, vec![vec!["h", &h], vec!["a", &topic]]),
+        (
+            1852,
+            vec![vec!["h", &h], vec!["op", "remove"], vec!["a", &topic]],
+        ),
+    ] {
+        let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+        accepted(&send(&state, &tenant, &owner, kind, &tags).await);
+    }
+    let listing = group_state_tags(&state, &tenant, team, 30890).await;
+    assert!(
+        !listing.iter().any(|t| t[0] == "o" || t[0] == "a"),
+        "{listing:?}"
+    );
+}
+
+/// Every `o` on a listing past one page of the relay's reads is still held
+/// at its address: removing 101 topics by address takes every `o` off.
+/// Mutation: read the holders through a capped page (100) → one `o` stays → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_listing_past_one_page_folds_every_id() {
+    let (state, tenant, owner, _, team) = team("space-many").await;
+    let h = team.to_string();
+    let ids: Vec<String> = (0..101).map(|_| Uuid::new_v4().to_string()).collect();
+    for d in &ids {
+        accepted(
+            &send(
+                &state,
+                &tenant,
+                &owner,
+                30840,
+                &[&["d", d], &["h", &h], &["title", "t"]],
+            )
+            .await,
+        );
+    }
+    let addresses: Vec<String> = ids
+        .iter()
+        .map(|d| format!("30840:{}:{d}", owner.public_key().to_hex()))
+        .collect();
+    for (op, tag, values) in [("add", "o", &ids), ("remove", "a", &addresses)] {
+        let mut tags: Vec<Vec<&str>> = vec![vec!["h", &h], vec!["op", op]];
+        tags.extend(values.iter().map(|v| vec![tag, v.as_str()]));
+        let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+        accepted(&send(&state, &tenant, &owner, 1852, &tags).await);
+    }
+    let listing = group_state_tags(&state, &tenant, team, 30890).await;
+    let left: Vec<_> = listing
+        .iter()
+        .filter(|t| t[0] == "o" || t[0] == "a")
+        .collect();
+    assert!(left.is_empty(), "{} left: {left:?}", left.len());
+}
+
 /// An outsider's mark that reaches the apply step, as one does when the
 /// listing or the roster changed after it was validated, is not applied.
 /// Mutation: drop the apply step's member check → the mark lands → RED.

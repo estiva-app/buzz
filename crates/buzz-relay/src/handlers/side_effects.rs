@@ -1589,7 +1589,7 @@ async fn plan_move(
     named: &[FolderEntry],
 ) -> anyhow::Result<Result<buzz_core::listing::Move, String>> {
     // An archived team keeps its list: nothing moves into or out of it (§6.5).
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-lives-in-exactly-one-team.md
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-archived-teams-list-is-kept-by-the-server-and-a-topic-made-outside-a-team-is-the-company-teams.md
     for team in [source, target] {
         if team_is_archived(tenant, state, team).await? {
             return Ok(Err(team_archived(team)));

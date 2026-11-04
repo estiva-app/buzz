@@ -517,7 +517,7 @@ pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
             .then(|| invalid(&format!("the {noun}'s first record is not on this relay")));
     };
     if root.folder.is_some() && change.folder != root.folder {
-        return Some(invalid("a change is filed in its file's Folder"));
+        return Some(invalid("a change is filed in its file's team"));
     }
     if requires_prev(change.file.kind)
         && change
@@ -566,13 +566,13 @@ pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String>
         [h] if lowercase_uuid(h) => {}
         _ => {
             return Some(invalid(
-                "a named first record names its Folder in exactly one h, a lowercase UUID",
+                "a named first record names its team in exactly one h, a lowercase UUID",
             ))
         }
     }
     if !values("buzz-channel").is_empty() {
         return Some(invalid(
-            "a named first record names its Folder in h, never buzz-channel",
+            "a named first record names its team in h, never buzz-channel",
         ));
     }
     if !content.is_empty() {
@@ -818,7 +818,7 @@ mod tests {
         elsewhere.folder = Some("other".into());
         assert!(fence_refusal(&elsewhere, Some(&r))
             .unwrap()
-            .contains("Folder"));
+            .contains("its file's team"));
     }
 
     /// A named first record is fenced with the fence off (§6.1): a change to it

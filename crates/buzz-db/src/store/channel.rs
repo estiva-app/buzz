@@ -34,7 +34,7 @@ pub use crate::channel_members::{
 
 /// Why the Company Folder is never archived or deleted (SPEC §3.4). The relay
 /// refuses the event first; this is the store's backstop.
-pub const COMPANY_FOLDER_KEPT: &str = "the Company Folder is kept for good";
+pub const COMPANY_FOLDER_KEPT: &str = "the Company team is kept for good";
 
 /// A channel row as returned from the database.
 #[derive(Debug, Clone)]

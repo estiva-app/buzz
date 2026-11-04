@@ -1199,7 +1199,7 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
         let (status, body) = f.try_publish(&event).await;
         assert_ne!(body["accepted"], true, "kind {}: {body}", event.kind);
         assert!(
-            body.to_string().contains("Company Folder is kept for good"),
+            body.to_string().contains("Company team is kept for good"),
             "kind {} {status}: {body}",
             event.kind
         );

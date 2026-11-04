@@ -38,6 +38,12 @@ or with `gh api repos/estiva-app/estiva-docs/contents/decisions/<name>.md -H "Ac
   estiva-docs. Only Miky accepts a record (Katerina, for how a screen
   looks); an agent never accepts one, its own or anyone's.
 
+**Say team to people; tool names and flags still say folder.** A refusal
+reason a person can read calls a `kind:39000` group a team, and the Company
+Folder the Company team; code names, env vars (`BUZZ_COMPANY_FOLDER`), the
+`folder:` wire values and log lines keep folder. Why:
+https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-is-the-folder-and-is-called-a-team.md
+
 ## Product Contract
 
 Before planning or reviewing a non-trivial change:

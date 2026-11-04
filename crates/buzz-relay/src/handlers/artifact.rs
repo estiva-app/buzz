@@ -76,7 +76,7 @@ pub(crate) async fn accept(
 
 /// Why an artifact `move` is refused on this relay.
 pub(crate) const MOVE_REFUSED: &str =
-    "restricted: a file keeps its home; list it in another Folder instead of moving it";
+    "restricted: a file keeps its home; list it in another team instead of moving it";
 
 fn head_unavailable() -> IngestError {
     IngestError::CanvasConflict(format!("conflict: {}", buzz_db::artifact::HEAD_UNAVAILABLE))

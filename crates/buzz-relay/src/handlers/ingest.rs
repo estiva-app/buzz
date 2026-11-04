@@ -971,10 +971,10 @@ fn validate_folder_command(event: &Event) -> Result<(), String> {
         .iter()
         .find(|t| t.kind().to_string() == "op")
         .and_then(|t| t.content().map(|v| v.to_string()))
-        .ok_or_else(|| "folder command requires an op tag: add, remove, set or move".to_string())?;
+        .ok_or_else(|| "team command requires an op tag: add, remove, set or move".to_string())?;
     if !matches!(op.as_str(), "add" | "remove" | "set" | "move") {
         return Err(format!(
-            "unknown folder op {op:?}: expected add, remove, set or move"
+            "unknown team op {op:?}: expected add, remove, set or move"
         ));
     }
     buzz_core::listing::move_source_refusal(&op, &tag_lists(event)).map_or(Ok(()), Err)?;
@@ -3849,7 +3849,7 @@ async fn ingest_event_inner(
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }
-                _ => IngestError::Internal(format!("error: folder move failed: {e}")),
+                _ => IngestError::Internal(format!("error: team move failed: {e}")),
             })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {
         // NIP-16 replaceable event — atomic replace with stale-write protection.

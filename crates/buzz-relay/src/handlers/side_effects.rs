@@ -625,7 +625,7 @@ const FOLDER_FILE_KINDS: [u32; 5] = [
 /// The refusal of anything that would delete, archive or hide the Company
 /// Folder (SPEC §3.4).
 pub(crate) const COMPANY_FOLDER_KEPT: &str =
-    "the Company Folder is kept for good: it cannot be deleted, archived or made private";
+    "the Company team is kept for good: it cannot be deleted, archived or made private";
 
 /// Only the relay marks the Company Folder (SPEC §3.4): a client's
 /// `kind:9007` or `kind:9002` carrying a `company` tag, with any value, is
@@ -1089,7 +1089,7 @@ pub async fn validate_admin_event(
                     ""
                 };
                 return Err(anyhow::anyhow!(
-                    "folder holds {files} file(s) ({contained} filed in it, {placed} placed by its state); a delete would hide them all — remove them first{deleted}"
+                    "team holds {files} file(s) ({contained} filed in it, {placed} placed by its state); a delete would hide them all — remove them first{deleted}"
                 ));
             }
             Ok(())
@@ -1485,7 +1485,7 @@ pub(crate) async fn validate_folder_command(
     state: &Arc<AppState>,
 ) -> anyhow::Result<()> {
     if event.tags.iter().any(|t| t.kind().to_string() == "name") {
-        anyhow::bail!("a Folder command never carries a name");
+        anyhow::bail!("a team command never carries a name");
     }
     if let Some(reason) = buzz_core::listing::address_refusal(&folder_entries(event)) {
         anyhow::bail!("{reason}");
@@ -1500,7 +1500,7 @@ pub(crate) async fn validate_folder_command(
     if listing.is_none()
         && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
-        anyhow::bail!("only the group's owners and admins start its Folder listing");
+        anyhow::bail!("only the team's owners and admins start its listing");
     }
     let op = extract_tag_value(event, "op").unwrap_or_default();
     let named = folder_entries(event);
@@ -1532,8 +1532,8 @@ async fn ensure_folder_channel(
         .await?;
     match channel_type.as_deref() {
         Some(t) if t == ChannelType::Stream.as_str() || t == ChannelType::Forum.as_str() => Ok(()),
-        Some(t) if t == ChannelType::Dm.as_str() => anyhow::bail!("a DM is not a Folder"),
-        Some(t) => anyhow::bail!("a {t} channel is not a Folder"),
+        Some(t) if t == ChannelType::Dm.as_str() => anyhow::bail!("a DM is not a team"),
+        Some(t) => anyhow::bail!("a {t} channel is not a team"),
         None => anyhow::bail!("channel not found"),
     }
 }
@@ -2114,9 +2114,8 @@ async fn handle_folder_command(
 ) -> anyhow::Result<()> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let op = extract_tag_value(event, "op").ok_or_else(|| {
-        anyhow::anyhow!("folder command needs an op tag: add, remove, set or move")
-    })?;
+    let op = extract_tag_value(event, "op")
+        .ok_or_else(|| anyhow::anyhow!("team command needs an op tag: add, remove, set or move"))?;
 
     // Entries the command acts on, in the order given. A folder's order is
     // the folder's, so it is preserved rather than sorted.
@@ -2231,7 +2230,7 @@ async fn apply_folder_command(
         .unwrap_or_default();
     let holders = holders_of_every_id(tenant, state, current.iter().chain(named)).await?;
     let next = buzz_core::listing::next(op, &current, named, &holders)
-        .ok_or_else(|| anyhow::anyhow!("unknown folder op {op:?}: expected add, remove or set"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown team op {op:?}: expected add, remove or set"))?;
     // Validated before it was stored, against the listing then; a member's
     // mark may have landed since. Applying it now would undo that mark.
     if buzz_core::listing::touches_roles(&current, &next, named, &holders)
@@ -5667,7 +5666,7 @@ mod tests {
             let result = refuse_unkeeping_company_folder(kind as u32, &event(kind, &tags));
             assert_eq!(result.is_err(), refused, "{kind} {tags:?}");
             if let Err(e) = result {
-                assert!(e.to_string().contains("Company Folder"), "{e}");
+                assert!(e.to_string().contains("Company team"), "{e}");
             }
         }
     }

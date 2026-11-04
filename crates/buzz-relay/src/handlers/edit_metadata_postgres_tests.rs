@@ -438,7 +438,7 @@ async fn folder_command_refuses_a_name_and_a_dm() {
     let (accepted, message) =
         outcome(ingest_event(&state, &tenant, command(dm, &[]), http_auth(&owner)).await);
     assert!(
-        !accepted && message.contains("a DM is not a Folder"),
+        !accepted && message.contains("a DM is not a team"),
         "{message}"
     );
 }
@@ -541,7 +541,7 @@ async fn only_owners_and_admins_start_a_folder_listing() {
         .await,
     );
     assert!(
-        !accepted && message.contains("a workflow channel is not a Folder"),
+        !accepted && message.contains("a workflow channel is not a team"),
         "{message}"
     );
 }

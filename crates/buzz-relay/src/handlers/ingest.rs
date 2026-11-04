@@ -691,8 +691,8 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         // Estiva assertion (kind:9101) — a claim about a message in the channel.
         // MessagesWrite, the same right as posting the message it talks about:
         // asserting "this is resolved" is a member-level act, not a channel or
-        // admin one. What the claim is worth is the reading app's policy, not
-        // the relay's.
+        // admin one. Every reader weighs it the same — the newest counts, from
+        // anyone who may write here (Estiva SPEC §6.4, "Resolving a thread").
         KIND_ESTIVA_ASSERTION => Ok(Scope::MessagesWrite),
         KIND_DM_OPEN | KIND_DM_ADD_MEMBER | KIND_DM_HIDE => Ok(Scope::MessagesWrite),
         KIND_WORKFLOW_DEF | KIND_WORKFLOW_TRIGGER => Ok(Scope::MessagesWrite),

@@ -1500,7 +1500,7 @@ pub(crate) async fn validate_folder_command(
     if listing.is_none()
         && !may_change_group_settings(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
-        anyhow::bail!("only the group's owners and admins start its team listing");
+        anyhow::bail!("only the team's owners and admins start its listing");
     }
     let op = extract_tag_value(event, "op").unwrap_or_default();
     let named = folder_entries(event);

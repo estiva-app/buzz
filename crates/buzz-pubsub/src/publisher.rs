@@ -25,8 +25,12 @@ pub async fn publish_event(
     topic: EventTopic,
     event: &nostr::Event,
 ) -> Result<i64, PubSubError> {
-    let mut conn = pool.get().await?;
     let key = crate::topic::EventTopicKey::from_context(ctx, topic).redis_channel();
+    if topic.is_pattern() {
+        // A pattern is a subscription, not a destination.
+        return Err(PubSubError::InvalidChannelKey(key));
+    }
+    let mut conn = pool.get().await?;
     let payload = event.as_json();
     let subscriber_count: i64 = redis::cmd("PUBLISH")
         .arg(&key)

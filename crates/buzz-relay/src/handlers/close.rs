@@ -105,7 +105,9 @@ pub(crate) async fn release_scope_topics(
     scope: &SubscriptionScope,
 ) {
     if scope.is_global() {
-        state.pubsub.release_topic(tenant, EventTopic::Global).await;
+        for topic in [EventTopic::Global, EventTopic::AnyChannel] {
+            state.pubsub.release_topic(tenant, topic).await;
+        }
     }
     for &channel_id in scope.channel_ids() {
         state

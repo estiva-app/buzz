@@ -19,6 +19,17 @@ pub enum EventTopic {
     Channel(Uuid),
     /// Community-global events that are not exact-channel routed.
     Global,
+    /// Every exact-channel topic in the community, subscribed as a Redis
+    /// pattern for channel-less requests, which hear every channel their
+    /// reader may read. Receive-only: nothing is published to it.
+    AnyChannel,
+}
+
+impl EventTopic {
+    /// Whether this topic is subscribed as a Redis pattern (`PSUBSCRIBE`).
+    pub fn is_pattern(&self) -> bool {
+        matches!(self, Self::AnyChannel)
+    }
 }
 
 /// A fully qualified event topic, including its server-resolved community.
@@ -46,6 +57,9 @@ impl EventTopicKey {
                 format!("{BUZZ_PREFIX}:{}:channel:{channel_id}", self.community_id)
             }
             EventTopic::Global => format!("{BUZZ_PREFIX}:{}:global", self.community_id),
+            EventTopic::AnyChannel => {
+                format!("{BUZZ_PREFIX}:{}:channel:*", self.community_id)
+            }
         }
     }
 

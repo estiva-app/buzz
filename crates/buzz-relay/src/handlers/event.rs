@@ -23,6 +23,8 @@ use nostr::{Event, PublicKey};
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
+use crate::subscription::{FanOutAudience, LiveReader};
+use uuid::Uuid;
 
 use super::ingest::{reject_with_transport, IngestAuth, IngestError};
 
@@ -202,48 +204,127 @@ pub async fn filter_fanout_by_access(
     let Some(channel_id) = stored_event.channel_id else {
         return matches;
     };
-    // Fence 3 (§4.8 phase-2): the threaded value is used only when it was
-    // resolved under exactly this (community_id, channel_id); anything else
-    // falls through to the fresh lookup. Fence 1: absence of a usable threaded
-    // value is never "open" — it is the same fail-closed path as before.
-    let visibility = match threaded {
-        Some(t) if t.community_id == community_id && t.channel_id == channel_id => {
-            Ok(t.visibility.clone())
-        }
-        _ => {
-            state
-                .channel_visibility_cached(community_id, channel_id, None)
-                .await
-        }
-    };
-    match visibility {
-        Ok(v) if v != "private" => return matches,
-        Ok(_) => {}
-        Err(e) => {
-            // Fail closed: if we cannot determine visibility, do not leak a
-            // possibly-private channel's events.
-            warn!(%channel_id, "fan-out access filter: visibility lookup failed: {e}");
-            return Vec::new();
-        }
-    }
 
-    let mut allowed = Vec::with_capacity(matches.len());
-    for (conn_id, sub_id) in matches {
-        let Some(pubkey) = state.conn_manager.pubkey_for_conn(conn_id) else {
+    // A subscription that named its channels was authorized for them at REQ
+    // time and is evicted on revocation; a channel-less one is checked here
+    // against the read scope its stored read used. A subscription gone since
+    // fan-out gets nothing.
+    let readers: Vec<_> = matches
+        .into_iter()
+        .filter_map(|(conn_id, sub_id)| {
+            let reader = state
+                .sub_registry
+                .live_reader(conn_id, &sub_id, stored_event)?;
+            Some(((conn_id, sub_id), reader))
+        })
+        .collect();
+    let needs_visibility = readers.iter().any(|(_, reader)| match reader {
+        LiveReader::NamedChannels => true,
+        LiveReader::ChannelLess { names_channel, .. } => *names_channel,
+    });
+
+    // `Some(is_private)`, or `None` when the lookup failed: fail closed, do
+    // not leak a possibly-private channel's events.
+    let private = if needs_visibility {
+        // Fence 3 (§4.8 phase-2): the threaded value is used only when it was
+        // resolved under exactly this (community_id, channel_id); anything
+        // else falls through to the fresh lookup. Fence 1: absence of a usable
+        // threaded value is never "open" — it is the same fail-closed path.
+        let visibility = match threaded {
+            Some(t) if t.community_id == community_id && t.channel_id == channel_id => {
+                Ok(t.visibility.clone())
+            }
+            _ => {
+                state
+                    .channel_visibility_cached(community_id, channel_id, None)
+                    .await
+            }
+        };
+        match visibility {
+            Ok(v) => Some(v == "private"),
+            Err(e) => {
+                warn!(%channel_id, "fan-out access filter: visibility lookup failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // One accessible-channels read per reader per fan-out.
+    let mut reads_channel: HashMap<Vec<u8>, bool> = HashMap::new();
+    let mut allowed = Vec::with_capacity(readers.len());
+    for (sub, reader) in readers {
+        if reader == LiveReader::NamedChannels && private == Some(false) {
+            allowed.push(sub);
+            continue;
+        }
+        // Unknown/unauthenticated recipients fail closed from here on.
+        let Some(pubkey) = state.conn_manager.pubkey_for_conn(sub.0) else {
             continue;
         };
-        match state
-            .is_member_cached(community_id, channel_id, &pubkey)
-            .await
-        {
-            Ok(true) => allowed.push((conn_id, sub_id)),
-            Ok(false) => {}
-            Err(e) => {
-                warn!(%channel_id, "fan-out access filter: membership lookup failed: {e}");
+        let keep = match reader {
+            LiveReader::NamedChannels => {
+                private == Some(true) && is_member(state, community_id, channel_id, &pubkey).await
             }
+            // The stored read's scope: the reader's own channels (members,
+            // open listed channels, and an agent's owner's channels, read
+            // fresh so a removal applies at once), narrowed by a scoped
+            // sign-in, plus the named-only channels a matching filter names.
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-request-kept-open-hears-what-asking-again-would-return.md
+            LiveReader::ChannelLess {
+                scope,
+                names_channel,
+            } => {
+                let own = scope.token_allows(channel_id)
+                    && match reads_channel.get(&pubkey) {
+                        Some(reads) => *reads,
+                        None => {
+                            let reads = match state
+                                .get_accessible_channel_ids_cached(community_id, &pubkey)
+                                .await
+                            {
+                                Ok(ids) => ids.contains(&channel_id),
+                                Err(e) => {
+                                    warn!(%channel_id, "fan-out access filter: accessible channels lookup failed: {e}");
+                                    false
+                                }
+                            };
+                            reads_channel.insert(pubkey.clone(), reads);
+                            reads
+                        }
+                    };
+                own || (names_channel
+                    && match private {
+                        Some(false) => true,
+                        Some(true) => is_member(state, community_id, channel_id, &pubkey).await,
+                        None => false,
+                    })
+            }
+        };
+        if keep {
+            allowed.push(sub);
         }
     }
     allowed
+}
+
+async fn is_member(
+    state: &AppState,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    pubkey: &[u8],
+) -> bool {
+    match state
+        .is_member_cached(community_id, channel_id, pubkey)
+        .await
+    {
+        Ok(member) => member,
+        Err(e) => {
+            warn!(%channel_id, "fan-out access filter: membership lookup failed: {e}");
+            false
+        }
+    }
 }
 
 /// Deliver one event to this relay's local subscribers through the access gate.
@@ -310,6 +391,10 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
     let channel_id = match channel_event.topic {
         buzz_pubsub::EventTopic::Channel(id) => Some(id),
         buzz_pubsub::EventTopic::Global => None,
+        buzz_pubsub::EventTopic::AnyChannel => {
+            warn!("multi-node fan-out: message on a pattern topic; dropped");
+            return;
+        }
     };
     let community_id = channel_event.community_id;
     let stored = StoredEvent::new(channel_event.event, channel_id);
@@ -317,16 +402,27 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
     // Skip events that were already fanned out in-process (local echo). The
     // dedup key is `(community_id, event_id)` — a same-id event arriving for a
     // *different* community is a distinct delivery and must not be suppressed.
-    // The cache has TTL-based eviction (60s) so entries are bounded regardless
-    // of subscriber health.
+    // The entry is not invalidated on a hit: a relay holding both the
+    // any-channel pattern and the exact channel topic receives two copies of
+    // its own channel event. The cache has TTL-based eviction (60s) so entries
+    // are bounded regardless of subscriber health.
     let event_id_bytes = stored.event.id.to_bytes();
     let echo_key = (community_id, event_id_bytes);
     if state.local_event_ids.get(&echo_key).is_some() {
-        state.local_event_ids.invalidate(&echo_key);
         return;
     }
 
-    let matches = state.sub_registry.fan_out_scoped(community_id, &stored);
+    // Each copy of a channel event reaches only its own side: the any-channel
+    // pattern copy the channel-less subscriptions, the exact copy those that
+    // named the channel. A relay holding both gets each subscription once.
+    let audience = match (channel_id, channel_event.any_channel) {
+        (None, _) => FanOutAudience::All,
+        (Some(_), true) => FanOutAudience::ChannelLess,
+        (Some(_), false) => FanOutAudience::NamedChannels,
+    };
+    let matches = state
+        .sub_registry
+        .fan_out_to(community_id, &stored, audience);
     let matches = filter_fanout_by_access(state, community_id, &stored, matches, None).await;
     metrics::counter!("buzz_multinode_fanout_total").increment(1);
     if matches.is_empty() {
@@ -2413,6 +2509,7 @@ mod tests {
                         ChannelEvent {
                             community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                             topic: EventTopic::Global,
+                            any_channel: false,
                             event,
                         },
                     )
@@ -2508,6 +2605,7 @@ mod tests {
                 ChannelEvent {
                     community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                     topic: EventTopic::Global,
+                    any_channel: false,
                     event,
                 },
             )
@@ -2531,6 +2629,7 @@ mod tests {
                 ChannelEvent {
                     community_id: community,
                     topic: EventTopic::Global,
+                    any_channel: false,
                     event,
                 },
             )
@@ -2573,6 +2672,7 @@ mod tests {
                 ChannelEvent {
                     community_id: community_b,
                     topic: EventTopic::Global,
+                    any_channel: false,
                     event,
                 },
             )
@@ -2602,6 +2702,7 @@ mod tests {
                 ChannelEvent {
                     community_id: buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
                     topic: EventTopic::Global,
+                    any_channel: false,
                     event,
                 },
             )
@@ -2717,6 +2818,111 @@ mod tests {
             receiver_subscriber.abort();
             origin_fanout.abort();
             receiver_fanout.abort();
+        }
+
+        /// On two relays sharing Redis, a channel event written on one
+        /// reaches a channel-less request held on the other through the
+        /// any-channel pattern. A relay holding both the pattern and the exact
+        /// channel topic delivers each subscription exactly once, and the
+        /// origin suppresses both echoes of its own event.
+        #[tokio::test]
+        async fn redis_channel_event_reaches_channel_less_request_on_second_relay() {
+            let Some(redis_url) = redis_url_if_available().await else {
+                eprintln!("skipping Redis any-channel round-trip test: Redis unavailable");
+                return;
+            };
+
+            let origin = super::fanout_access::test_state_with_redis_url(&redis_url).await;
+            let receiver = super::fanout_access::test_state_with_redis_url(&redis_url).await;
+            let tasks = [
+                tokio::spawn(origin.pubsub.clone().run_subscriber()),
+                tokio::spawn(receiver.pubsub.clone().run_subscriber()),
+                spawn_pubsub_fanout_loop(origin.clone()),
+                spawn_pubsub_fanout_loop(receiver.clone()),
+            ];
+
+            let tenant = buzz_core::tenant::TenantContext::resolved(
+                buzz_core::tenant::CommunityId::from_uuid(Uuid::nil()),
+                "test",
+            );
+            let channel = Uuid::new_v4();
+            let reader = vec![7u8; 32];
+            // Both relays let the reader read the channel, so only echo
+            // suppression keeps the origin's own request from a Redis copy.
+            for state in [&origin, &receiver] {
+                state
+                    .channel_visibility_cache
+                    .insert((tenant.community(), channel), "open".to_string());
+                state
+                    .accessible_channels_cache
+                    .insert((tenant.community(), reader.clone()), vec![channel]);
+            }
+            let kind9 = || Filter::new().kind(Kind::Custom(9));
+
+            // Receiver: a channel-less request and one naming the channel.
+            let (_, mut channel_less_rx) =
+                register_global_sub(&receiver, "all", kind9(), Some(reader.clone()));
+            let (named_conn, mut named_rx) =
+                register_global_sub(&receiver, "named", kind9(), Some(reader.clone()));
+            receiver.sub_registry.register(
+                named_conn,
+                "named".to_string(),
+                vec![kind9()],
+                Some(channel),
+            );
+            // Origin: a channel-less request of its own, which must not hear
+            // the Redis echoes of the origin's event.
+            let (_, mut origin_rx) = register_global_sub(&origin, "all", kind9(), Some(reader));
+            for state in [&origin, &receiver] {
+                for topic in [EventTopic::AnyChannel, EventTopic::Channel(channel)] {
+                    state.pubsub.retain_topic(&tenant, topic).await;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+            let event = EventBuilder::new(Kind::Custom(9), "hello")
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            origin.mark_local_event(tenant.community(), &event.id);
+            origin
+                .pubsub
+                .publish_event(&tenant, EventTopic::Channel(channel), &event)
+                .await
+                .expect("publish channel event through Redis");
+
+            for (name, rx) in [
+                ("channel-less", &mut channel_less_rx),
+                ("named", &mut named_rx),
+            ] {
+                let got = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("{name} request on the second relay heard it"))
+                    .expect("connection open");
+                assert_eq!(event_from_ws_message(got).id, event.id);
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv())
+                        .await
+                        .is_err(),
+                    "{name} request hears the event exactly once"
+                );
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(250), origin_rx.recv())
+                    .await
+                    .is_err(),
+                "origin suppresses both Redis echoes"
+            );
+            assert!(
+                origin
+                    .pubsub
+                    .publish_event(&tenant, EventTopic::AnyChannel, &event)
+                    .await
+                    .is_err(),
+                "nothing is published to the pattern"
+            );
+            for task in tasks {
+                task.abort();
+            }
         }
 
         /// Regression guard: the `EventCreated` audit entry must record the
@@ -2951,6 +3157,8 @@ mod tests {
     }
 
     mod fanout_access {
+        use crate::subscription::{ReaderScope, SubscriptionScope};
+        use buzz_core::CommunityId;
         use std::collections::HashMap;
         use std::sync::atomic::AtomicU8;
         use std::sync::Arc;
@@ -3092,6 +3300,28 @@ mod tests {
             StoredEvent::new(event, channel_id)
         }
 
+        /// Register each match as a live subscription with `scope` and a
+        /// filter that matches `channel_event` (kind 9).
+        fn subscribe(state: &AppState, matches: &[(Uuid, String)], scope: SubscriptionScope) {
+            for (conn_id, sub_id) in matches {
+                state.sub_registry.register_with_scope(
+                    CommunityId::from_uuid(Uuid::nil()),
+                    *conn_id,
+                    sub_id.clone(),
+                    vec![nostr::Filter::new().kind(Kind::Custom(9))],
+                    scope.clone(),
+                );
+            }
+        }
+
+        fn named(state: &AppState, matches: &[(Uuid, String)], channel_id: Uuid) {
+            subscribe(
+                state,
+                matches,
+                SubscriptionScope::Channels(vec![channel_id]),
+            );
+        }
+
         #[tokio::test]
         async fn channel_less_event_passes_through() {
             let state = test_state().await;
@@ -3155,6 +3385,7 @@ mod tests {
             // private channel; on open it must pass untouched.
             let conn = register_conn(&state, None);
             let matches = vec![(conn, "s".to_string())];
+            named(&state, &matches, channel_id);
             let out = filter_fanout_by_access(
                 &state,
                 community_id,
@@ -3193,6 +3424,7 @@ mod tests {
                 (non_member, "n".to_string()),
                 (unauthed, "u".to_string()),
             ];
+            named(&state, &matches, channel_id);
             let out = filter_fanout_by_access(
                 &state,
                 community_id,
@@ -3312,6 +3544,7 @@ mod tests {
             let member = register_conn(&state, Some(member_pk));
             let non_member = register_conn(&state, Some(non_member_pk));
             let matches = vec![(member, "m".to_string()), (non_member, "n".to_string())];
+            named(&state, &matches, channel_id);
             let out = filter_fanout_by_access(
                 &state,
                 community_id,
@@ -3341,6 +3574,7 @@ mod tests {
 
             let conn = register_conn(&state, None);
             let matches = vec![(conn, "s".to_string())];
+            named(&state, &matches, channel_id);
             let out = filter_fanout_by_access(
                 &state,
                 community_id,
@@ -3350,6 +3584,180 @@ mod tests {
             )
             .await;
             assert_eq!(out, matches);
+        }
+
+        // -- Channel-less requests hear what asking again would return --
+
+        /// A channel-less request gets a channel event only when the channel
+        /// is in its reader's scope: the reader's own channels (read fresh,
+        /// so a removal applies at once; this is also how an agent hears its
+        /// owner's private channel, through the accessible set's
+        /// inheritance), narrowed by a scoped sign-in, plus a named-only
+        /// channel a matching filter names. A subscription gone since
+        /// fan-out gets nothing.
+        #[tokio::test]
+        async fn channel_less_delivery_follows_the_readers_scope() {
+            let state = test_state().await;
+            let community_id = CommunityId::from_uuid(Uuid::nil());
+            let team_a = Uuid::new_v4();
+            let team_b = Uuid::new_v4();
+            let named_team = Uuid::new_v4();
+            let reader_pk = vec![1u8; 32];
+            let stranger_pk = vec![2u8; 32];
+            // Open teams, so the named-channel gate would pass them all: the
+            // channel-less check must be what decides.
+            for team in [team_a, team_b, named_team] {
+                state
+                    .channel_visibility_cache
+                    .insert((community_id, team), "open".to_string());
+            }
+            state
+                .accessible_channels_cache
+                .insert((community_id, reader_pk.clone()), vec![team_a, team_b]);
+            state
+                .accessible_channels_cache
+                .insert((community_id, stranger_pk.clone()), vec![]);
+
+            let reader = register_conn(&state, Some(reader_pk.clone()));
+            let scoped = register_conn(&state, Some(reader_pk.clone()));
+            let stranger = register_conn(&state, Some(stranger_pk));
+            let naming = register_conn(&state, Some(vec![3u8; 32]));
+            state
+                .accessible_channels_cache
+                .insert((community_id, vec![3u8; 32]), vec![]);
+            subscribe(
+                &state,
+                &[(reader, "r".into()), (stranger, "x".into())],
+                SubscriptionScope::global(),
+            );
+            subscribe(
+                &state,
+                &[(scoped, "t".into())],
+                SubscriptionScope::Global(Arc::new(ReaderScope {
+                    token_channel_ids: Some(vec![team_a]),
+                    named_only_per_filter: vec![vec![]],
+                })),
+            );
+            subscribe(
+                &state,
+                &[(naming, "n".into())],
+                SubscriptionScope::Global(Arc::new(ReaderScope {
+                    token_channel_ids: None,
+                    named_only_per_filter: vec![vec![named_team]],
+                })),
+            );
+            let all = vec![
+                (reader, "r".to_string()),
+                (scoped, "t".to_string()),
+                (stranger, "x".to_string()),
+                (naming, "n".to_string()),
+                (reader, "gone".to_string()),
+            ];
+            let deliver = |team| {
+                let state = state.clone();
+                let all = all.clone();
+                async move {
+                    filter_fanout_by_access(
+                        &state,
+                        community_id,
+                        &channel_event(Some(team)),
+                        all,
+                        None,
+                    )
+                    .await
+                }
+            };
+
+            assert_eq!(
+                deliver(team_a).await,
+                vec![(reader, "r".to_string()), (scoped, "t".to_string())],
+                "own team reaches the reader and the sign-in scoped to it"
+            );
+            assert_eq!(
+                deliver(team_b).await,
+                vec![(reader, "r".to_string())],
+                "a sign-in scoped to team A hears nothing from open team B"
+            );
+            assert_eq!(
+                deliver(named_team).await,
+                vec![(naming, "n".to_string())],
+                "a named-only team reaches only the request that names it"
+            );
+
+            // Removal: membership invalidation drops the reader's cached
+            // accessible set; the next event reads it fresh.
+            state
+                .accessible_channels_cache
+                .insert((community_id, reader_pk), vec![team_b]);
+            assert!(
+                deliver(team_a).await.is_empty(),
+                "a removed member stops hearing at once"
+            );
+        }
+
+        /// A private named-only team reaches a request that names it only
+        /// while the reader is a member; an unknown visibility fails closed.
+        #[tokio::test]
+        async fn channel_less_named_private_team_needs_membership() {
+            let state = test_state().await;
+            let community_id = CommunityId::from_uuid(Uuid::nil());
+            let team = Uuid::new_v4();
+            let member_pk = vec![1u8; 32];
+            let other_pk = vec![2u8; 32];
+            state
+                .channel_visibility_cache
+                .insert((community_id, team), "private".to_string());
+            for pk in [&member_pk, &other_pk] {
+                state
+                    .accessible_channels_cache
+                    .insert((community_id, pk.clone()), vec![]);
+            }
+            state
+                .membership_cache
+                .insert((community_id, team, member_pk.clone()), true);
+            state
+                .membership_cache
+                .insert((community_id, team, other_pk.clone()), false);
+            let member = register_conn(&state, Some(member_pk));
+            let other = register_conn(&state, Some(other_pk));
+            let matches = vec![(member, "m".to_string()), (other, "o".to_string())];
+            subscribe(
+                &state,
+                &matches,
+                SubscriptionScope::Global(Arc::new(ReaderScope {
+                    token_channel_ids: None,
+                    named_only_per_filter: vec![vec![team]],
+                })),
+            );
+            let out = filter_fanout_by_access(
+                &state,
+                community_id,
+                &channel_event(Some(team)),
+                matches.clone(),
+                None,
+            )
+            .await;
+            assert_eq!(out, vec![(member, "m".to_string())]);
+
+            // Unknown visibility (no cache entry, lazy pool errors): closed.
+            let unknown = Uuid::new_v4();
+            subscribe(
+                &state,
+                &matches,
+                SubscriptionScope::Global(Arc::new(ReaderScope {
+                    token_channel_ids: None,
+                    named_only_per_filter: vec![vec![unknown]],
+                })),
+            );
+            assert!(filter_fanout_by_access(
+                &state,
+                community_id,
+                &channel_event(Some(unknown)),
+                matches,
+                None,
+            )
+            .await
+            .is_empty());
         }
     }
 

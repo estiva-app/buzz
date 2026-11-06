@@ -93,7 +93,7 @@ async fn connect_and_subscribe(
 
     for topic in initial_topics {
         let channel = topic.redis_channel();
-        sink.subscribe(&channel).await?;
+        subscribe(&mut sink, topic, &channel).await?;
         active_topics.insert(channel);
     }
 
@@ -109,14 +109,18 @@ async fn connect_and_subscribe(
                     SubscriptionCommand::Subscribe(topic) => {
                         let channel = topic.redis_channel();
                         if active_topics.insert(channel.clone()) {
-                            sink.subscribe(&channel).await?;
+                            subscribe(&mut sink, topic, &channel).await?;
                         }
                     }
                     SubscriptionCommand::UnsubscribeIfIdle(topic) => {
                         if desired_refcount(&desired_topics, topic).await == 0 {
                             let channel = topic.redis_channel();
                             if active_topics.remove(&channel) {
-                                sink.unsubscribe(&channel).await?;
+                                if topic.topic.is_pattern() {
+                                    sink.punsubscribe(&channel).await?;
+                                } else {
+                                    sink.unsubscribe(&channel).await?;
+                                }
                             }
                         }
                     }
@@ -153,10 +157,14 @@ async fn connect_and_subscribe(
                     }
                 };
 
+                // A pattern message names the exact channel it was published
+                // to, so `topic` is still that channel; `any_channel` says
+                // which subscription delivered this copy.
                 let channel_event = ChannelEvent {
                     community_id: topic_key.community_id,
                     topic: topic_key.topic,
                     event,
+                    any_channel: msg.from_pattern(),
                 };
 
                 if let Err(_e) = broadcast_tx.send(channel_event) {
@@ -168,6 +176,18 @@ async fn connect_and_subscribe(
                 return Ok(());
             }
         }
+    }
+}
+
+async fn subscribe(
+    sink: &mut redis::aio::PubSubSink,
+    topic: EventTopicKey,
+    channel: &str,
+) -> Result<(), redis::RedisError> {
+    if topic.topic.is_pattern() {
+        sink.psubscribe(channel).await
+    } else {
+        sink.subscribe(channel).await
     }
 }
 

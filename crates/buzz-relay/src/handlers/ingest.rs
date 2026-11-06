@@ -1226,6 +1226,83 @@ impl ThreadMetadataOwned {
     }
 }
 
+/// The refusal for a NIP-22 comment reply whose parent is missing, deleted,
+/// unreadable to the writer, not a comment, or in another team. One text for
+/// all of them, so a refusal never reveals whether, or where, a comment exists.
+const COMMENT_REPLY_PARENT_DENIED: &str = "invalid: reply parent not found in this team";
+
+/// The comment a `kind:1111` answers, or `None` when it is a top-level
+/// comment (SPEC §6.4, *Replies*). Its first `E` is its root; the parent is
+/// the first non-empty `e` not marked `mention` whose value differs from that
+/// root as a string. A top-level comment on an event carries `E` and `e`
+/// naming the same event. This is `parentOf` in `@estiva-app/conversation`,
+/// so the relay and every reader agree on which comments are replies.
+fn comment_reply_parent(event: &Event) -> Option<&str> {
+    let root = event
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .find(|t| t.first().map(String::as_str) == Some("E"))
+        .and_then(|t| t.get(1))
+        .map(String::as_str);
+    event
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|t| t.first().map(String::as_str) == Some("e"))
+        .filter(|t| t.get(3).map(String::as_str) != Some("mention"))
+        .filter_map(|t| t.get(1).map(String::as_str))
+        .find(|value| !value.is_empty() && Some(*value) != root)
+}
+
+/// An event's team as readers take it: its first non-empty `h`, as written.
+fn first_h(event: &Event) -> Option<&str> {
+    event
+        .tags
+        .iter()
+        .map(|t| t.as_slice())
+        .filter(|t| t.first().map(String::as_str) == Some("h"))
+        .filter_map(|t| t.get(1).map(String::as_str))
+        .find(|value| !value.is_empty())
+}
+
+/// A comment reply is filed in its comment's team (SPEC §6.4, *Replies*; C16).
+/// The parent must be held and not deleted, readable to the writer, a
+/// `kind:1111`, and carry the same `h` as the reply, compared as written, as
+/// readers compare it (two comments with no `h` are in the same, no, team).
+/// Then a thread whose comment is gone takes its team from replies that all
+/// agree (§6.5).
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/what-belongs-to-a-file-is-stored-with-it.md
+async fn check_comment_reply_parent(
+    community_id: CommunityId,
+    event: &Event,
+    state: &AppState,
+) -> Result<(), IngestError> {
+    let Some(parent_hex) = comment_reply_parent(event) else {
+        return Ok(());
+    };
+    let denied = || IngestError::Rejected(COMMENT_REPLY_PARENT_DENIED.into());
+    let parent_bytes = match hex::decode(parent_hex) {
+        Ok(bytes) if bytes.len() == 32 => bytes,
+        _ => return Err(denied()),
+    };
+    let parent = state
+        .db
+        .get_event_by_id_for_event_write(community_id, &parent_bytes)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: looking up reply parent: {e}")))?
+        .ok_or_else(denied)?;
+    let reader = effective_message_author(event, &state.relay_keypair.public_key());
+    if parent.event.kind.as_u16() as u32 != KIND_COMMENT
+        || first_h(&parent.event) != first_h(event)
+        || !super::req::event_visible_to_reader(&parent.event, &reader)
+    {
+        return Err(denied());
+    }
+    Ok(())
+}
+
 /// Whether `target` is in `channel_id` and readable by `reader`. Write paths
 /// that reference an event reject a target failing this exactly as a missing
 /// one, so the rejection never reveals whether, or where, the target exists.
@@ -3602,6 +3679,10 @@ async fn ingest_event_inner(
         None
     };
 
+    if kind_u32 == KIND_COMMENT {
+        check_comment_reply_parent(tenant.community(), &event, state).await?;
+    }
+
     // Pre-validate kind:0 content before storage so we don't store an event
     // whose profile sync will silently fail in the side-effect handler.
     if kind_u32 == KIND_PROFILE
@@ -4310,6 +4391,97 @@ mod postgres_tests {
     fn huddle_backing_ttl_honors_the_ephemeral_override() {
         assert_eq!(expected_huddle_backing_ttl(None), 3600);
         assert_eq!(expected_huddle_backing_ttl(Some(60)), 60);
+    }
+
+    /// Which comment a `kind:1111` answers, as `parentOf` in
+    /// `@estiva-app/conversation` reads it (SPEC §6.4, *Replies*).
+    #[test]
+    fn comment_reply_parent_matches_the_readers() {
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let upper_a = "A".repeat(64);
+        type Case<'a> = (&'a str, Vec<Vec<&'a str>>, Option<&'a str>);
+        let cases: Vec<Case> = vec![
+            (
+                "addressable top-level",
+                vec![vec!["A", "30851:x:y"], vec!["h", "t"]],
+                None,
+            ),
+            (
+                "top-level on an event",
+                vec![vec!["E", &a], vec!["e", &a]],
+                None,
+            ),
+            (
+                "reply on an address",
+                vec![vec!["A", "30851:x:y"], vec!["e", &b]],
+                Some(&b),
+            ),
+            (
+                "reply on an event",
+                vec![vec!["E", &a], vec!["e", &a], vec!["e", &b]],
+                Some(&b),
+            ),
+            (
+                "a mention answers nothing",
+                vec![vec!["e", &b, "", "mention"]],
+                None,
+            ),
+            (
+                "mention skipped",
+                vec![vec!["e", &a, "", "mention"], vec!["e", &b]],
+                Some(&b),
+            ),
+            (
+                "empty skipped",
+                vec![vec!["e", ""], vec!["e", &b]],
+                Some(&b),
+            ),
+            (
+                "first E is the root",
+                vec![vec!["E", &a], vec!["E", &b], vec!["e", &b]],
+                Some(&b),
+            ),
+            (
+                "compared as written",
+                vec![vec!["E", &upper_a], vec!["e", &a]],
+                Some(&a),
+            ),
+            (
+                "not hex is still a reply",
+                vec![vec!["e", "nope"]],
+                Some("nope"),
+            ),
+        ];
+        for (case, tags, want) in cases {
+            let tags = tags
+                .into_iter()
+                .map(|t| nostr::Tag::parse(t).expect("tag"))
+                .collect::<Vec<_>>();
+            let event = EventBuilder::new(Kind::Custom(KIND_COMMENT as u16), "")
+                .tags(tags)
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign comment");
+            assert_eq!(comment_reply_parent(&event), want, "{case}");
+        }
+    }
+
+    #[test]
+    fn first_h_is_the_first_non_empty_h_as_written() {
+        let event = |tags: Vec<Vec<&str>>| {
+            EventBuilder::new(Kind::Custom(KIND_COMMENT as u16), "")
+                .tags(tags.into_iter().map(|t| nostr::Tag::parse(t).expect("tag")))
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign comment")
+        };
+        assert_eq!(first_h(&event(vec![])), None);
+        assert_eq!(
+            first_h(&event(vec![vec!["h", ""], vec!["h", "T"]])),
+            Some("T")
+        );
+        assert_eq!(
+            first_h(&event(vec![vec!["h", "T"], vec!["h", "u"]])),
+            Some("T")
+        );
     }
 
     #[test]

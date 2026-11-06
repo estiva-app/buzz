@@ -153,6 +153,27 @@ async fn create_channel(client: &Client, owner: &Keys, visibility: &str) -> Stri
         ],
     );
     submit_ok(client, owner, &event).await;
+    // Only a team takes an add (TEA-3): a stream becomes one when the relay
+    // signs its listing, which placing any address makes it write.
+    let place = sign(
+        owner,
+        1852,
+        "",
+        vec![
+            tag(&["h", &id]),
+            tag(&["op", "add"]),
+            tag(&[
+                "a",
+                &format!(
+                    "39000:{}:{}",
+                    owner.public_key().to_hex(),
+                    uuid::Uuid::new_v4()
+                ),
+            ]),
+        ],
+    );
+    submit_ok(client, owner, &place).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     id
 }
 
@@ -484,6 +505,73 @@ async fn reply_does_not_reveal_parent() {
     // Positive control: a reply in the parent's channel.
     let mine = post(&client, &other, 9, &own).await;
     submit_ok(&client, &other, &reply(&hex(&mine))).await;
+}
+
+/// A NIP-22 comment reply is filed in its comment's team (SPEC §6.4): one
+/// whose parent is missing, deleted, unreadable, not a comment, or in another
+/// team, even one the writer belongs to, is rejected with one text. Readers
+/// take a deleted comment's team from its replies, so a reply filed elsewhere
+/// could move whose resolve counts.
+#[tokio::test]
+#[ignore]
+async fn comment_reply_stays_in_its_comments_team() {
+    let client = http_client();
+    let author = Keys::generate();
+    let other = Keys::generate();
+    let t = targets(&client, &author, 1111).await;
+    let own = create_channel(&client, &other, "open").await;
+    // The writer belongs to the comment's team too: the team, not access, refuses it.
+    add_member(&client, &author, &t.open, &other).await;
+    let wrong_kind = post(&client, &other, 9, &own).await;
+    let reply_in = |parent: &str, team: Option<&str>| {
+        let mut tags = vec![tag(&["e", parent]), tag(&["k", "1111"])];
+        if let Some(team) = team {
+            tags.push(tag(&["h", team]));
+        }
+        sign(&other, 1111, "reply", tags)
+    };
+    let reply = |parent: &str| reply_in(parent, Some(&own));
+    assert_uniform(
+        &client,
+        &other,
+        "invalid: reply parent not found in this team",
+        vec![
+            ("missing", reply(MISSING)),
+            ("soft-deleted", reply(&hex(&t.deleted))),
+            ("other team, writer a member", reply(&hex(&t.live))),
+            ("private team", reply(&hex(&t.hidden))),
+            ("no team / author-only", reply(&hex(&t.reminder))),
+            ("not a comment", reply(&hex(&wrong_kind))),
+            ("reply with no team", reply_in(&hex(&t.live), None)),
+        ],
+    )
+    .await;
+
+    // Positive controls: a reply in its comment's team; a top-level comment
+    // on an event, whose `e` is its `E`; a comment whose only `e` is a mention.
+    let mine = post(&client, &other, 1111, &own).await;
+    submit_ok(&client, &other, &reply(&hex(&mine))).await;
+    submit_ok(&client, &other, &reply_in(&hex(&t.live), Some(&t.open))).await;
+    let on_event = sign(
+        &other,
+        1111,
+        "comment",
+        vec![
+            tag(&["E", &hex(&wrong_kind)]),
+            tag(&["e", &hex(&wrong_kind)]),
+            tag(&["K", "9"]),
+            tag(&["k", "9"]),
+            tag(&["h", &own]),
+        ],
+    );
+    submit_ok(&client, &other, &on_event).await;
+    let quoting = sign(
+        &other,
+        1111,
+        "comment",
+        vec![tag(&["e", MISSING, "", "mention"]), tag(&["h", &own])],
+    );
+    submit_ok(&client, &other, &quoting).await;
 }
 
 fn artifact_revision(

@@ -531,6 +531,17 @@ async fn comment_reply_stays_in_its_comments_team() {
         sign(&other, 1111, "reply", tags)
     };
     let reply = |parent: &str| reply_in(parent, Some(&own));
+    // A comment filed in a private team behind a first `h` that is no team: a
+    // reply naming only that `h` resolves to no channel, so no membership
+    // check runs, yet it must not thread under a comment its writer cannot read.
+    let private = create_channel(&client, &author, "private").await;
+    let decoyed = sign(
+        &author,
+        1111,
+        "comment",
+        vec![tag(&["h", "decoy"]), tag(&["h", &private])],
+    );
+    submit_ok(&client, &author, &decoyed).await;
     assert_uniform(
         &client,
         &other,
@@ -543,6 +554,10 @@ async fn comment_reply_stays_in_its_comments_team() {
             ("no team / author-only", reply(&hex(&t.reminder))),
             ("not a comment", reply(&hex(&wrong_kind))),
             ("reply with no team", reply_in(&hex(&t.live), None)),
+            (
+                "private team behind a decoy h",
+                reply_in(&decoyed.id.to_hex(), Some("decoy")),
+            ),
         ],
     )
     .await;

@@ -1269,14 +1269,16 @@ fn first_h(event: &Event) -> Option<&str> {
 /// A comment reply is filed in its comment's team (SPEC §6.4, *Replies*; C16).
 /// The parent must be held and not deleted, readable to the writer, a
 /// `kind:1111`, and carry the same `h` as the reply, compared as written, as
-/// readers compare it (two comments with no `h` are in the same, no, team).
-/// Then a thread whose comment is gone takes its team from replies that all
-/// agree (§6.5).
+/// readers compare it (two comments with no `h` are in the same, no, team),
+/// and be stored in the channel the reply resolved to, whose membership the
+/// write gate already checked. Then a thread whose comment is gone takes its
+/// team from replies that all agree (§6.5).
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/what-belongs-to-a-file-is-stored-with-it.md
 async fn check_comment_reply_parent(
     community_id: CommunityId,
     event: &Event,
+    channel_id: Option<Uuid>,
     state: &AppState,
 ) -> Result<(), IngestError> {
     let Some(parent_hex) = comment_reply_parent(event) else {
@@ -1296,6 +1298,7 @@ async fn check_comment_reply_parent(
     let reader = effective_message_author(event, &state.relay_keypair.public_key());
     if parent.event.kind.as_u16() as u32 != KIND_COMMENT
         || first_h(&parent.event) != first_h(event)
+        || parent.channel_id != channel_id
         || !super::req::event_visible_to_reader(&parent.event, &reader)
     {
         return Err(denied());
@@ -3680,7 +3683,7 @@ async fn ingest_event_inner(
     };
 
     if kind_u32 == KIND_COMMENT {
-        check_comment_reply_parent(tenant.community(), &event, state).await?;
+        check_comment_reply_parent(tenant.community(), &event, channel_id, state).await?;
     }
 
     // Pre-validate kind:0 content before storage so we don't store an event

@@ -1232,19 +1232,34 @@ impl ThreadMetadataOwned {
 const COMMENT_REPLY_PARENT_DENIED: &str = "invalid: reply parent not found in this team";
 
 /// The comment a `kind:1111` answers, or `None` when it is a top-level
-/// comment (SPEC §6.4, *Replies*). Its first `E` is its root; the parent is
-/// the first non-empty `e` not marked `mention` whose value differs from that
-/// root as a string. A top-level comment on an event carries `E` and `e`
-/// naming the same event. This is `parentOf` in `@estiva-app/conversation`,
-/// so the relay and every reader agree on which comments are replies.
+/// comment (SPEC §6.4, *Replies*). A comment with an `a` equal to its first
+/// `A` names its file as its parent, so it is top-level whatever its `e` says
+/// (NIP-22's own shape adds `e` with the file's version id). Otherwise its
+/// first `E` is its root, and the parent is the first non-empty `e` not
+/// marked `mention` whose value differs from that root as a string. A
+/// top-level comment on an event carries `E` and `e` naming the same event.
+/// This is `parentOf` in `@estiva-app/conversation`, so the relay and every
+/// reader agree on which comments are replies.
 fn comment_reply_parent(event: &Event) -> Option<&str> {
-    let root = event
-        .tags
-        .iter()
-        .map(|t| t.as_slice())
-        .find(|t| t.first().map(String::as_str) == Some("E"))
-        .and_then(|t| t.get(1))
-        .map(String::as_str);
+    let first_upper = |name: &str| {
+        event
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .find(|t| t.first().map(String::as_str) == Some(name))
+            .and_then(|t| t.get(1))
+            .map(String::as_str)
+    };
+    if let Some(address) = first_upper("A").filter(|a| !a.is_empty()) {
+        let names_its_file = event.tags.iter().map(|t| t.as_slice()).any(|t| {
+            t.first().map(String::as_str) == Some("a")
+                && t.get(1).map(String::as_str) == Some(address)
+        });
+        if names_its_file {
+            return None;
+        }
+    }
+    let root = first_upper("E");
     event
         .tags
         .iter()
@@ -4417,6 +4432,25 @@ mod postgres_tests {
             (
                 "reply on an address",
                 vec![vec!["A", "30851:x:y"], vec!["e", &b]],
+                Some(&b),
+            ),
+            (
+                "NIP-22 top-level: a names the file, e its version",
+                vec![
+                    vec!["A", "30851:x:y"],
+                    vec!["E", &a],
+                    vec!["a", "30851:x:y"],
+                    vec!["e", &b],
+                ],
+                None,
+            ),
+            (
+                "an a naming another file is a link, not the parent",
+                vec![
+                    vec!["A", "30851:x:y"],
+                    vec!["e", &b],
+                    vec!["a", "30851:x:z"],
+                ],
                 Some(&b),
             ),
             (

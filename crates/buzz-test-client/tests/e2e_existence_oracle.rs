@@ -531,6 +531,36 @@ async fn comment_reply_stays_in_its_comments_team() {
         sign(&other, 1111, "reply", tags)
     };
     let reply = |parent: &str| reply_in(parent, Some(&own));
+    // NIP-22's own example for a comment on an addressable file: `A` and `a`
+    // name the file, `e` its version id (no `E`). With `a` equal to `A` it is
+    // top-level whatever its `e` says (Miky, 6 Nov); an `a` naming another
+    // file is a link and leaves it a reply.
+    let file = format!("30851:{}:nip22-file", other.public_key().to_hex());
+    let nip22 = sign(
+        &other,
+        1111,
+        "comment",
+        vec![
+            tag(&["A", &file]),
+            tag(&["K", "30851"]),
+            tag(&["a", &file]),
+            tag(&["e", MISSING]),
+            tag(&["k", "30851"]),
+            tag(&["h", &own]),
+        ],
+    );
+    let linking = sign(
+        &other,
+        1111,
+        "reply",
+        vec![
+            tag(&["A", &file]),
+            tag(&["a", "30851:00:another-file"]),
+            tag(&["e", MISSING]),
+            tag(&["k", "1111"]),
+            tag(&["h", &own]),
+        ],
+    );
     // A comment filed in a private team behind a first `h` that is no team: a
     // reply naming only that `h` resolves to no channel, so no membership
     // check runs, yet it must not thread under a comment its writer cannot read.
@@ -558,6 +588,7 @@ async fn comment_reply_stays_in_its_comments_team() {
                 "private team behind a decoy h",
                 reply_in(&decoyed.id.to_hex(), Some("decoy")),
             ),
+            ("reply whose a links another file", linking),
         ],
     )
     .await;
@@ -587,6 +618,7 @@ async fn comment_reply_stays_in_its_comments_team() {
         vec![tag(&["e", MISSING, "", "mention"]), tag(&["h", &own])],
     );
     submit_ok(&client, &other, &quoting).await;
+    submit_ok(&client, &other, &nip22).await;
 }
 
 fn artifact_revision(

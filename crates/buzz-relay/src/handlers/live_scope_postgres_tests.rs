@@ -271,3 +271,58 @@ async fn a_channel_less_request_hears_what_asking_again_would_return() {
         );
     }
 }
+
+/// An open team turned private stops reaching an outsider's channel-less
+/// request with the next post, even while this pod still caches the
+/// outsider's accessible set from when the team was open (the cross-pod
+/// invalidation is fire-and-forget and may arrive late or not at all).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_open_team_turned_private_stops_reaching_an_outsider_at_once() {
+    let state = state().await;
+    let tenant = community(&state, "live-scope-flip").await;
+    let owner = Keys::generate();
+    let outsider = Keys::generate();
+    let team = create_team(&state, &tenant, &owner, &[&["visibility", "open"]]).await;
+    let team_h = team.to_string();
+
+    let mut owner_rx = listen(&state, &tenant, &owner, None).await;
+    let mut outsider_rx = listen(&state, &tenant, &outsider, None).await;
+    let wait = Duration::from_millis(1500);
+
+    // While open, both hear it, and the outsider's accessible set (with the
+    // team in it) is now cached on this pod.
+    let id = publish(&state, &tenant, &owner, 9, &[&["h", &team_h]]).await;
+    for (who, rx) in [("owner", &mut owner_rx), ("outsider", &mut outsider_rx)] {
+        assert_eq!(
+            heard(rx, wait).await,
+            vec![id.clone()],
+            "{who} hears the open team"
+        );
+    }
+
+    // Flip it to private the way another pod would: the row changes and no
+    // invalidation reaches this pod's caches.
+    let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+        .await
+        .expect("connect");
+    sqlx::query("UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(team)
+        .execute(&pool)
+        .await
+        .expect("flip to private");
+
+    let id = publish(&state, &tenant, &owner, 9, &[&["h", &team_h]]).await;
+    assert_eq!(
+        heard(&mut owner_rx, wait).await,
+        vec![id],
+        "the owner, a member, still hears the team"
+    );
+    assert!(
+        heard(&mut outsider_rx, Duration::from_millis(300))
+            .await
+            .is_empty(),
+        "the outsider stops hearing the team as soon as it is private"
+    );
+}

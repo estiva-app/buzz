@@ -511,8 +511,16 @@ impl SubscriptionRegistry {
     ) -> Option<LiveReader> {
         let conn_subs = self.subs.get(&conn_id)?;
         let (filters, _, scope) = conn_subs.get(sub_id)?;
-        let SubscriptionScope::Global(reader) = scope else {
-            return Some(LiveReader::NamedChannels);
+        let reader = match scope {
+            SubscriptionScope::Global(reader) => reader,
+            // A subscription replaced since fan-out may no longer name this
+            // channel: deliver only what its current scope names.
+            SubscriptionScope::Channels(ids) => {
+                return event
+                    .channel_id
+                    .is_some_and(|channel_id| ids.contains(&channel_id))
+                    .then_some(LiveReader::NamedChannels);
+            }
         };
         let names_channel = event.channel_id.is_some_and(|channel_id| {
             filters
@@ -1923,6 +1931,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn live_reader_drops_a_channel_its_replaced_subscription_no_longer_names() {
+        // Fan-out matched the old subscription; the client replaced it with
+        // one naming another channel before delivery. Delivery follows the
+        // current scope.
+        let registry = SubscriptionRegistry::new();
+        let conn_id = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+        registry.register_with_scope(
+            test_community(),
+            conn_id,
+            "s".to_string(),
+            vec![Filter::new().kind(Kind::TextNote)],
+            SubscriptionScope::Channels(vec![kept]),
+        );
+        let reader = |channel| {
+            registry.live_reader(conn_id, "s", &make_stored_event(Kind::TextNote, channel))
+        };
+        assert_eq!(reader(Some(kept)), Some(LiveReader::NamedChannels));
+        assert_eq!(reader(Some(dropped)), None);
     }
 
     #[test]

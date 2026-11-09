@@ -218,14 +218,11 @@ pub async fn filter_fanout_by_access(
             Some(((conn_id, sub_id), reader))
         })
         .collect();
-    let needs_visibility = readers.iter().any(|(_, reader)| match reader {
-        LiveReader::NamedChannels => true,
-        LiveReader::ChannelLess { names_channel, .. } => *names_channel,
-    });
-
+    // Every reader kind needs the channel's visibility: a channel-less reader's
+    // cached accessible set may still hold a team that turned private.
     // `Some(is_private)`, or `None` when the lookup failed: fail closed, do
     // not leak a possibly-private channel's events.
-    let private = if needs_visibility {
+    let private = if !readers.is_empty() {
         // Fence 3 (§4.8 phase-2): the threaded value is used only when it was
         // resolved under exactly this (community_id, channel_id); anything
         // else falls through to the fresh lookup. Fence 1: absence of a usable
@@ -268,9 +265,9 @@ pub async fn filter_fanout_by_access(
                 private == Some(true) && is_member(state, community_id, channel_id, &pubkey).await
             }
             // The stored read's scope: the reader's own channels (members,
-            // open listed channels, and an agent's owner's channels, read
-            // fresh so a removal applies at once), narrowed by a scoped
-            // sign-in, plus the named-only channels a matching filter names.
+            // open listed channels, and an agent's owner's channels), narrowed
+            // by a scoped sign-in, plus the named-only channels a matching
+            // filter names.
             // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-request-kept-open-hears-what-asking-again-would-return.md
             LiveReader::ChannelLess {
                 scope,
@@ -280,16 +277,14 @@ pub async fn filter_fanout_by_access(
                     && match reads_channel.get(&pubkey) {
                         Some(reads) => *reads,
                         None => {
-                            let reads = match state
-                                .get_accessible_channel_ids_cached(community_id, &pubkey)
-                                .await
-                            {
-                                Ok(ids) => ids.contains(&channel_id),
-                                Err(e) => {
-                                    warn!(%channel_id, "fan-out access filter: accessible channels lookup failed: {e}");
-                                    false
-                                }
-                            };
+                            let reads = reads_own_channel(
+                                state,
+                                community_id,
+                                channel_id,
+                                &pubkey,
+                                private,
+                            )
+                            .await;
                             reads_channel.insert(pubkey.clone(), reads);
                             reads
                         }
@@ -307,6 +302,59 @@ pub async fn filter_fanout_by_access(
         }
     }
     allowed
+}
+
+/// Whether `channel_id` is one of the reader's own channels, the set a
+/// channel-less stored read would cover.
+///
+/// The cached accessible set (10 s) is only a first cut: it still holds an
+/// open team for up to its TTL after the team turns private, if the
+/// invalidation is late or lost. So the channel's visibility, read fresh for
+/// an open channel (`channel_visibility_cached` never caches `open`), decides:
+/// an open channel in the set is read; a private one needs the reader to be a
+/// member, or, for an agent, its owner to be one, read again without the
+/// cache.
+async fn reads_own_channel(
+    state: &AppState,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    pubkey: &[u8],
+    private: Option<bool>,
+) -> bool {
+    let in_cached_set = match state
+        .get_accessible_channel_ids_cached(community_id, pubkey)
+        .await
+    {
+        Ok(ids) => ids.contains(&channel_id),
+        Err(e) => {
+            warn!(%channel_id, "fan-out access filter: accessible channels lookup failed: {e}");
+            false
+        }
+    };
+    if !in_cached_set {
+        return false;
+    }
+    match private {
+        Some(false) => true,
+        // A member is the common case and needs no extra read; anyone else
+        // in the cached set is an agent reading through its owner, or a stale
+        // entry from when the channel was open.
+        Some(true) => {
+            is_member(state, community_id, channel_id, pubkey).await
+                || match state
+                    .db
+                    .get_accessible_channel_ids(community_id, pubkey)
+                    .await
+                {
+                    Ok(ids) => ids.contains(&channel_id),
+                    Err(e) => {
+                        warn!(%channel_id, "fan-out access filter: accessible channels lookup failed: {e}");
+                        false
+                    }
+                }
+        }
+        None => false,
+    }
 }
 
 async fn is_member(

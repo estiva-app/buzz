@@ -176,7 +176,9 @@ and join it, but it does not show up for people who are not members.
   channel list. A filter that names it by `#h`, or by `#d`
   on a filter whose kinds are all 39000–39003, reads it under the ordinary
   open-channel rules. This is the same "named-only" rule that applies to
-  system channels ([NIP-CL](docs/nips/NIP-CL.md)).
+  system channels ([NIP-CL](docs/nips/NIP-CL.md)). Live subscriptions follow
+  the same rule: a non-member's subscription that does not name it hears
+  nothing from it.
 - Joining (kind:9021) and posting work as on any open channel; `join_role`
   still decides what a joiner gets.
 - Members see it everywhere, as before.
@@ -265,9 +267,9 @@ nak req -k 39000 --auth --sec <privkey> ws://localhost:3000
 nak req -k 39002 --tag "d=<channel-uuid>" --auth --sec <privkey> ws://localhost:3000
 ```
 
-> **Note:** Channel-scoped storage means live global subscriptions (`{kinds:[39000]}`) won't
-> receive these via fan-out. Clients discover groups via historical REQ queries. Live push for
-> open-channel discovery is a future enhancement.
+> **Note:** A live `{kinds:[39000]}` subscription receives a group's metadata changes for
+> the groups its historical REQ would return (see "A request kept open hears what asking
+> again would return" below); an unlisted group reaches only members and filters naming it.
 
 ### Membership Notifications
 
@@ -312,9 +314,12 @@ nak req -k 9 --tag "h=<channel-uuid>" --stream \
 nak event -k 7 -c "+" --tag "h=<channel-uuid>" --tag "e=<message-event-id>" \
   --auth --sec <privkey> ws://localhost:3000
 
-# Subscribe to reactions to channel messages — include #h for live delivery (see note below)
+# Subscribe to reactions in one channel
 nak req -k 7 --tag "h=<channel-uuid>" --stream \
   --auth --sec <privkey> ws://localhost:3000
+
+# Subscribe to reactions in every channel you may read (see note below)
+nak req -k 7 --stream --auth --sec <privkey> ws://localhost:3000
 
 # Delete a message (#h optional; #e required; must be self-authored)
 nak event -k 5 -c "reason" --tag "h=<channel-uuid>" --tag "e=<message-event-id>" \
@@ -340,11 +345,35 @@ nak req -k 1059 --tag "p=<your-hex-pubkey>" \
 
 > **Note:** The relay derives a reaction's channel from its `#e` target (client `#h` is
 > ignored for channel determination). Reactions to channel-scoped events are therefore
-> channel-scoped. Live fan-out keeps channel-scoped and global subscriptions strictly
-> separate, which means a kinds-only subscription (`{"kinds":[7]}`) receives none of
-> those reactions — subscribe with `{"kinds":[7],"#h":["<channel-uuid>"]}` instead.
-> `#h` matching works whether or not the signed reaction carries an `h` tag: explicit
-> `h` tags are matched directly, and tagless reactions match via their stored channel.
+> channel-scoped. `#h` matching works whether or not the signed reaction carries an `h`
+> tag: explicit `h` tags are matched directly, and tagless reactions match via their
+> stored channel.
+
+#### A request kept open hears what asking again would return
+
+A live subscription receives every new event that a historical REQ of the same filters,
+by the same reader, would return — whether or not it names a channel. A kinds-only
+subscription (`{"kinds":[7]}`) receives the reactions in every channel the reader may
+read; `{"kinds":[1111],"#A":["<address>"]}` receives new comments on that file wherever
+it is filed. The relay advertises this as `buzz-live-as-stored` in NIP-11
+`supported_extensions`; a client should stop adding `#h` to its live requests only on a
+relay that advertises it.
+
+Each channel event is checked at delivery against the reader's historical-read scope:
+
+- the channels the reader can read (member, open and listed, or an agent's owner's
+  channels), read from the same cache as a historical REQ, so a removal applies at once;
+- narrowed to the channels a channel-scoped sign-in allows;
+- plus the system or unlisted channels the matching filter names (by `#d` on 39000–39003
+  or the system opt-in), under the ordinary open/private rules.
+
+A subscription that names its channels by `#h` is authorized at REQ time as before. On
+several relay servers, a channel-less subscription also listens on the Redis pattern
+`buzz:{community}:channel:*`, so an event written on one server reaches it on another.
+
+This departs from upstream Buzz, which keeps channel-less subscriptions away from every
+channel event (documented upstream in 756dd7f65). Decision record:
+[a-request-kept-open-hears-what-asking-again-would-return](https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-request-kept-open-hears-what-asking-again-would-return.md).
 
 ### Tested Clients (Direct)
 

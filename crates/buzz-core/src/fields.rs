@@ -547,8 +547,7 @@ pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
         // A named first record was fenced from its start; only a project's
         // writer can be one that read the relay before the switch.
         let what_to_do = if change.file.kind == KIND_LL_PROJECT {
-            "; reload the page and save again (an agent: restart it, \
-             updating it if older than 0.31)"
+            "; reload the page and save again (an agent: restart it)"
         } else {
             ""
         };
@@ -891,7 +890,7 @@ mod tests {
             "{reason}"
         );
         assert!(
-            reason.ends_with("; reload the page and save again (an agent: restart it, updating it if older than 0.31)"),
+            reason.ends_with("; reload the page and save again (an agent: restart it)"),
             "{reason}"
         );
     }

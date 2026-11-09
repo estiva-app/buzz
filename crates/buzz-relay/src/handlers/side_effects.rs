@@ -646,7 +646,10 @@ fn refuse_company_tag(kind: u32, event: &Event) -> anyhow::Result<()> {
 /// (which would archive it when it runs out). A rename lands.
 /// Why nobody still in the company leaves the Company team or is taken off it.
 pub(crate) const COMPANY_FOLDER_HOLDS_EVERYONE: &str =
-    "the Company team holds everyone in the company: nobody still in the company leaves it or is removed from it";
+    "everyone in the company stays on the Company team";
+
+/// Why a service key is put on no team (SPEC §3.4).
+pub(crate) const SERVICE_ON_NO_TEAM: &str = "a key that only does a job is on no team";
 
 /// Why a key not in the company cannot be put on the Company team.
 pub(crate) const COMPANY_FOLDER_ONLY_THE_COMPANY: &str =
@@ -759,6 +762,17 @@ pub async fn validate_admin_event(
     if channel.company {
         refuse_unkeeping_company_folder(kind, event)?;
         refuse_leaving_the_company_folder(tenant, state, kind, event).await?;
+    }
+    // A self-join is held to the same rules as an add (SPEC §3.4): a service
+    // joins no team, and only someone in the company joins the Company team.
+    if kind == 9021 {
+        let joiner = event.pubkey.to_hex();
+        if state.db.is_service(tenant.community(), &joiner).await? {
+            return Err(anyhow::anyhow!(SERVICE_ON_NO_TEAM));
+        }
+        if channel.company && !state.db.is_in_company(tenant.community(), &joiner).await? {
+            return Err(anyhow::anyhow!(COMPANY_FOLDER_ONLY_THE_COMPANY));
+        }
     }
     if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
         return Err(anyhow::anyhow!("channel is archived"));
@@ -2955,12 +2969,16 @@ pub(crate) async fn validate_put_user(
         // The Company team holds the company and nobody else (SPEC §3.4); a
         // role change for someone in it still lands.
         // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
+        let target_hex = hex::encode(&target.pubkey);
+        let service = state.db.is_service(tenant.community(), &target_hex).await?;
         let outsider = channel.company
             && !state
                 .db
-                .is_in_company(tenant.community(), &hex::encode(&target.pubkey))
+                .is_in_company(tenant.community(), &target_hex)
                 .await?;
-        let outcome = if outsider {
+        let outcome = if service {
+            Err(SERVICE_ON_NO_TEAM.to_string())
+        } else if outsider {
             Err(COMPANY_FOLDER_ONLY_THE_COMPANY.to_string())
         } else {
             match decision {

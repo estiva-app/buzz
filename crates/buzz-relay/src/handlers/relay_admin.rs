@@ -339,6 +339,21 @@ async fn execute_relay_admin_command(
                 .tags
                 .iter()
                 .any(|tag| tag.as_slice() == ["service".to_string()]);
+            // Marking an existing member follows the grant rule: an admin may
+            // mark only a member; an admin or the owner is marked by the owner.
+            if service && sender_role != "owner" {
+                let existing = state
+                    .db
+                    .get_relay_member(tenant.community(), &target_hex)
+                    .await
+                    .map_err(|e| format!("database error: {e}"))?;
+                if existing.is_some_and(|m| m.role != "member") {
+                    return Err(
+                        "actor not authorized: only owner can mark an admin or owner a service"
+                            .to_string(),
+                    );
+                }
+            }
 
             // Note: idempotent — if target already exists at any role, this is a
             // silent no-op, except that ["service"] marks an existing member a

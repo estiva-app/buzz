@@ -73,8 +73,8 @@ pub(crate) async fn sync_company_roster(
     .bind(channel)
     .fetch_all(tx.conn())
     .await?;
-    let departed: Vec<Vec<u8>> = sqlx::query_scalar(concat!(
-        "SELECT cm.pubkey FROM channel_members cm \
+    let leaving: Vec<(Vec<u8>, bool)> = sqlx::query_as(concat!(
+        "SELECT cm.pubkey, cm.role = 'owner' FROM channel_members cm \
          WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.removed_at IS NULL AND NOT ",
         in_company!("cm.pubkey"),
         " ORDER BY cm.pubkey"
@@ -83,11 +83,31 @@ pub(crate) async fn sync_company_roster(
     .bind(channel)
     .fetch_all(tx.conn())
     .await?;
+    // The team's last owner stays, so the Company team is never left with
+    // nobody who can rename it or give its roles (project Later list): when
+    // every owner is leaving, the first of them is kept.
+    let owners: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_members WHERE community_id = $1 AND channel_id = $2 \
+         AND removed_at IS NULL AND role = 'owner'",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .fetch_one(tx.conn())
+    .await?;
+    let owners_leaving = leaving.iter().filter(|(_, owner)| *owner).count() as i64;
+    let mut keep_an_owner = owners_leaving > 0 && owners_leaving == owners;
+    let departed: Vec<Vec<u8>> = leaving
+        .into_iter()
+        .filter(|(_, owner)| !(*owner && std::mem::take(&mut keep_an_owner)))
+        .map(|(pubkey, _)| pubkey)
+        .collect();
 
     let relay = relay_keypair.public_key().to_bytes();
     let mut stored = Vec::with_capacity(newcomers.len() + departed.len());
     for pubkey in newcomers {
         let Ok(bytes) = hex::decode(&pubkey) else {
+            // Not a key a client can sign with; nothing to put on.
+            tracing::warn!(%pubkey, "workspace member is not a hex pubkey; left off the Company team");
             continue;
         };
         sqlx::query(
@@ -246,6 +266,24 @@ impl Db {
         relay_keypair: &nostr::Keys,
     ) -> Result<Vec<StoredEvent>> {
         reconcile_company_roster(&self.pool, community, relay_keypair).await
+    }
+
+    /// Whether `pubkey` (hex) is a workspace member marked a service, which is
+    /// on no team (SPEC §3.4).
+    pub async fn is_service(&self, community: CommunityId, pubkey: &str) -> Result<bool> {
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM relay_members \
+             WHERE community_id = $1 AND pubkey = $2 AND service)",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkey.to_ascii_lowercase())
+        .fetch_one(&mut *connection)
+        .await?)
     }
 
     /// Whether `pubkey` (hex) is in the company (SPEC §3.4).

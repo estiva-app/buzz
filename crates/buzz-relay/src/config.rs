@@ -325,6 +325,16 @@ pub struct Config {
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-workspace-has-one-company-folder-the-relay-marks-and-keeps.md
     pub company_folder: Option<uuid::Uuid>,
 
+    /// Estiva: workspace members to mark as services (SPEC §3.4) when the
+    /// workspace let them in before the mark: app listing keys, an operator's
+    /// key. Marked at every start, in one transaction, before the Company
+    /// team's roster is kept, so none of them is ever put on it. Marking only
+    /// adds the mark; removing a key from the list leaves it marked.
+    ///
+    /// Default: empty. Set via `BUZZ_SERVICE_KEYS=<hex>,<hex>,…`.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
+    pub service_keys: Vec<String>,
+
     /// Relay-owned KLIPY integration. Unset means GIF search is not advertised
     /// and its proxy routes return 404.
     pub klipy: Option<KlipyConfig>,
@@ -927,6 +937,21 @@ impl Config {
             ),
             _ => None,
         };
+        let service_keys = std::env::var("BUZZ_SERVICE_KEYS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|key| key.trim().to_ascii_lowercase())
+            .filter(|key| !key.is_empty())
+            .map(|key| {
+                if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Ok(key)
+                } else {
+                    Err(ConfigError::InvalidValue(format!(
+                        "BUZZ_SERVICE_KEYS: not a 64-hex pubkey: {key}"
+                    )))
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let klipy = std::env::var("BUZZ_KLIPY_API_KEY")
             .ok()
@@ -1556,6 +1581,7 @@ impl Config {
             allow_nip_oa_auth,
             files_fence,
             company_folder,
+            service_keys,
             klipy,
             media,
             media_max_concurrent_uploads,

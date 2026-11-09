@@ -206,6 +206,34 @@ pub async fn admit_relay_member(
     commit_membership_write(tx, added, inserted.is_some(), relay_keypair).await
 }
 
+/// Marks existing members as services, all in one transaction, before the
+/// Company team's roster is kept (SPEC §3.4): the operator's one-time marking
+/// of keys let in before the mark (`BUZZ_SERVICE_KEYS`). Never clears a mark.
+/// Returns how many members it marked.
+pub async fn mark_relay_services(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkeys: &[String],
+    relay_keypair: &nostr::Keys,
+) -> Result<MembershipWrite<u64>> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let marked = sqlx::query(
+        "UPDATE relay_members SET service = TRUE, updated_at = now() \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND NOT service",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkeys)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    commit_membership_write(tx, marked, marked > 0, relay_keypair).await
+}
+
 /// Commit a membership transaction, first keeping the Company team's roster
 /// and writing the NIP-43 snapshot when it `changed` `relay_members`.
 pub(crate) async fn commit_membership_write<T>(
@@ -1346,6 +1374,16 @@ impl Db {
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<bool>> {
         add_relay_member(&self.pool, community, pubkey, role, added_by, relay_keypair).await
+    }
+
+    /// Marks existing members as services in one transaction (SPEC §3.4).
+    pub async fn mark_relay_services(
+        &self,
+        community: CommunityId,
+        pubkeys: &[String],
+        relay_keypair: &nostr::Keys,
+    ) -> Result<MembershipWrite<u64>> {
+        mark_relay_services(&self.pool, community, pubkeys, relay_keypair).await
     }
 
     /// Adds a relay member, saying whether it is a service (SPEC §3.4).

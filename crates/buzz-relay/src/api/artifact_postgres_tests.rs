@@ -1508,7 +1508,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     for (event, why) in [
         (
             signed(&f.peer, 9022, vec![t(&["h", &h])], "", now),
-            "holds everyone in the company",
+            "stays on the Company team",
         ),
         (
             signed(
@@ -1518,7 +1518,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
                 "",
                 now,
             ),
-            "holds everyone in the company",
+            "stays on the Company team",
         ),
         (
             signed(
@@ -1538,7 +1538,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
                 "",
                 now,
             ),
-            "only someone in the company",
+            "only does a job is on no team",
         ),
     ] {
         let (status, body) = f.try_publish(&event).await;
@@ -1579,6 +1579,50 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
         .unwrap();
     assert!(write.snapshot.is_none() && write.company.is_empty());
     assert_eq!(roster().await, vec![hex(&f.owner)]);
+
+    // A self-join is held to the same rules: a service joins no team, and an
+    // outsider does not join the Company team.
+    for (key, why) in [
+        (&app, "only does a job is on no team"),
+        (&outsider, "only someone in the company"),
+    ] {
+        let join = signed(key, 9021, vec![t(&["h", &h])], "", now);
+        let (status, body) = f.request_as(key, "/events", json!(join)).await;
+        assert_ne!(body["accepted"], true, "{body}");
+        assert!(body.to_string().contains(why), "{status}: {body}");
+    }
+
+    // The operator's one-time marking (BUZZ_SERVICE_KEYS), in one write: a
+    // marked member comes off, but the team's last owner stays.
+    let operator = Keys::generate();
+    let write = f
+        .state
+        .db
+        .add_relay_member(f.community, &hex(&operator), "member", None, &keys)
+        .await
+        .unwrap();
+    command(&write.company[0], 9000, &hex(&operator));
+    let write = f
+        .state
+        .db
+        .mark_relay_services(f.community, &[hex(&operator), hex(&f.owner)], &keys)
+        .await
+        .unwrap();
+    assert_eq!(write.outcome, 2);
+    assert_eq!(
+        write.company.len(),
+        1,
+        "the owner is kept: {:?}",
+        write.company
+    );
+    command(&write.company[0], 9001, &hex(&operator));
+    assert_eq!(roster().await, vec![hex(&f.owner)]);
+    sqlx::query("UPDATE relay_members SET service = FALSE WHERE community_id = $1 AND pubkey = $2")
+        .bind(f.community.as_uuid())
+        .bind(hex(&f.owner))
+        .execute(&f.pool)
+        .await
+        .unwrap();
 
     // A member the operator CLI wrote with no relay running, and the startup
     // reconcile: it goes on; and the reconcile takes off whoever left.

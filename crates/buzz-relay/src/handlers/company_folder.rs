@@ -42,6 +42,39 @@ pub async fn reconcile_company_folder_roster(state: &Arc<AppState>) {
     let Ok(Some(folder)) = state.db.company_folder(tenant.community()).await else {
         return;
     };
+    // Services first, all in one write, so none of them is ever put on it.
+    if !state.config.service_keys.is_empty() {
+        match state
+            .db
+            .mark_relay_services(
+                tenant.community(),
+                &state.config.service_keys,
+                &state.relay_keypair,
+            )
+            .await
+        {
+            Ok(write) => {
+                if write.outcome > 0 {
+                    info!(
+                        marked = write.outcome,
+                        "BUZZ_SERVICE_KEYS marked as services"
+                    );
+                }
+                crate::handlers::side_effects::fan_out_nip43_membership_list(
+                    &tenant,
+                    state,
+                    write.snapshot,
+                    write.company,
+                )
+                .await;
+            }
+            Err(e) => {
+                // Keeping the roster now would put the unmarked services on it.
+                warn!(error = %e, "BUZZ_SERVICE_KEYS not marked; Company Folder roster not kept; retried at the next start");
+                return;
+            }
+        }
+    }
     match state
         .db
         .reconcile_company_roster(tenant.community(), &state.relay_keypair)

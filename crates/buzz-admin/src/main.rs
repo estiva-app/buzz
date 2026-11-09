@@ -66,6 +66,12 @@ enum Command {
         /// use RELAY_OWNER_PUBKEY config to set the relay owner.
         #[arg(long, default_value = "member")]
         role: String,
+
+        /// A key that only does a job (an app's listing key, an operator's):
+        /// it may write, and is on no team (SPEC §3.4). Given for a key
+        /// already admitted, it marks that key a service.
+        #[arg(long)]
+        service: bool,
     },
     /// Remove a pubkey from the relay membership list.
     ///
@@ -200,7 +206,11 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::StorageSnapshot { max_objects } => cmd_storage_snapshot(max_objects).await,
         Command::PartitionAudit { months_ahead } => cmd_partition_audit(months_ahead).await,
-        Command::AddMember { pubkey, role } => cmd_add_member(pubkey, role).await,
+        Command::AddMember {
+            pubkey,
+            role,
+            service,
+        } => cmd_add_member(pubkey, role, service).await,
         Command::RemoveMember { pubkey, role } => cmd_remove_member(pubkey, role).await,
         Command::RepublishMembers => cmd_republish_members().await,
         Command::ListMembers => cmd_list_members().await,
@@ -450,7 +460,7 @@ fn partition_audit_exit_code(outcome: PartitionAuditOutcome) -> i32 {
     }
 }
 
-async fn cmd_add_member(pubkey_arg: String, role: String) -> Result<i32> {
+async fn cmd_add_member(pubkey_arg: String, role: String, service: bool) -> Result<i32> {
     if let Err(msg) = validate_role(&role) {
         eprintln!("error: {msg}");
         return Ok(1);
@@ -468,7 +478,14 @@ async fn cmd_add_member(pubkey_arg: String, role: String) -> Result<i32> {
 
     let tenant = resolve_admin_tenant(&db).await?;
     let write = match db
-        .add_relay_member(tenant.community(), &pubkey_hex, &role, None, &relay_keypair)
+        .admit_relay_member(
+            tenant.community(),
+            &pubkey_hex,
+            &role,
+            service,
+            None,
+            &relay_keypair,
+        )
         .await
     {
         Ok(write) => write,
@@ -479,6 +496,9 @@ async fn cmd_add_member(pubkey_arg: String, role: String) -> Result<i32> {
     };
     if write.outcome {
         println!("added {pubkey_hex} as {role}");
+    } else if write.snapshot.is_some() {
+        // The Company team's roster republishes at the relay's next start.
+        println!("marked {pubkey_hex} a service");
     } else {
         println!("already a member: {pubkey_hex} (no change)");
     }

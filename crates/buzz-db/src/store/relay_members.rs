@@ -151,41 +151,84 @@ pub async fn add_relay_member(
     added_by: Option<&str>,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<bool>> {
+    admit_relay_member(
+        pool,
+        community,
+        pubkey,
+        role,
+        false,
+        added_by,
+        relay_keypair,
+    )
+    .await
+}
+
+/// Adds a new relay member to `community`, saying whether it is a service: a
+/// key let in only to do a job, which may write and is on no team (SPEC §3.4).
+///
+/// Returns `true` if the row was inserted, `false` if the pubkey was already a
+/// member. An existing member keeps its role; admitting it again as a service
+/// marks it one (the one-time marking of keys let in before the mark), and
+/// admitting it without the mark never clears one.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
+pub async fn admit_relay_member(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &str,
+    role: &str,
+    service: bool,
+    added_by: Option<&str>,
+    relay_keypair: &nostr::Keys,
+) -> Result<MembershipWrite<bool>> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
         observability::WriterOperation::Authorization,
     )
     .await?;
-    let result = sqlx::query(
-        "INSERT INTO relay_members (community_id, pubkey, role, added_by) \
-         VALUES ($1, $2, $3, $4) ON CONFLICT (community_id, pubkey) DO NOTHING",
+    // `xmax = 0` reads true for a row this statement inserted and false for
+    // one it updated; no row comes back when nothing changed.
+    let inserted: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO relay_members (community_id, pubkey, role, added_by, service) \
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (community_id, pubkey) DO UPDATE \
+         SET service = TRUE, updated_at = now() \
+         WHERE EXCLUDED.service AND NOT relay_members.service \
+         RETURNING (xmax = 0)",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
     .bind(role)
     .bind(added_by)
-    .execute(tx.conn())
+    .bind(service)
+    .fetch_optional(tx.conn())
     .await?;
-    let added = result.rows_affected() > 0;
-    commit_membership_write(tx, added, added, relay_keypair).await
+    let added = inserted == Some(true);
+    commit_membership_write(tx, added, inserted.is_some(), relay_keypair).await
 }
 
-/// Commit a membership transaction, first writing the NIP-43 snapshot when
-/// it `changed` `relay_members`.
+/// Commit a membership transaction, first keeping the Company team's roster
+/// and writing the NIP-43 snapshot when it `changed` `relay_members`.
 pub(crate) async fn commit_membership_write<T>(
     mut tx: crate::AdmittedTx,
     outcome: T,
     changed: bool,
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<T>> {
-    let snapshot = if changed {
-        Some(write_nip43_membership_snapshot(&mut tx, relay_keypair).await?)
+    let (snapshot, company) = if changed {
+        let company = crate::company_folder::sync_company_roster(&mut tx, relay_keypair).await?;
+        (
+            Some(write_nip43_membership_snapshot(&mut tx, relay_keypair).await?),
+            company,
+        )
     } else {
-        None
+        (None, Vec::new())
     };
     tx.commit().await?;
-    Ok(MembershipWrite { outcome, snapshot })
+    Ok(MembershipWrite {
+        outcome,
+        snapshot,
+        company,
+    })
 }
 
 /// Claims relay membership via an invite and atomically persists policy evidence.
@@ -464,6 +507,7 @@ pub async fn bootstrap_owner(
         ProvisionOwnerResult::Applied => Ok(MembershipWrite {
             outcome: (),
             snapshot: write.snapshot,
+            company: write.company,
         }),
         ProvisionOwnerResult::LifecycleConflict => Err(DbError::AccessDenied(
             "community lifecycle freezes owner rotation".to_string(),
@@ -1045,6 +1089,10 @@ pub struct MembershipWrite<T> {
     pub outcome: T,
     /// The kind:13534 list committed with the change, if anything changed.
     pub snapshot: Option<StoredEvent>,
+    /// The relay-signed kind:9000 / kind:9001 commands that kept the Company
+    /// team's roster in step with the change (SPEC §3.4), committed with it.
+    /// The relay republishes that team's kind:39002 when this is not empty.
+    pub company: Vec<StoredEvent>,
 }
 
 impl<T> MembershipWrite<T> {
@@ -1052,6 +1100,7 @@ impl<T> MembershipWrite<T> {
         Self {
             outcome,
             snapshot: None,
+            company: Vec::new(),
         }
     }
 }
@@ -1095,7 +1144,7 @@ pub(crate) async fn write_nip43_membership_snapshot(
     .await?;
 
     let rows = sqlx::query(
-        "SELECT pubkey, role FROM relay_members \
+        "SELECT pubkey, role, service FROM relay_members \
          WHERE community_id = $1 ORDER BY created_at ASC",
     )
     .bind(community_id.as_uuid())
@@ -1122,9 +1171,15 @@ pub(crate) async fn write_nip43_membership_snapshot(
     for row in &rows {
         let pubkey: String = row.try_get("pubkey")?;
         let role: String = row.try_get("role")?;
-        tags.push(
+        // A service carries a fourth element (SPEC §3.4); readers that take
+        // only the pubkey and role are unchanged.
+        let member = if row.try_get::<bool, _>("service")? {
+            Tag::parse(["member", &pubkey, &role, "service"])
+        } else {
             Tag::parse(["member", &pubkey, &role])
-                .map_err(|e| DbError::InvalidData(format!("failed to build member tag: {e}")))?,
+        };
+        tags.push(
+            member.map_err(|e| DbError::InvalidData(format!("failed to build member tag: {e}")))?,
         );
     }
     let now = Timestamp::now().as_secs();
@@ -1291,6 +1346,28 @@ impl Db {
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<bool>> {
         add_relay_member(&self.pool, community, pubkey, role, added_by, relay_keypair).await
+    }
+
+    /// Adds a relay member, saying whether it is a service (SPEC §3.4).
+    pub async fn admit_relay_member(
+        &self,
+        community: CommunityId,
+        pubkey: &str,
+        role: &str,
+        service: bool,
+        added_by: Option<&str>,
+        relay_keypair: &nostr::Keys,
+    ) -> Result<MembershipWrite<bool>> {
+        admit_relay_member(
+            &self.pool,
+            community,
+            pubkey,
+            role,
+            service,
+            added_by,
+            relay_keypair,
+        )
+        .await
     }
 
     /// Claims relay membership via an invite and atomically persists the

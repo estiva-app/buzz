@@ -854,6 +854,7 @@ pub async fn transfer_community(
                     &tenant,
                     &state,
                     write.snapshot,
+                    write.company,
                 )
                 .await;
             }

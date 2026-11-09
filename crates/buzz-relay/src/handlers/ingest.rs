@@ -3309,8 +3309,13 @@ async fn ingest_event_inner(
         {
             warn!(error = %e, "failed to publish NIP-43 member removed event");
         }
-        crate::handlers::side_effects::fan_out_nip43_membership_list(tenant, state, write.snapshot)
-            .await;
+        crate::handlers::side_effects::fan_out_nip43_membership_list(
+            tenant,
+            state,
+            write.snapshot,
+            write.company,
+        )
+        .await;
 
         info!(pubkey = %sender_hex, "relay member left via NIP-43 leave request");
         revoked.map_err(|e| {

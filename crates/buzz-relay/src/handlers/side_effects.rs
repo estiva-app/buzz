@@ -644,6 +644,43 @@ fn refuse_company_tag(kind: u32, event: &Event) -> anyhow::Result<()> {
 /// What the relay refuses on the Company Folder whoever asks (SPEC §3.4): a
 /// delete, and an edit that archives it, makes it private or gives it a TTL
 /// (which would archive it when it runs out). A rename lands.
+/// Why nobody still in the company leaves the Company team or is taken off it.
+pub(crate) const COMPANY_FOLDER_HOLDS_EVERYONE: &str =
+    "the Company team holds everyone in the company: nobody still in the company leaves it or is removed from it";
+
+/// Why a key not in the company cannot be put on the Company team.
+pub(crate) const COMPANY_FOLDER_ONLY_THE_COMPANY: &str =
+    "only someone in the company is on the Company team";
+
+/// The Company team's roster is the relay's to keep (SPEC §3.4): a leave
+/// (`kind:9022`) by anyone still in the company, and a removal (`kind:9001`)
+/// of anyone still in it, are refused. Someone who left the company is taken
+/// off by the relay itself.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/everyone-in-the-company-is-on-the-company-teams-list-and-the-relay-keeps-it.md
+async fn refuse_leaving_the_company_folder(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    kind: u32,
+    event: &Event,
+) -> anyhow::Result<()> {
+    let people: Vec<String> = match kind {
+        9022 => vec![event.pubkey.to_hex()],
+        9001 => event
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "p")
+            .filter_map(|t| t.content().map(str::to_ascii_lowercase))
+            .collect(),
+        _ => return Ok(()),
+    };
+    for person in people {
+        if state.db.is_in_company(tenant.community(), &person).await? {
+            return Err(anyhow::anyhow!(COMPANY_FOLDER_HOLDS_EVERYONE));
+        }
+    }
+    Ok(())
+}
+
 fn refuse_unkeeping_company_folder(kind: u32, event: &Event) -> anyhow::Result<()> {
     let unkeeps = match kind {
         9008 => true,
@@ -721,6 +758,7 @@ pub async fn validate_admin_event(
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if channel.company {
         refuse_unkeeping_company_folder(kind, event)?;
+        refuse_leaving_the_company_folder(tenant, state, kind, event).await?;
     }
     if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
         return Err(anyhow::anyhow!("channel is archived"));
@@ -2914,18 +2952,32 @@ pub(crate) async fn validate_put_user(
             &target.pubkey,
             &actor_bytes,
         );
-        let outcome = match decision {
-            Err(denied) => Err(denied.to_string()),
-            // Self-add: always allowed regardless of policy.
-            Ok((PutUserDecision::Allow, role)) => Ok(role),
-            Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
-                Some((policy, owner)) => {
-                    channel_authz::decide_channel_add_policy(policy, owner.as_deref(), &actor_bytes)
-                        .map(|()| role)
-                        .map_err(|denied| denied.to_string())
-                }
-                None => Ok(role),
-            },
+        // The Company team holds the company and nobody else (SPEC §3.4); a
+        // role change for someone in it still lands.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
+        let outsider = channel.company
+            && !state
+                .db
+                .is_in_company(tenant.community(), &hex::encode(&target.pubkey))
+                .await?;
+        let outcome = if outsider {
+            Err(COMPANY_FOLDER_ONLY_THE_COMPANY.to_string())
+        } else {
+            match decision {
+                Err(denied) => Err(denied.to_string()),
+                // Self-add: always allowed regardless of policy.
+                Ok((PutUserDecision::Allow, role)) => Ok(role),
+                Ok((PutUserDecision::CheckAddPolicy, role)) => match policies.get(&target.pubkey) {
+                    Some((policy, owner)) => channel_authz::decide_channel_add_policy(
+                        policy,
+                        owner.as_deref(),
+                        &actor_bytes,
+                    )
+                    .map(|()| role)
+                    .map_err(|denied| denied.to_string()),
+                    None => Ok(role),
+                },
+            }
         };
         let refusal = match outcome {
             Ok(role) => {
@@ -4954,7 +5006,9 @@ pub async fn fan_out_nip43_membership_list(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     snapshot: Option<buzz_core::StoredEvent>,
+    company: Vec<buzz_core::StoredEvent>,
 ) {
+    fan_out_company_roster(tenant, state, company).await;
     let Some(stored) = snapshot else {
         return;
     };
@@ -4968,6 +5022,49 @@ pub async fn fan_out_nip43_membership_list(
         None,
     )
     .await;
+}
+
+/// Deliver the relay's own commits to the Company team's roster (SPEC §3.4):
+/// each stored `kind:9000` / `kind:9001` goes to live subscribers, the cached
+/// membership of each person it names is dropped, and the team's `kind:39002`
+/// is republished once. A failed republish is logged; the next roster change
+/// or the startup reconcile republishes it.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/everyone-in-the-company-is-on-the-company-teams-list-and-the-relay-keeps-it.md
+pub async fn fan_out_company_roster(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    company: Vec<buzz_core::StoredEvent>,
+) {
+    let mut channel = None;
+    let relay_pubkey_hex = state.relay_keypair.public_key().to_hex();
+    for stored in &company {
+        let Some(team) = stored.channel_id else {
+            continue;
+        };
+        channel = Some(team);
+        for tag in stored.event.tags.iter() {
+            let parts = tag.as_slice();
+            if parts.first().map(String::as_str) == Some("p") {
+                if let Some(Ok(pubkey)) = parts.get(1).map(hex::decode) {
+                    state.invalidate_membership(tenant, team, &pubkey);
+                }
+            }
+        }
+        dispatch_persistent_event(
+            tenant,
+            state,
+            stored,
+            stored.event.kind.as_u16() as u32,
+            &relay_pubkey_hex,
+            None,
+        )
+        .await;
+    }
+    if let Some(team) = channel {
+        if let Err(error) = emit_group_discovery_events(tenant, state, team).await {
+            tracing::warn!(channel = %team, %error, "company folder roster republish failed");
+        }
+    }
 }
 
 /// Shared helper: publish a NIP-43 membership delta event (kind 8000 or 8001).

@@ -10,6 +10,7 @@ of upstream `block/buzz`:
 | 1003 | `1003_project_name_fts.sql` | A project is searchable by its root `name` as well as `title` |
 | 1004 | `1004_company_folder.sql` | `channels.company`: the workspace's Company Folder, one per community (SPEC §3.4) |
 | 1005 | `1005_file_search.sql` | `file_search`: the words of each project's current fields, for search (SPEC §6.13) |
+| 1006 | `1006_relay_member_service.sql` | `relay_members.service`: a key let in only to do a job, on no team (SPEC §3.4) |
 
 ## Why 1001 and 1002
 
@@ -50,7 +51,7 @@ database dump taken before it.
 
 ## Next fork migration
 
-Number it 1006. Never edit an applied one, even its comments: sqlx checksums the file,
+Number it 1007. Never edit an applied one, even its comments: sqlx checksums the file,
 and an image whose 1002 differs from the recorded one refuses to start. Keep `schema/tables/public/*.sql`,
 `scripts/maintenance/nip_rs_search_allowlist.sql` (for search changes) and the
 migration test in `crates/buzz-db/src/runtime/migration.rs` in step, as

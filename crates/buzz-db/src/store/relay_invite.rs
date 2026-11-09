@@ -409,7 +409,9 @@ pub async fn claim_relay_invite(
         .execute(tx.conn())
         .await?;
 
-    // 11. Write the membership list and commit.
+    // 11. Put the newcomer on the Company team (SPEC §3.4), write the
+    // membership list and commit.
+    let company = crate::company_folder::sync_company_roster(&mut tx, relay_keypair).await?;
     let snapshot = write_nip43_membership_snapshot(&mut tx, relay_keypair).await?;
     tx.commit().await?;
 
@@ -429,6 +431,7 @@ pub async fn claim_relay_invite(
             uses_remaining: new_uses_remaining,
         },
         snapshot: Some(snapshot),
+        company,
     })
 }
 

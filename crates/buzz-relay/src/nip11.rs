@@ -38,7 +38,7 @@ pub struct RelayInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_v1: Option<BuzzV1Descriptor>,
     /// NIP-AR artifact query transport and enforced resource limits, plus
-    /// Estiva's `omit` list option. The files fence is never advertised.
+    /// Estiva's `omit` list option.
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub artifacts: serde_json::Value,
     /// Estiva: the types the list read (`"fields": "newest"`) finds by their
@@ -49,6 +49,11 @@ pub struct RelayInfo {
     /// a file with its current text (SPEC §6.13), whether or not any type is
     /// kept in order.
     pub file_list: serde_json::Value,
+    /// Estiva: the switch (SPEC §6.13) — the types every change to which
+    /// names the change it follows, on every Folder. Present only with
+    /// `BUZZ_FILES_FENCE=all`, from the list the fence enforces.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<serde_json::Value>,
     /// Relay operator's public key (hex), if published.
     pub pubkey: Option<String>,
     /// Contact address for the relay operator.
@@ -318,6 +323,7 @@ impl RelayInfo {
             },
             file_search: None,
             file_list: crate::api::bridge::file_list_descriptor(),
+            files: None,
             pubkey: None,
             contact: None,
             supported_nips,
@@ -418,6 +424,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
     {
         info.file_search = Some(crate::api::bridge::file_search_descriptor());
     }
+    info.files = buzz_core::fields::files_descriptor(&state.config.files_fence);
     if let Ok(tenant) = crate::tenant::bind_community(&state.db, raw_host).await {
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_CHANNELS, MAX_INTENTS};
@@ -580,7 +587,8 @@ mod tests {
         };
         assert!(doc(&state).await.get("file_search").is_none());
         // The list read is advertised on its own key from the start, apart
-        // from `files`, the switch, which this relay does not advertise.
+        // from `files`, the switch, which a relay with the fence off does
+        // not advertise.
         assert_eq!(
             doc(&state).await["file_list"],
             serde_json::json!({"newest": true, "text": true})
@@ -674,10 +682,39 @@ mod tests {
         assert_eq!(artifacts["omit"], serde_json::json!(["content"]));
         assert_eq!(artifacts["moves"], false);
         assert!(artifacts.get("refuses_old_projects").is_none(), "{json}");
-        assert!(
-            json.get("files").is_none(),
-            "the files fence is never advertised: {json}"
+    }
+
+    /// Estiva: the switch is advertised exactly when every Folder is fenced
+    /// (SPEC §6.13), never for a fence on chosen Folders: an app that read
+    /// `files` switches on every Folder, and its writes elsewhere would carry
+    /// a `prev` the relay does not check while it reads every change anyway.
+    #[tokio::test]
+    async fn files_is_advertised_only_when_every_folder_is_fenced() {
+        use buzz_core::fields::FilesFence;
+        let base =
+            crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
+        let mut docs = Vec::new();
+        for fence in [
+            FilesFence::Off,
+            FilesFence::parse("a78e60b1-0000-4000-8000-000000000000"),
+            FilesFence::All,
+        ] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.files_fence = fence;
+            state.config = std::sync::Arc::new(config);
+            docs.push(
+                serde_json::to_value(super::nip11_document(&state, "relay.example").await)
+                    .unwrap(),
+            );
+        }
+        assert!(docs[0].get("files").is_none(), "{}", docs[0]);
+        assert!(docs[1].get("files").is_none(), "{}", docs[1]);
+        assert_eq!(
+            docs[2]["files"],
+            serde_json::json!({"requires_prev": ["osnova.project"]})
         );
+        assert_eq!(docs[2]["file_list"], docs[0]["file_list"]);
     }
 
     #[test]

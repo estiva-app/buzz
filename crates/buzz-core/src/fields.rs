@@ -21,10 +21,28 @@ pub const FILE_KINDS: [u32; 5] = [
     KIND_NAMED_FILE,
 ];
 
+/// The base types every change to which, but a `member:<P>`, names the change
+/// it follows once every Folder is fenced, by NIP-11 name (§6.13): what
+/// `files.requires_prev` advertises and what [`fence_refusal`] enforces, from
+/// this one list so the two never disagree.
+pub const IN_ORDER_TYPES: [(u32, &str); 1] = [(KIND_LL_PROJECT, "osnova.project")];
+
 /// The kinds every change to which, but a `member:<P>`, names the change it
-/// follows once fenced (§6.2): a project, and a named first record.
+/// follows once fenced (§6.2): the [`IN_ORDER_TYPES`], and a named first
+/// record, which has no older changes to keep readable.
 fn requires_prev(kind: u32) -> bool {
-    kind == KIND_LL_PROJECT || kind == KIND_NAMED_FILE
+    kind == KIND_NAMED_FILE || IN_ORDER_TYPES.iter().any(|(k, _)| *k == kind)
+}
+
+/// What a relay with every Folder fenced says under NIP-11 `files` (§6.13):
+/// the types it keeps in order. `None` unless the fence is `all`: a fence on
+/// chosen Folders is for testing, and an app that read `files` would switch
+/// on every Folder.
+pub fn files_descriptor(fence: &FilesFence) -> Option<serde_json::Value> {
+    (*fence == FilesFence::All).then(|| {
+        let types: Vec<&str> = IN_ORDER_TYPES.iter().map(|(_, name)| *name).collect();
+        serde_json::json!({ "requires_prev": types })
+    })
 }
 
 /// The types that keep their own first-record kinds (§6.1); a `30852` never
@@ -450,8 +468,9 @@ pub fn listed_change_ids<'a>(
     ids
 }
 
-/// `BUZZ_FILES_FENCE`: SPEC §6.13's switch set, for testing on chosen Folders
-/// before a relay advertises `files`. Never advertised.
+/// `BUZZ_FILES_FENCE`: SPEC §6.13's switch set. `all` is the switch, and is
+/// advertised as NIP-11 `files` ([`files_descriptor`]); chosen Folders are for
+/// testing before it, and never advertised.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FilesFence {
     /// No Folder is fenced (the default).
@@ -525,8 +544,16 @@ pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
             .iter()
             .any(|f| f.prev.is_none() && !is_member_field(&f.name))
     {
+        // A named first record was fenced from its start; only a project's
+        // writer can be one that read the relay before the switch.
+        let what_to_do = if change.file.kind == KIND_LL_PROJECT {
+            "; reload the page and save again (an agent: restart it, \
+             updating it if older than 0.31)"
+        } else {
+            ""
+        };
         return Some(invalid(&format!(
-            "a {noun} change names the change it follows in prev"
+            "a {noun} change names the change it follows in prev{what_to_do}"
         )));
     }
     None
@@ -819,6 +846,54 @@ mod tests {
         assert!(fence_refusal(&elsewhere, Some(&r))
             .unwrap()
             .contains("its file's team"));
+    }
+
+    /// What NIP-11 `files.requires_prev` advertises is what the fence refuses
+    /// without `prev`, type by type (§6.13): an advertised type whose change
+    /// with no `prev` were taken would leave an app switched on a relay that
+    /// does not keep it in order, and a refused type not advertised would
+    /// refuse every write of an app that never switched for it.
+    #[test]
+    fn the_switch_advertises_exactly_the_types_it_refuses_without_prev() {
+        let advertised = files_descriptor(&FilesFence::All).unwrap();
+        let advertised: Vec<&str> = advertised["requires_prev"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let base = [
+            (KIND_LL_PROJECT, "osnova.project"),
+            (KIND_LL_ISSUE, "osnova.issue"),
+            (KIND_DOCUMENT, "osnova.document"),
+            (KIND_FILE, "osnova.topic"),
+        ];
+        assert_eq!(base.map(|(_, name)| name), BASE_TYPES);
+        let r = root();
+        for (kind, name) in base {
+            let mut change = one(2, 200, "title", None);
+            change.file.kind = kind;
+            let refused = fence_refusal(&change, Some(&r))
+                .is_some_and(|reason| reason.contains("names the change it follows in prev"));
+            assert_eq!(refused, advertised.contains(&name), "{name}");
+        }
+        assert_eq!(files_descriptor(&FilesFence::Off), None);
+        assert_eq!(files_descriptor(&FilesFence::parse(FOLDER)), None);
+    }
+
+    /// A project change refused for no `prev` says what to do: the writer read
+    /// the relay before the switch (§6.13). Apps match the words before `;`.
+    #[test]
+    fn a_project_change_with_no_prev_is_told_to_reload_or_update() {
+        let reason = fence_refusal(&one(2, 200, "title", None), Some(&root())).unwrap();
+        assert!(
+            reason.starts_with("invalid: a project change names the change it follows in prev; "),
+            "{reason}"
+        );
+        assert!(
+            reason.ends_with("; reload the page and save again (an agent: restart it, updating it if older than 0.31)"),
+            "{reason}"
+        );
     }
 
     /// A named first record is fenced with the fence off (§6.1): a change to it

@@ -309,7 +309,8 @@ pub struct Config {
     /// Estiva: the Folders whose files follow SPEC §6.13's switch set before
     /// the relay advertises `files`: a first record written once, a change
     /// filed in its file's Folder, a project change naming its `prev`, and no
-    /// `kind:5` on a project. For testing on chosen Folders; never advertised.
+    /// `kind:5` on a project. `all` is the switch, advertised as NIP-11
+    /// `files`; chosen Folders are for testing first, and never advertised.
     ///
     /// Default: off. Set via `BUZZ_FILES_FENCE=off|all|<folder id>,…`.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md

@@ -547,8 +547,8 @@ pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
         // A named first record was fenced from its start; only a project's
         // writer can be one that read the relay before the switch.
         let what_to_do = if change.file.kind == KIND_LL_PROJECT {
-            "; this app read the relay before it kept projects in order: \
-             reload it, or update estiva-agent, and save again"
+            "; reload the page and save again (an agent: restart it, \
+             updating it if older than 0.31)"
         } else {
             ""
         };
@@ -890,7 +890,10 @@ mod tests {
             reason.starts_with("invalid: a project change names the change it follows in prev; "),
             "{reason}"
         );
-        assert!(reason.contains("reload it, or update estiva-agent"), "{reason}");
+        assert!(
+            reason.ends_with("; reload the page and save again (an agent: restart it, updating it if older than 0.31)"),
+            "{reason}"
+        );
     }
 
     /// A named first record is fenced with the fence off (§6.1): a change to it

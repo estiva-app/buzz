@@ -21,6 +21,7 @@ use buzz_auth::Scope;
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
+use crate::subscription::{ReaderScope, SubscriptionScope};
 
 const MAX_SUBSCRIPTIONS: usize = 1024;
 
@@ -384,14 +385,23 @@ pub async fn handle_req(
         }
     };
 
-    let Some(owner) = claim_live_subscription(
-        &sub_id,
-        &filters,
-        authorized_requested_channels.as_deref(),
-        &conn,
-        &state,
-    )
-    .await
+    // A request naming its channels routes by them. A channel-less request
+    // keeps the read scope its stored read used, so a live channel event is
+    // checked against that same scope at delivery.
+    let live_scope = match authorized_requested_channels {
+        Some(ids) => SubscriptionScope::Channels(ids),
+        None => SubscriptionScope::Global(Arc::new(ReaderScope {
+            token_channel_ids: token_channel_ids.clone(),
+            named_only_per_filter: filters
+                .iter()
+                .map(|filter| {
+                    super::system_channels::filter_channel_scope(filter, &[], &named_only)
+                        .into_owned()
+                })
+                .collect(),
+        })),
+    };
+    let Some(owner) = claim_live_subscription(&sub_id, &filters, live_scope, &conn, &state).await
     else {
         return;
     };
@@ -1554,7 +1564,7 @@ async fn handle_huddle_liveness_req(
 async fn claim_live_subscription(
     sub_id: &str,
     filters: &[Filter],
-    channel_ids: Option<&[uuid::Uuid]>,
+    scope: SubscriptionScope,
     conn: &ConnectionState,
     state: &AppState,
 ) -> Option<u64> {
@@ -1565,37 +1575,26 @@ async fn claim_live_subscription(
     let owner = super::close::next_owner();
     subs.insert(sub_id.to_string(), owner);
     let community = conn.tenant.community();
-    let replaced = match channel_ids {
-        Some(ids) => state.sub_registry.register_channels_scoped(
-            community,
-            conn.conn_id,
-            sub_id.to_string(),
-            filters.to_vec(),
-            ids.to_vec(),
-        ),
-        None => state.sub_registry.register_scoped(
-            community,
-            conn.conn_id,
-            sub_id.to_string(),
-            filters.to_vec(),
-            None,
-        ),
-    };
-    match channel_ids {
-        Some(ids) => {
-            for &channel_id in ids {
-                state
-                    .pubsub
-                    .retain_topic(&conn.tenant, EventTopic::Channel(channel_id))
-                    .await;
-            }
+    let replaced = state.sub_registry.register_with_scope(
+        community,
+        conn.conn_id,
+        sub_id.to_string(),
+        filters.to_vec(),
+        scope.clone(),
+    );
+    if scope.is_global() {
+        // Channel-less requests hear every channel the reader may read, so
+        // events published on another relay's exact-channel topics must reach
+        // this one too (see `close::release_scope_topics`).
+        for topic in [EventTopic::Global, EventTopic::AnyChannel] {
+            state.pubsub.retain_topic(&conn.tenant, topic).await;
         }
-        None => {
-            state
-                .pubsub
-                .retain_topic(&conn.tenant, EventTopic::Global)
-                .await;
-        }
+    }
+    for &channel_id in scope.channel_ids() {
+        state
+            .pubsub
+            .retain_topic(&conn.tenant, EventTopic::Channel(channel_id))
+            .await;
     }
     if let Some(replaced) = replaced {
         super::close::release_scope_topics(state, &conn.tenant, &replaced.scope).await;
@@ -1981,6 +1980,10 @@ mod tests {
         vec![Filter::new().kind(nostr::Kind::TextNote)]
     }
 
+    fn ch(ids: &[uuid::Uuid]) -> SubscriptionScope {
+        SubscriptionScope::Channels(ids.to_vec())
+    }
+
     fn registered(state: &AppState, conn: &ConnectionState, sub_id: &str) -> bool {
         state
             .sub_registry
@@ -2006,7 +2009,7 @@ mod tests {
         let channel = uuid::Uuid::new_v4();
         let topic = EventTopic::Channel(channel);
         let owner =
-            claim_live_subscription("thread", &text_filters(), Some(&[channel]), &conn, &state)
+            claim_live_subscription("thread", &text_filters(), ch(&[channel]), &conn, &state)
                 .await
                 .expect("claim");
         assert_eq!(state.pubsub.topic_refcount(&conn.tenant, topic).await, 1);
@@ -2129,14 +2132,12 @@ mod tests {
             EventTopic::Channel(old_channel),
             EventTopic::Channel(new_channel),
         );
-        let old =
-            claim_live_subscription("x", &text_filters(), Some(&[old_channel]), &conn, &state)
-                .await
-                .expect("claim");
-        let new =
-            claim_live_subscription("x", &text_filters(), Some(&[new_channel]), &conn, &state)
-                .await
-                .expect("claim");
+        let old = claim_live_subscription("x", &text_filters(), ch(&[old_channel]), &conn, &state)
+            .await
+            .expect("claim");
+        let new = claim_live_subscription("x", &text_filters(), ch(&[new_channel]), &conn, &state)
+            .await
+            .expect("claim");
         assert_eq!(
             state.pubsub.topic_refcount(&conn.tenant, old_topic).await,
             0
@@ -2168,7 +2169,7 @@ mod tests {
         let (conn, mut send_rx) = lifecycle_conn();
         let channel = uuid::Uuid::new_v4();
         let topic = EventTopic::Channel(channel);
-        claim_live_subscription("x", &text_filters(), Some(&[channel]), &conn, &state)
+        claim_live_subscription("x", &text_filters(), ch(&[channel]), &conn, &state)
             .await
             .expect("claim");
 
@@ -2181,7 +2182,7 @@ mod tests {
         );
         assert_eq!(state.pubsub.topic_refcount(&conn.tenant, topic).await, 0);
 
-        let live = claim_live_subscription("x", &text_filters(), Some(&[channel]), &conn, &state)
+        let live = claim_live_subscription("x", &text_filters(), ch(&[channel]), &conn, &state)
             .await
             .expect("claim");
         close_timed_out_subscription("x", search, &conn, &state).await;
@@ -2201,7 +2202,7 @@ mod tests {
         let conn = Arc::new(conn);
         let channel = uuid::Uuid::new_v4();
         let topic = EventTopic::Channel(channel);
-        let stale = claim_live_subscription("x", &text_filters(), Some(&[channel]), &conn, &state)
+        let stale = claim_live_subscription("x", &text_filters(), ch(&[channel]), &conn, &state)
             .await
             .expect("claim");
 
@@ -2209,7 +2210,7 @@ mod tests {
             let (conn, state) = (Arc::clone(&conn), Arc::clone(&state));
             tokio::spawn(async move {
                 if i % 2 == 0 {
-                    claim_live_subscription("x", &text_filters(), Some(&[channel]), &conn, &state)
+                    claim_live_subscription("x", &text_filters(), ch(&[channel]), &conn, &state)
                         .await
                         .expect("claim");
                 } else {
@@ -2262,7 +2263,7 @@ mod tests {
         let (conn, mut send_rx) = lifecycle_conn();
         let conn = Arc::new(conn);
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        let old = claim_live_subscription("x", &text_filters(), Some(&[a]), &conn, &state)
+        let old = claim_live_subscription("x", &text_filters(), ch(&[a]), &conn, &state)
             .await
             .expect("claim");
 
@@ -2276,7 +2277,7 @@ mod tests {
         let mut replacement = Box::pin(claim_live_subscription(
             "x",
             &filters,
-            Some(&b_scope),
+            ch(&b_scope),
             &conn,
             &state,
         ));
@@ -2326,7 +2327,7 @@ mod tests {
             crate::state::CommunityConnectionControl::new(conn.cancel.clone()),
         );
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-        claim_live_subscription("x", &text_filters(), Some(&[a]), &conn, &state)
+        claim_live_subscription("x", &text_filters(), ch(&[a]), &conn, &state)
             .await
             .expect("claim");
 
@@ -2344,7 +2345,7 @@ mod tests {
         let mut replacement = Box::pin(claim_live_subscription(
             "x",
             &filters,
-            Some(&b_scope),
+            ch(&b_scope),
             &conn,
             &state,
         ));
@@ -2381,14 +2382,14 @@ mod tests {
         let (conn, mut send_rx) = lifecycle_conn();
         let channel = uuid::Uuid::new_v4();
         let topic = EventTopic::Channel(channel);
-        claim_live_subscription("live", &text_filters(), Some(&[channel]), &conn, &state)
+        claim_live_subscription("live", &text_filters(), ch(&[channel]), &conn, &state)
             .await
             .expect("claim");
 
         conn.cancel.cancel();
         super::super::close::release_connection_subscriptions(&conn, &state).await;
         let late_live =
-            claim_live_subscription("late", &text_filters(), Some(&[channel]), &conn, &state).await;
+            claim_live_subscription("late", &text_filters(), ch(&[channel]), &conn, &state).await;
         let late_search = claim_search_subscription("search", &conn, &state).await;
 
         assert_eq!((late_live, late_search), (None, None));
@@ -2440,9 +2441,15 @@ mod tests {
         });
 
         // Claim, then fill the send buffer so the next `send` returns false.
-        let owner = claim_live_subscription("x", &text_filters(), None, &conn, &state)
-            .await
-            .expect("claim");
+        let owner = claim_live_subscription(
+            "x",
+            &text_filters(),
+            SubscriptionScope::global(),
+            &conn,
+            &state,
+        )
+        .await
+        .expect("claim");
         // Occupy the one slot so try_send returns Full on the CLOSED.
         send_rx.try_recv().ok(); // drain any prior messages
         let _ = conn.send_tx.try_send(axum::extract::ws::Message::Text(
@@ -2515,7 +2522,7 @@ mod tests {
         );
 
         let channel = uuid::Uuid::new_v4();
-        claim_live_subscription("x", &text_filters(), Some(&[channel]), &conn, &state)
+        claim_live_subscription("x", &text_filters(), ch(&[channel]), &conn, &state)
             .await
             .expect("claim");
 

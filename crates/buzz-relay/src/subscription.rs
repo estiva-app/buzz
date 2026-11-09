@@ -1,6 +1,7 @@
 //! Subscription registry with active WebSocket indexes for targeted fan-out.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use dashmap::DashMap;
 use nostr::{Alphabet, Filter, Kind, SingleLetterTag};
@@ -18,32 +19,101 @@ pub type SubEntry = (Vec<Filter>, CommunityId, SubscriptionScope);
 /// Server-resolved live-routing scope for a subscription.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionScope {
-    /// Community-global events only.
-    Global,
+    /// A request that names no channel: community-global events, and events
+    /// from any channel the reader may read. Channel events are matched here
+    /// and checked against the reader's scope at delivery
+    /// (`filter_fanout_by_access`), as a stored read of the same request is.
+    Global(Arc<ReaderScope>),
     /// Events from any of these authorized channels.
     Channels(Vec<Uuid>),
 }
 
+/// The read scope a channel-less request was granted at REQ time, kept so a
+/// live channel event can be checked against the same scope its stored read
+/// used. The reader's own channels are not kept: delivery reads them fresh
+/// from the accessible-channels cache, so a removal takes effect at once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReaderScope {
+    /// The channels a scoped sign-in limits the reader to; `None` when the
+    /// sign-in is not channel-scoped.
+    pub token_channel_ids: Option<Vec<Uuid>>,
+    /// Per filter, in filter order, the named-only channels (outside the
+    /// reader's implicit channel set) that filter adds by naming them.
+    pub named_only_per_filter: Vec<Vec<Uuid>>,
+}
+
+impl ReaderScope {
+    /// Whether a scoped sign-in admits `channel_id`.
+    pub fn token_allows(&self, channel_id: Uuid) -> bool {
+        self.token_channel_ids
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&channel_id))
+    }
+}
+
+/// How delivery must check one matched subscription for a channel event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveReader {
+    /// The request named its channels; they were authorized at REQ time and
+    /// are evicted on revocation.
+    NamedChannels,
+    /// A channel-less request: deliver only when the channel is in the
+    /// reader's scope.
+    ChannelLess {
+        /// The scope the request was granted.
+        scope: Arc<ReaderScope>,
+        /// Whether a filter that matches the event names this channel as one
+        /// of its named-only additions.
+        names_channel: bool,
+    },
+}
+
+/// Which subscriptions a fan-out may reach for a channel event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanOutAudience {
+    /// Every matching subscription.
+    All,
+    /// Only subscriptions that named their channels.
+    NamedChannels,
+    /// Only channel-less subscriptions.
+    ChannelLess,
+}
+
 impl SubscriptionScope {
+    /// A channel-less scope with no sign-in limit and no named-only channels.
+    pub fn global() -> Self {
+        Self::Global(Arc::default())
+    }
+
     fn matches_channel(&self, channel_id: Option<Uuid>) -> bool {
         match (self, channel_id) {
-            (Self::Global, None) => true,
+            (Self::Global(_), _) => true,
             (Self::Channels(channels), Some(channel_id)) => channels.contains(&channel_id),
-            _ => false,
+            (Self::Channels(_), None) => false,
+        }
+    }
+
+    fn reaches(&self, audience: FanOutAudience) -> bool {
+        match audience {
+            FanOutAudience::All => true,
+            FanOutAudience::NamedChannels => !self.is_global(),
+            FanOutAudience::ChannelLess => self.is_global(),
         }
     }
 
     /// Return the channels retained by this routing scope.
     pub fn channel_ids(&self) -> &[Uuid] {
         match self {
-            Self::Global => &[],
+            Self::Global(_) => &[],
             Self::Channels(channels) => channels,
         }
     }
 
-    /// Whether this routing scope retains the community-global topic.
+    /// Whether this routing scope retains the community-global topic (and,
+    /// since a channel-less request hears every readable channel, the
+    /// any-channel topic).
     pub fn is_global(&self) -> bool {
-        matches!(self, Self::Global)
+        matches!(self, Self::Global(_))
     }
 }
 
@@ -117,7 +187,7 @@ impl SubscriptionRegistry {
     ) -> Option<RemovedSubscription> {
         let scope = channel_id
             .map(|channel_id| SubscriptionScope::Channels(vec![channel_id]))
-            .unwrap_or(SubscriptionScope::Global);
+            .unwrap_or_else(SubscriptionScope::global);
         self.register_with_scope(community_id, conn_id, sub_id, filters, scope)
     }
 
@@ -139,7 +209,9 @@ impl SubscriptionRegistry {
         )
     }
 
-    fn register_with_scope(
+    /// Register a subscription under an already-resolved routing scope,
+    /// replacing any same-ID entry.
+    pub fn register_with_scope(
         &self,
         community_id: CommunityId,
         conn_id: ConnId,
@@ -381,119 +453,168 @@ impl SubscriptionRegistry {
         community_id: CommunityId,
         event: &StoredEvent,
     ) -> Vec<(ConnId, SubId)> {
+        self.fan_out_to(community_id, event, FanOutAudience::All)
+    }
+
+    /// [`Self::fan_out_scoped`], limited to one audience for a channel event.
+    /// Community-global events ignore the audience: only channel-less
+    /// subscriptions can match them.
+    pub fn fan_out_to(
+        &self,
+        community_id: CommunityId,
+        event: &StoredEvent,
+        audience: FanOutAudience,
+    ) -> Vec<(ConnId, SubId)> {
         let mut results = Vec::new();
         let mut seen = HashSet::new();
+        let mut matcher = Matcher {
+            registry: self,
+            community_id,
+            event,
+            audience,
+            results: &mut results,
+            seen: &mut seen,
+        };
 
         if let Some(channel_id) = event.channel_id {
-            let key = IndexKey {
-                channel_id,
-                kind: event.event.kind,
-            };
-            if let Some(candidates) = self
-                .channel_kind_index
-                .get(&(community_id, key))
-                .map(|entry| entry.value().clone())
-            {
-                for (conn_id, sub_id) in candidates {
-                    self.push_match(
-                        conn_id,
-                        &sub_id,
-                        community_id,
-                        event,
-                        &mut results,
-                        &mut seen,
-                    );
-                }
+            if audience != FanOutAudience::ChannelLess {
+                matcher.channel_indexes(channel_id);
             }
-            // Also check wildcard (channel-only, kindless) index.
-            if let Some(wildcards) = self
-                .channel_wildcard_index
-                .get(&(community_id, channel_id))
-                .map(|entry| entry.value().clone())
-            {
-                for (conn_id, sub_id) in wildcards {
-                    self.push_match(
-                        conn_id,
-                        &sub_id,
-                        community_id,
-                        event,
-                        &mut results,
-                        &mut seen,
-                    );
-                }
+            // A channel-less request hears what asking again would return:
+            // channel events it may read reach it too, checked against the
+            // reader's scope at delivery.
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-request-kept-open-hears-what-asking-again-would-return.md
+            if audience != FanOutAudience::NamedChannels {
+                matcher.global_indexes();
             }
         } else {
-            // Global event (channel_id = None) — use global indexes for sub-linear fan-out.
-            // Channel-scoped subscriptions are never in these indexes, preserving the
-            // scoping invariant without an explicit skip check.
-            for p in event_p_tag_values(event) {
-                let key = GlobalPKindIndexKey {
-                    community_id,
-                    kind: event.event.kind,
-                    p,
-                };
-                if let Some(candidates) = self
-                    .global_p_kind_index
-                    .get(&key)
-                    .map(|entry| entry.value().clone())
-                {
-                    for (conn_id, sub_id) in candidates {
-                        self.push_match(
-                            conn_id,
-                            &sub_id,
-                            community_id,
-                            event,
-                            &mut results,
-                            &mut seen,
-                        );
-                    }
-                }
-            }
-            if let Some(candidates) = self
-                .global_kind_index
-                .get(&(community_id, event.event.kind))
-                .map(|entry| entry.value().clone())
-            {
-                for (conn_id, sub_id) in candidates {
-                    self.push_match(
-                        conn_id,
-                        &sub_id,
-                        community_id,
-                        event,
-                        &mut results,
-                        &mut seen,
-                    );
-                }
-            }
-            // Also check global wildcard (kindless global subs).
-            if let Some(wildcards) = self
-                .global_wildcard_index
-                .get(&community_id)
-                .map(|entry| entry.value().clone())
-            {
-                for (conn_id, sub_id) in wildcards {
-                    self.push_match(
-                        conn_id,
-                        &sub_id,
-                        community_id,
-                        event,
-                        &mut results,
-                        &mut seen,
-                    );
-                }
-            }
+            matcher.audience = FanOutAudience::All;
+            matcher.global_indexes();
         }
 
-        // NOTE: The scoping invariant is symmetric:
-        // - Global subscriptions (channel_id = None) do NOT receive channel-scoped events.
-        // - Channel-scoped subscriptions do NOT receive global events.
-        // This prevents both directions of information leakage: channel content
-        // leaking to global subscribers, and global infrastructure events (like
-        // membership notifications) leaking to channel subscribers.
+        // NOTE: Channel-scoped subscriptions never receive community-global
+        // events, so global infrastructure events (like membership
+        // notifications) cannot leak to them. Channel-less subscriptions do
+        // receive channel events; `filter_fanout_by_access` delivers one only
+        // when its channel is in the reader's scope.
 
         results
     }
 
+    /// Return the delivery check for one matched subscription on a channel
+    /// event, or `None` when the subscription is gone (deliver nothing).
+    pub fn live_reader(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        event: &StoredEvent,
+    ) -> Option<LiveReader> {
+        let conn_subs = self.subs.get(&conn_id)?;
+        let (filters, _, scope) = conn_subs.get(sub_id)?;
+        let reader = match scope {
+            SubscriptionScope::Global(reader) => reader,
+            // A subscription replaced since fan-out may no longer name this
+            // channel: deliver only what its current scope names.
+            SubscriptionScope::Channels(ids) => {
+                return event
+                    .channel_id
+                    .is_some_and(|channel_id| ids.contains(&channel_id))
+                    .then_some(LiveReader::NamedChannels);
+            }
+        };
+        let names_channel = event.channel_id.is_some_and(|channel_id| {
+            filters
+                .iter()
+                .zip(&reader.named_only_per_filter)
+                .any(|(filter, named)| {
+                    named.contains(&channel_id)
+                        && filters_match(std::slice::from_ref(filter), event)
+                })
+        });
+        Some(LiveReader::ChannelLess {
+            scope: Arc::clone(reader),
+            names_channel,
+        })
+    }
+}
+
+/// One fan-out pass: walks candidate indexes and keeps the subscriptions that
+/// still match under their authoritative scope.
+struct Matcher<'a> {
+    registry: &'a SubscriptionRegistry,
+    community_id: CommunityId,
+    event: &'a StoredEvent,
+    audience: FanOutAudience,
+    results: &'a mut Vec<(ConnId, SubId)>,
+    seen: &'a mut HashSet<(ConnId, SubId)>,
+}
+
+impl Matcher<'_> {
+    fn push_all(&mut self, candidates: Option<Vec<(ConnId, SubId)>>) {
+        let registry = self.registry;
+        for (conn_id, sub_id) in candidates.into_iter().flatten() {
+            registry.push_match(conn_id, &sub_id, self);
+        }
+    }
+
+    fn channel_indexes(&mut self, channel_id: Uuid) {
+        let registry = self.registry;
+        let community_id = self.community_id;
+        let key = IndexKey {
+            channel_id,
+            kind: self.event.event.kind,
+        };
+        self.push_all(
+            registry
+                .channel_kind_index
+                .get(&(community_id, key))
+                .map(|entry| entry.value().clone()),
+        );
+        // Also check wildcard (channel-only, kindless) index.
+        self.push_all(
+            registry
+                .channel_wildcard_index
+                .get(&(community_id, channel_id))
+                .map(|entry| entry.value().clone()),
+        );
+    }
+
+    /// Channel-less subscriptions: the global indexes give sub-linear
+    /// fan-out. Channel-scoped subscriptions are never in these indexes.
+    fn global_indexes(&mut self) {
+        let registry = self.registry;
+        let community_id = self.community_id;
+        let kind = self.event.event.kind;
+        for p in event_p_tag_values(self.event) {
+            let key = GlobalPKindIndexKey {
+                community_id,
+                kind,
+                p,
+            };
+            self.push_all(
+                registry
+                    .global_p_kind_index
+                    .get(&key)
+                    .map(|entry| entry.value().clone()),
+            );
+        }
+        self.push_all(
+            registry
+                .global_kind_index
+                .get(&(community_id, kind))
+                .map(|entry| entry.value().clone()),
+        );
+        // Also check global wildcard (kindless global subs).
+        self.push_all(
+            registry
+                .global_wildcard_index
+                .get(&community_id)
+                .map(|entry| entry.value().clone()),
+        );
+    }
+}
+
+impl SubscriptionRegistry {
     /// Test-only convenience wrapper preserving the original single-tenant test API.
     #[cfg(test)]
     pub fn fan_out(&self, event: &StoredEvent) -> Vec<(ConnId, SubId)> {
@@ -532,27 +653,20 @@ impl SubscriptionRegistry {
         counts
     }
 
-    fn push_match(
-        &self,
-        conn_id: ConnId,
-        sub_id: &str,
-        community_id: CommunityId,
-        event: &StoredEvent,
-        results: &mut Vec<(ConnId, SubId)>,
-        seen: &mut HashSet<(ConnId, SubId)>,
-    ) {
+    fn push_match(&self, conn_id: ConnId, sub_id: &str, matcher: &mut Matcher<'_>) {
         if let Some(conn_subs) = self.subs.get(&conn_id) {
             if let Some((filters, sub_community_id, scope)) = conn_subs.get(sub_id) {
                 // Candidate snapshots can become stale while a same-ID replacement
                 // moves the subscription. Re-check its authoritative scope before
                 // matching so an old index entry cannot deliver across scopes.
-                if *sub_community_id == community_id
-                    && scope.matches_channel(event.channel_id)
-                    && filters_match(filters, event)
+                if *sub_community_id == matcher.community_id
+                    && scope.matches_channel(matcher.event.channel_id)
+                    && scope.reaches(matcher.audience)
+                    && filters_match(filters, matcher.event)
                 {
                     let entry = (conn_id, sub_id.to_string());
-                    if seen.insert(entry.clone()) {
-                        results.push(entry);
+                    if matcher.seen.insert(entry.clone()) {
+                        matcher.results.push(entry);
                     }
                 }
             }
@@ -933,15 +1047,16 @@ mod tests {
         let event = make_stored_event(Kind::TextNote, Some(channel_a));
         let mut results = Vec::new();
         let mut seen = HashSet::new();
+        let mut matcher = Matcher {
+            registry: &registry,
+            community_id: test_community(),
+            event: &event,
+            audience: FanOutAudience::All,
+            results: &mut results,
+            seen: &mut seen,
+        };
         for (candidate_conn_id, candidate_sub_id) in candidates {
-            registry.push_match(
-                candidate_conn_id,
-                &candidate_sub_id,
-                test_community(),
-                &event,
-                &mut results,
-                &mut seen,
-            );
+            registry.push_match(candidate_conn_id, &candidate_sub_id, &mut matcher);
         }
 
         assert!(
@@ -1349,10 +1464,11 @@ mod tests {
     }
 
     #[test]
-    fn test_global_sub_does_not_receive_channel_events() {
-        // Security regression test: a global subscription (channel_id = None) must
-        // NOT receive events that are scoped to a channel. Doing so would bypass the
-        // channel membership check and leak private channel content.
+    fn test_global_sub_matches_channel_events_for_the_delivery_check() {
+        // A channel-less subscription hears what asking again would return, so
+        // it matches channel events too. Matching is not delivery: the registry
+        // hands `filter_fanout_by_access` a `ChannelLess` reader, which delivers
+        // only channels in the reader's scope (tested in handlers::event).
         let registry = SubscriptionRegistry::new();
         let conn_id = Uuid::new_v4();
         let channel_id = Uuid::new_v4();
@@ -1366,11 +1482,28 @@ mod tests {
 
         let channel_event = make_stored_event(Kind::TextNote, Some(channel_id));
         let matches = registry.fan_out(&channel_event);
-        assert!(
-            matches.is_empty(),
-            "global sub must not receive channel-scoped events (got {:?})",
-            matches
+        assert_eq!(matches, vec![(conn_id, "global_sub".to_string())]);
+        assert_eq!(
+            registry.live_reader(conn_id, "global_sub", &channel_event),
+            Some(LiveReader::ChannelLess {
+                scope: Arc::default(),
+                names_channel: false,
+            })
         );
+        assert!(
+            registry
+                .fan_out_to(
+                    test_community(),
+                    &channel_event,
+                    FanOutAudience::NamedChannels
+                )
+                .is_empty(),
+            "the named-channel audience never reaches a channel-less sub"
+        );
+        // A different kind still does not match the filter.
+        assert!(registry
+            .fan_out(&make_stored_event(Kind::Metadata, Some(channel_id)))
+            .is_empty());
 
         let global_event = make_stored_event(Kind::TextNote, None);
         let matches = registry.fan_out(&global_event);
@@ -1649,9 +1782,9 @@ mod tests {
         let matches = registry.fan_out(&event_meta);
         assert_eq!(matches.len(), 1);
 
-        // Must NOT receive channel-scoped events.
+        // Matches channel events too; delivery checks the reader's scope.
         let channel_event = make_stored_event(Kind::TextNote, Some(Uuid::new_v4()));
-        assert!(registry.fan_out(&channel_event).is_empty());
+        assert_eq!(registry.fan_out(&channel_event).len(), 1);
     }
 
     #[test]
@@ -1693,9 +1826,11 @@ mod tests {
     }
 
     #[test]
-    fn test_global_and_channel_subs_are_isolated() {
-        // Global subs must not see channel events; channel subs must not see global events.
-        // This tests the invariant with the new global index in place.
+    fn test_global_and_channel_subs_split_by_audience() {
+        // Channel subs never see global events. A channel event matches both
+        // kinds of sub, and each audience reaches only its own side (the
+        // Redis any-channel copy serves channel-less subs, the exact copy
+        // serves channel subs).
         let registry = SubscriptionRegistry::new();
         let conn_global = Uuid::new_v4();
         let conn_channel = Uuid::new_v4();
@@ -1723,12 +1858,102 @@ mod tests {
         );
 
         let channel_event = make_stored_event(Kind::TextNote, Some(channel_id));
-        let matches = registry.fan_out(&channel_event);
-        assert_eq!(matches.len(), 1);
+        let mut matches = registry.fan_out(&channel_event);
+        matches.sort();
+        let mut both = vec![
+            (conn_global, "global".to_string()),
+            (conn_channel, "channel".to_string()),
+        ];
+        both.sort();
+        assert_eq!(matches, both);
         assert_eq!(
-            matches[0].0, conn_channel,
-            "only channel sub sees channel event"
+            registry.fan_out_to(
+                test_community(),
+                &channel_event,
+                FanOutAudience::NamedChannels
+            ),
+            vec![(conn_channel, "channel".to_string())]
         );
+        assert_eq!(
+            registry.fan_out_to(
+                test_community(),
+                &channel_event,
+                FanOutAudience::ChannelLess
+            ),
+            vec![(conn_global, "global".to_string())]
+        );
+        assert_eq!(
+            registry.live_reader(conn_channel, "channel", &channel_event),
+            Some(LiveReader::NamedChannels)
+        );
+    }
+
+    #[test]
+    fn live_reader_names_channel_only_for_a_matching_filter_that_names_it() {
+        // A filter's named-only additions count for an event only when that
+        // same filter matches it: naming a channel in one filter cannot widen
+        // a sibling filter (mirrors `system_channels::filter_channel_scope`).
+        let registry = SubscriptionRegistry::new();
+        let conn_id = Uuid::new_v4();
+        let named = Uuid::new_v4();
+        let filters = vec![
+            Filter::new().kind(Kind::TextNote),
+            Filter::new().kind(Kind::Metadata),
+        ];
+        registry.register_with_scope(
+            test_community(),
+            conn_id,
+            "s".to_string(),
+            filters,
+            SubscriptionScope::Global(Arc::new(ReaderScope {
+                token_channel_ids: None,
+                named_only_per_filter: vec![vec![], vec![named]],
+            })),
+        );
+        let reader = |kind| match registry.live_reader(
+            conn_id,
+            "s",
+            &make_stored_event(kind, Some(named)),
+        ) {
+            Some(LiveReader::ChannelLess { names_channel, .. }) => names_channel,
+            other => panic!("unexpected reader {other:?}"),
+        };
+        assert!(reader(Kind::Metadata), "the naming filter matches");
+        assert!(
+            !reader(Kind::TextNote),
+            "a sibling filter does not inherit it"
+        );
+        assert_eq!(
+            registry.live_reader(
+                conn_id,
+                "gone",
+                &make_stored_event(Kind::TextNote, Some(named))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn live_reader_drops_a_channel_its_replaced_subscription_no_longer_names() {
+        // Fan-out matched the old subscription; the client replaced it with
+        // one naming another channel before delivery. Delivery follows the
+        // current scope.
+        let registry = SubscriptionRegistry::new();
+        let conn_id = Uuid::new_v4();
+        let kept = Uuid::new_v4();
+        let dropped = Uuid::new_v4();
+        registry.register_with_scope(
+            test_community(),
+            conn_id,
+            "s".to_string(),
+            vec![Filter::new().kind(Kind::TextNote)],
+            SubscriptionScope::Channels(vec![kept]),
+        );
+        let reader = |channel| {
+            registry.live_reader(conn_id, "s", &make_stored_event(Kind::TextNote, channel))
+        };
+        assert_eq!(reader(Some(kept)), Some(LiveReader::NamedChannels));
+        assert_eq!(reader(Some(dropped)), None);
     }
 
     #[test]

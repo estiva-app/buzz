@@ -66,10 +66,16 @@ pub use crate::topic::{channel_key, global_key, EventTopic, EventTopicKey};
 pub struct ChannelEvent {
     /// Server-resolved community that scoped the Redis topic.
     pub community_id: buzz_core::CommunityId,
-    /// Tenant-local routing scope for this event.
+    /// Tenant-local routing scope for this event: the exact channel it was
+    /// published to, or `Global`. Never `AnyChannel`.
     pub topic: EventTopic,
     /// The Nostr event payload.
     pub event: nostr::Event,
+    /// Whether this copy arrived through the `AnyChannel` pattern. A relay
+    /// holding both the pattern and the exact channel topic receives one copy
+    /// of each; the pattern copy serves channel-less subscriptions only, the
+    /// exact copy serves channel subscriptions only.
+    pub any_channel: bool,
 }
 
 /// Configuration for the pub/sub subsystem.

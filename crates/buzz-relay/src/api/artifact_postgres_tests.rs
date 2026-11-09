@@ -1592,6 +1592,43 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
         assert!(body.to_string().contains(why), "{status}: {body}");
     }
 
+    // Marking follows the grant rule: an admin may not mark another admin a
+    // service, which would take them off the Company team.
+    let colleague = Keys::generate();
+    let _ = f
+        .state
+        .db
+        .add_relay_member(f.community, &hex(&colleague), "admin", None, &keys)
+        .await
+        .unwrap();
+    let mark = signed(
+        &f.owner,
+        9030,
+        vec![t(&["p", &hex(&colleague)]), t(&["service"])],
+        "",
+        now,
+    );
+    let (status, body) = f.try_publish(&mark).await;
+    assert_ne!(body["accepted"], true, "{body}");
+    assert!(
+        body.to_string().contains("only owner can mark"),
+        "{status}: {body}"
+    );
+    assert!(!f
+        .state
+        .db
+        .is_service(f.community, &hex(&colleague))
+        .await
+        .unwrap());
+    // Leaving the company takes them off the team again.
+    let write = f
+        .state
+        .db
+        .remove_relay_member(f.community, &hex(&colleague), &keys)
+        .await
+        .unwrap();
+    command(&write.company[0], 9001, &hex(&colleague));
+
     // The operator's one-time marking (BUZZ_SERVICE_KEYS), in one write: a
     // marked member comes off, but the team's last owner stays.
     let operator = Keys::generate();

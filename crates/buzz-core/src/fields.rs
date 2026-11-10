@@ -86,7 +86,7 @@ pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<S
         .filter_map(|t| t.get(1))
         .any(|name| is_member_field(name))
     {
-        return Some(invalid("member: and follow: are never in a set"));
+        return Some(invalid("a member or follow field is never in a set"));
     }
     for name in named("field").filter_map(|t| t.get(1)) {
         let Some(person) = name.strip_prefix(FOLLOW_PREFIX) else {
@@ -101,7 +101,7 @@ pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<S
             .map(String::as_str)
         {
             Some("all" | "important" | "") => {}
-            _ => return Some(invalid("follow: is all, important or empty")),
+            _ => return Some(invalid("a follow value is all, important or empty")),
         }
     }
     None
@@ -260,7 +260,7 @@ pub fn parse_change(
                 .filter(|n| !n.is_empty())
                 .ok_or_else(|| invalid("set names no field"))?;
             if is_member_field(name) {
-                return Err(invalid("member: and follow: are never in a set"));
+                return Err(invalid("a member or follow field is never in a set"));
             }
             if tag.len() < 3 {
                 return Err(invalid("set carries no value"));

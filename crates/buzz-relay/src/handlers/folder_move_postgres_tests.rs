@@ -73,10 +73,26 @@ async fn teams(label: &str) -> Teams {
     let from = create_team(&state, &tenant, &owner, &[]).await;
     let to = create_team(&state, &tenant, &owner, &[]).await;
     let pk = owner.public_key().to_hex();
-    let topic = format!("30840:{pk}:{}", Uuid::new_v4());
-    let space = format!("30840:{pk}:{}", Uuid::new_v4());
-    let project = format!("30850:{pk}:{}", Uuid::new_v4());
     let h = from.to_string();
+    // Topics the relay holds, made in the source: a listing names only a
+    // topic the relay holds (TEA-9).
+    let mut topics = Vec::new();
+    for title in ["topic", "space"] {
+        let d = Uuid::new_v4().to_string();
+        accepted(
+            &send(
+                &state,
+                &tenant,
+                &owner,
+                30840,
+                &[&["d", &d], &["h", &h], &["title", title]],
+            )
+            .await,
+        );
+        topics.push(format!("30840:{pk}:{d}"));
+    }
+    let (topic, space) = (topics[0].clone(), topics[1].clone());
+    let project = format!("30850:{pk}:{}", Uuid::new_v4());
     accepted(
         &send(
             &state,

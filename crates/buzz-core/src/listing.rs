@@ -11,6 +11,8 @@
 
 use std::collections::HashMap;
 
+use crate::refusal::Code;
+
 /// The only role an entry carries: the team marks the topic as its space.
 pub const SPACE: &str = "space";
 
@@ -215,13 +217,13 @@ pub fn moved(
         return Err("a move names the files it moves".into());
     }
     if let Some(stray) = named.iter().find(|n| is_topic(n) && !listed(n)) {
-        return Err(format!(
+        return Err(Code::Changed.refuse(format_args!(
             "the team a move leaves does not list {}",
             stray.value
-        ));
+        )));
     }
     if !named.iter().any(listed) {
-        return Err("the team a move leaves lists none of its files".into());
+        return Err(Code::Changed.refuse("the team a move leaves lists none of its files"));
     }
     let next_source = next("remove", source, named, holders).unwrap_or_default();
     let next_target = next("add", target, named, holders).unwrap_or_default();
@@ -532,11 +534,11 @@ mod tests {
         // nothing the source lists at all.
         assert!(moved(&[plain()], &[], &[], topic, &held()).is_err());
         assert!(moved(&[plain()], &[], &[plain(), other()], topic, &held())
-            .is_err_and(|r| r.contains("does not list t9")));
+            .is_err_and(|r| r.starts_with("invalid: changed: ") && r.contains("does not list t9")));
         assert!(moved(&[], &[plain()], &[plain()], topic, &held()).is_err());
         assert!(
             moved(&[kept()], &[], &[issue()], |_: &Entry| false, &held())
-                .is_err_and(|r| r.contains("lists none"))
+                .is_err_and(|r| r.starts_with("invalid: changed: ") && r.contains("lists none"))
         );
 
         // A planted address with the topic's id is not the topic: the move

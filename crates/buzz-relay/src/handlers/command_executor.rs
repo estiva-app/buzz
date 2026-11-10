@@ -680,7 +680,7 @@ async fn handle_workflow_def(
         .is_some_and(|r| r.can_post());
     if !may_write {
         return Err(IngestError::Rejected(
-            "restricted: only members can post in this channel".into(),
+            buzz_core::refusal::Code::NotMember.refuse(super::ingest::MEMBERS_ONLY_POSTING),
         ));
     }
 

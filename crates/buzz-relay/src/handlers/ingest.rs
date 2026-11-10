@@ -38,6 +38,7 @@ use buzz_core::kind::{
     KIND_WORKFLOW_DEF, KIND_WORKFLOW_TRIGGER, RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE,
     RELAY_ADMIN_REMOVE_MEMBER, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
+use buzz_core::refusal::Code;
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
@@ -1011,8 +1012,20 @@ impl ChannelWrite {
     }
 }
 
-const NOT_A_CHANNEL_MEMBER: &str = "restricted: not a channel member";
-const MEMBERS_ONLY_POSTING: &str = "restricted: only members can post in this channel";
+/// The write gate's refusal of a non-member, after `restricted: not-member: `.
+const NOT_A_CHANNEL_MEMBER: &str = "not a channel member";
+/// The write gate's refusal of a role that may not post, after
+/// `restricted: not-member: `.
+pub(crate) const MEMBERS_ONLY_POSTING: &str = "only members can post in this channel";
+/// The refusal of a write into an archived channel, after
+/// `invalid: archived: `.
+pub(crate) const CHANNEL_ARCHIVED: &str = "channel is archived";
+
+/// `reason` refused as a rule (`invalid: `), keeping the NIP-01 prefix a coded
+/// reason already carries ([`buzz_core::refusal::invalid`]).
+fn rule_refusal(reason: impl std::fmt::Display) -> IngestError {
+    IngestError::Rejected(buzz_core::refusal::invalid(reason))
+}
 
 /// The channel write gate: member OR open-visibility channel, plus, for
 /// [`ChannelWrite::Post`], the role-table write rule ([`may_post`]).
@@ -1085,19 +1098,19 @@ pub(crate) async fn check_channel_membership(
                 fetched = ch;
                 &fetched
             }
-            Err(_) if !is_member => return Err(NOT_A_CHANNEL_MEMBER.to_string()),
+            Err(_) if !is_member => return Err(Code::NotMember.refuse(NOT_A_CHANNEL_MEMBER)),
             Err(e) => return Err(format!("error: database error: {e}")),
         },
     };
     if !is_member && channel.visibility != "open" {
-        return Err(NOT_A_CHANNEL_MEMBER.to_string());
+        return Err(Code::NotMember.refuse(NOT_A_CHANNEL_MEMBER));
     }
     if write == ChannelWrite::Post
         && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member)
             .await
             .map_err(|e| format!("error: database error: {e}"))?
     {
-        return Err(MEMBERS_ONLY_POSTING.to_string());
+        return Err(Code::NotMember.refuse(MEMBERS_ONLY_POSTING));
     }
     Ok(())
 }
@@ -1163,7 +1176,9 @@ pub(crate) async fn check_channel_write(
     .await
     .map_err(IngestError::Rejected)?;
     if channel.is_some_and(|ch| ch.archived_at.is_some()) {
-        return Err(IngestError::Rejected("invalid: channel is archived".into()));
+        return Err(IngestError::Rejected(
+            Code::Archived.refuse(CHANNEL_ARCHIVED),
+        ));
     }
     Ok(())
 }
@@ -3340,13 +3355,13 @@ async fn ingest_event_inner(
         Some(
             crate::handlers::side_effects::validate_put_user(tenant, &event, state)
                 .await
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?,
+                .map_err(rule_refusal)?,
         )
     } else {
         if crate::handlers::side_effects::is_admin_kind(kind_u32) {
             crate::handlers::side_effects::validate_admin_event(tenant, kind_u32, &event, state)
                 .await
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+                .map_err(rule_refusal)?;
         }
         if kind_u32 == buzz_core::kind::KIND_FOLDER_COMMAND {
             // A move writes the source's list too: the same gates as a write
@@ -3359,7 +3374,7 @@ async fn ingest_event_inner(
             }
             crate::handlers::side_effects::validate_folder_command(tenant, &event, state)
                 .await
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+                .map_err(rule_refusal)?;
         }
         None
     };
@@ -3404,7 +3419,7 @@ async fn ingest_event_inner(
                 if channel.archived_at.is_some() {
                     return Err(match target_denial {
                         Some(reason) => target_denied(reason),
-                        None => IngestError::Rejected("invalid: channel is archived".into()),
+                        None => IngestError::Rejected(Code::Archived.refuse(CHANNEL_ARCHIVED)),
                     });
                 }
             }
@@ -3938,9 +3953,7 @@ async fn ingest_event_inner(
         crate::handlers::side_effects::persist_edit_metadata(tenant, &event, state)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
-                Some(buzz_db::DbError::AccessDenied(reason)) => {
-                    IngestError::Rejected(format!("invalid: {reason}"))
-                }
+                Some(buzz_db::DbError::AccessDenied(reason)) => rule_refusal(reason),
                 _ => IngestError::Internal(format!("error: channel update failed: {e}")),
             })?
     } else if let (Some(source), Some(target)) = (folder_move, channel_id) {
@@ -3950,9 +3963,7 @@ async fn ingest_event_inner(
         crate::handlers::side_effects::persist_folder_move(tenant, &event, state, source, target)
             .await
             .map_err(|e| match e.downcast_ref::<buzz_db::DbError>() {
-                Some(buzz_db::DbError::AccessDenied(reason)) => {
-                    IngestError::Rejected(format!("invalid: {reason}"))
-                }
+                Some(buzz_db::DbError::AccessDenied(reason)) => rule_refusal(reason),
                 _ => IngestError::Internal(format!("error: team move failed: {e}")),
             })?
     } else if buzz_core::kind::is_replaceable(kind_u32) {
@@ -4237,12 +4248,8 @@ async fn company_folder_archive_refusal(
         .filter(|t| t.first().is_some_and(|n| n == "a"))
         .filter_map(|t| t.get(1))
         .any(|a| a.rsplit(':').next() == Some(company.as_str()));
-    Ok(names_company.then(|| {
-        format!(
-            "invalid: {}",
-            crate::handlers::side_effects::COMPANY_FOLDER_KEPT
-        )
-    }))
+    Ok(names_company
+        .then(|| Code::CompanyTeamKept.refuse(crate::handlers::side_effects::COMPANY_FOLDER_KEPT)))
 }
 
 /// A stale-`prev` refusal names the field's current change only to a signer
@@ -7595,7 +7602,7 @@ mod postgres_tests {
         let (control, denied, stored) = outcome.expect("test setup");
         match control {
             Err(IngestError::Rejected(reason)) => {
-                assert_eq!(reason, "invalid: channel is archived")
+                assert_eq!(reason, "invalid: archived: channel is archived")
             }
             Err(other) => panic!("control must be denied as archived, got {other:?}"),
             Ok(_) => panic!("control must be denied as archived, got accepted"),

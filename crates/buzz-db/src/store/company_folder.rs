@@ -452,7 +452,7 @@ mod tests {
             .map(|_| ()),
         ] {
             assert!(
-                matches!(&result, Err(DbError::AccessDenied(r)) if r == crate::channel::COMPANY_FOLDER_KEPT),
+                matches!(&result, Err(DbError::AccessDenied(r)) if *r == crate::channel::company_folder_kept()),
                 "{result:?}"
             );
         }

@@ -498,7 +498,7 @@ async fn only_owners_and_admins_start_a_folder_listing() {
         .await,
     );
     assert!(
-        !accepted && message.contains("only the group's owners and admins start"),
+        !accepted && message.contains("only the team's owners and admins start"),
         "a member does not start the listing: {message}"
     );
     let (accepted, message) = outcome(

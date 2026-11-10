@@ -492,7 +492,7 @@ async fn claim_invite_as(
             )
             .await
             .map_err(|e| internal_error(&format!("v2 invite claim: {e}")))?;
-        fan_out_nip43_membership_list(&tenant, &state, write.snapshot).await;
+        fan_out_nip43_membership_list(&tenant, &state, write.snapshot, write.company).await;
 
         return match write.outcome {
             buzz_db::relay_invite::ClaimOutcome::Joined { .. } => {
@@ -571,7 +571,7 @@ async fn claim_invite_as(
         .await
         .map_err(|e| internal_error(&format!("invite claim insert: {e}")))?;
     let was_inserted = write.outcome;
-    fan_out_nip43_membership_list(&tenant, &state, write.snapshot).await;
+    fan_out_nip43_membership_list(&tenant, &state, write.snapshot, write.company).await;
 
     if was_inserted {
         tracing::info!(

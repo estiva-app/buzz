@@ -210,7 +210,15 @@ async fn fan_out_membership_snapshot(
     snapshot: Option<buzz_core::StoredEvent>,
 ) {
     let tenant = TenantContext::resolved(community, host);
-    crate::handlers::side_effects::fan_out_nip43_membership_list(&tenant, state, snapshot).await;
+    // A new workspace's Company team is born with its owner on it
+    // (`announce_new_company_folder`), so there is no roster change to deliver.
+    crate::handlers::side_effects::fan_out_nip43_membership_list(
+        &tenant,
+        state,
+        snapshot,
+        Vec::new(),
+    )
+    .await;
 }
 
 /// After a committed creation that bound issuers, drop this pod's cached

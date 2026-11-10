@@ -332,15 +332,40 @@ async fn execute_relay_admin_command(
                 return Err(format!("invalid role: {role}"));
             }
 
+            // Estiva: a bare ["service"] admits a key that only does a job; it
+            // may write and is on no team (SPEC §3.4).
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
+            let service = event
+                .tags
+                .iter()
+                .any(|tag| tag.as_slice() == ["service".to_string()]);
+            // Marking an existing member follows the grant rule: an admin may
+            // mark only a member; an admin or the owner is marked by the owner.
+            if service && sender_role != "owner" {
+                let existing = state
+                    .db
+                    .get_relay_member(tenant.community(), &target_hex)
+                    .await
+                    .map_err(|e| format!("database error: {e}"))?;
+                if existing.is_some_and(|m| m.role != "member") {
+                    return Err(
+                        "actor not authorized: only owner can mark an admin or owner a service"
+                            .to_string(),
+                    );
+                }
+            }
+
             // Note: idempotent — if target already exists at any role, this is a
-            // silent no-op. The existing role is NOT overwritten. Use kind:9032
+            // silent no-op, except that ["service"] marks an existing member a
+            // service. The existing role is NOT overwritten. Use kind:9032
             // to change an existing member's role.
             let write = state
                 .db
-                .add_relay_member(
+                .admit_relay_member(
                     tenant.community(),
                     &target_hex,
                     &role,
+                    service,
                     Some(&sender_hex),
                     &state.relay_keypair,
                 )
@@ -363,7 +388,7 @@ async fn execute_relay_admin_command(
                     warn!(error = %e, "failed to publish NIP-43 member added event");
                 }
             }
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+            fan_out_nip43_membership_list(tenant, state, write.snapshot, write.company).await;
         }
 
         // kind:9031 — Remove relay member
@@ -440,7 +465,7 @@ async fn execute_relay_admin_command(
             if let Err(e) = publish_nip43_member_removed(tenant, state, &target_hex).await {
                 warn!(error = %e, "failed to publish NIP-43 member removed event");
             }
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+            fan_out_nip43_membership_list(tenant, state, write.snapshot, write.company).await;
             revoked
                 .map_err(|e| format!("error: member removed but live revoke incomplete: {e}"))?;
         }
@@ -502,7 +527,7 @@ async fn execute_relay_admin_command(
                 "relay member role changed"
             );
 
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+            fan_out_nip43_membership_list(tenant, state, write.snapshot, write.company).await;
         }
 
         other => {

@@ -704,8 +704,7 @@ mod tests {
             config.files_fence = fence;
             state.config = std::sync::Arc::new(config);
             docs.push(
-                serde_json::to_value(super::nip11_document(&state, "relay.example").await)
-                    .unwrap(),
+                serde_json::to_value(super::nip11_document(&state, "relay.example").await).unwrap(),
             );
         }
         assert!(docs[0].get("files").is_none(), "{}", docs[0]);

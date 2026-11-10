@@ -1362,3 +1362,342 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
     let (_, body) = f.try_publish(&issue).await;
     assert_ne!(body["accepted"], true, "one id, one file: {body}");
 }
+
+/// TEA-7, SPEC §3.4: the relay keeps everyone in the company on the Company
+/// team with commands it signs and stores, leaves a service off, takes off
+/// whoever leaves the company, and refuses a leave, a removal or an
+/// outsider's add there; a role change for someone in it still lands.
+/// Mutations: drop the sync in `commit_membership_write` → RED (no 9000);
+/// drop `NOT rm.service` → RED (the app key goes on); drop
+/// `refuse_leaving_the_company_folder` → RED (the leave lands); drop the
+/// outsider check in `validate_put_user` → RED (the outsider goes on).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
+    let f = Fixture::new().await;
+    // Marked, then its kind:30890 signed at the next start, so it is a team
+    // that takes adds.
+    f.state
+        .db
+        .mark_company_folder(f.community, f.home)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::handlers::company_folder::mark_company_folder(&f.state, &f.tenant(), f.home)
+            .await
+            .unwrap(),
+        buzz_db::company_folder::CompanyMark::Kept
+    );
+    let keys = f.state.relay_keypair.clone();
+    let relay = keys.public_key();
+    let hex = |k: &Keys| k.public_key().to_hex();
+    let roster = || async {
+        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT pubkey FROM channel_members WHERE community_id = $1 AND channel_id = $2 \
+             AND removed_at IS NULL ORDER BY pubkey",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.home)
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        rows.into_iter().map(hex::encode).collect::<Vec<_>>()
+    };
+    let command = |stored: &buzz_core::StoredEvent, kind: u16, who: &str| {
+        assert_eq!(stored.event.kind.as_u16(), kind);
+        assert_eq!(stored.event.pubkey, relay, "signed by the relay");
+        assert_eq!(
+            stored.channel_id,
+            Some(f.home),
+            "stored on the Company team"
+        );
+        let tags: Vec<Vec<String>> = stored
+            .event
+            .tags
+            .iter()
+            .map(|t| t.as_slice().to_vec())
+            .collect();
+        assert!(
+            tags.contains(&vec!["h".into(), f.home.to_string()]),
+            "{tags:?}"
+        );
+        assert!(
+            tags.contains(&vec!["p".into(), who.to_string()]),
+            "{tags:?}"
+        );
+    };
+
+    // The owner is let in: already on the team, nothing to add.
+    let write = f
+        .state
+        .db
+        .add_relay_member(f.community, &hex(&f.owner), "admin", None, &keys)
+        .await
+        .unwrap();
+    assert!(write.company.is_empty(), "{:?}", write.company);
+
+    // A person is let in: the relay puts them on with a stored 9000.
+    let write = f
+        .state
+        .db
+        .add_relay_member(f.community, &hex(&f.peer), "member", None, &keys)
+        .await
+        .unwrap();
+    assert_eq!(write.company.len(), 1);
+    command(&write.company[0], 9000, &hex(&f.peer));
+    crate::handlers::side_effects::fan_out_company_roster(&f.tenant(), &f.state, write.company)
+        .await;
+
+    // An app's key is let in as a service: it may write, and is on no team;
+    // the workspace roster says so in a fourth element.
+    let app = Keys::generate();
+    let write = f
+        .state
+        .db
+        .admit_relay_member(f.community, &hex(&app), "member", true, None, &keys)
+        .await
+        .unwrap();
+    assert!(
+        write.outcome && write.company.is_empty(),
+        "{:?}",
+        write.company
+    );
+    let list: Vec<Vec<String>> = write
+        .snapshot
+        .expect("13534 written")
+        .event
+        .tags
+        .iter()
+        .map(|t| t.as_slice().to_vec())
+        .collect();
+    assert!(
+        list.contains(&vec![
+            "member".into(),
+            hex(&app),
+            "member".into(),
+            "service".into()
+        ]),
+        "{list:?}"
+    );
+    assert!(
+        list.contains(&vec!["member".into(), hex(&f.peer), "member".into()]),
+        "{list:?}"
+    );
+    let mut expected = vec![hex(&f.owner), hex(&f.peer)];
+    expected.sort();
+    assert_eq!(roster().await, expected);
+
+    // The team's 39002 was republished with the newcomer.
+    let members: serde_json::Value = sqlx::query_scalar(
+        "SELECT tags FROM events WHERE community_id = $1 AND kind = 39002 AND channel_id = $2 \
+         AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.home)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(members.to_string().contains(&hex(&f.peer)), "{members}");
+
+    // Nobody still in the company leaves it or is removed from it, and an
+    // outsider is not put on it; a role change for someone in it lands.
+    let now = nostr::Timestamp::now().as_secs();
+    let h = f.home.to_string();
+    let t = tag_of;
+    let outsider = Keys::generate();
+    for (event, why) in [
+        (
+            signed(&f.peer, 9022, vec![t(&["h", &h])], "", now),
+            "stays on the Company team",
+        ),
+        (
+            signed(
+                &f.owner,
+                9001,
+                vec![t(&["h", &h]), t(&["p", &hex(&f.peer)])],
+                "",
+                now,
+            ),
+            "stays on the Company team",
+        ),
+        (
+            signed(
+                &f.owner,
+                9000,
+                vec![t(&["h", &h]), t(&["p", &hex(&outsider)])],
+                "",
+                now,
+            ),
+            "only someone in the company",
+        ),
+        (
+            signed(
+                &f.owner,
+                9000,
+                vec![t(&["h", &h]), t(&["p", &hex(&app)])],
+                "",
+                now,
+            ),
+            "only does a job is on no team",
+        ),
+    ] {
+        let (status, body) = f.try_publish(&event).await;
+        assert_ne!(body["accepted"], true, "kind {}: {body}", event.kind);
+        assert!(
+            body.to_string().contains(why),
+            "kind {} {status}: {body}",
+            event.kind
+        );
+    }
+    f.publish(&signed(
+        &f.owner,
+        9000,
+        vec![t(&["h", &h]), t(&["p", &hex(&f.peer), "", "admin"])],
+        "",
+        now,
+    ))
+    .await;
+    assert_eq!(roster().await, expected, "a role change keeps the roster");
+
+    // Marked a service later, by admitting the key again with the mark: the
+    // relay takes it off with a stored 9001. Admitting it without the mark
+    // never clears one.
+    let write = f
+        .state
+        .db
+        .admit_relay_member(f.community, &hex(&f.peer), "member", true, None, &keys)
+        .await
+        .unwrap();
+    assert!(!write.outcome && write.snapshot.is_some());
+    assert_eq!(write.company.len(), 1);
+    command(&write.company[0], 9001, &hex(&f.peer));
+    let write = f
+        .state
+        .db
+        .admit_relay_member(f.community, &hex(&f.peer), "member", false, None, &keys)
+        .await
+        .unwrap();
+    assert!(write.snapshot.is_none() && write.company.is_empty());
+    assert_eq!(roster().await, vec![hex(&f.owner)]);
+
+    // A self-join is held to the same rules: a service joins no team, and an
+    // outsider does not join the Company team.
+    for (key, why) in [
+        (&app, "only does a job is on no team"),
+        (&outsider, "only someone in the company"),
+    ] {
+        let join = signed(key, 9021, vec![t(&["h", &h])], "", now);
+        let (status, body) = f.request_as(key, "/events", json!(join)).await;
+        assert_ne!(body["accepted"], true, "{body}");
+        assert!(body.to_string().contains(why), "{status}: {body}");
+    }
+
+    // Marking follows the grant rule: an admin may not mark another admin a
+    // service, which would take them off the Company team.
+    let colleague = Keys::generate();
+    let _ = f
+        .state
+        .db
+        .add_relay_member(f.community, &hex(&colleague), "admin", None, &keys)
+        .await
+        .unwrap();
+    let mark = signed(
+        &f.owner,
+        9030,
+        vec![t(&["p", &hex(&colleague)]), t(&["service"])],
+        "",
+        now,
+    );
+    let (status, body) = f.try_publish(&mark).await;
+    assert_ne!(body["accepted"], true, "{body}");
+    assert!(
+        body.to_string().contains("only owner can mark"),
+        "{status}: {body}"
+    );
+    assert!(!f
+        .state
+        .db
+        .is_service(f.community, &hex(&colleague))
+        .await
+        .unwrap());
+    // Leaving the company takes them off the team again.
+    let write = f
+        .state
+        .db
+        .remove_relay_member(f.community, &hex(&colleague), &keys)
+        .await
+        .unwrap();
+    command(&write.company[0], 9001, &hex(&colleague));
+
+    // The operator's one-time marking (BUZZ_SERVICE_KEYS), in one write: a
+    // marked member comes off, but the team's last owner stays.
+    let operator = Keys::generate();
+    let write = f
+        .state
+        .db
+        .add_relay_member(f.community, &hex(&operator), "member", None, &keys)
+        .await
+        .unwrap();
+    command(&write.company[0], 9000, &hex(&operator));
+    let write = f
+        .state
+        .db
+        .mark_relay_services(f.community, &[hex(&operator), hex(&f.owner)], &keys)
+        .await
+        .unwrap();
+    assert_eq!(write.outcome, 2);
+    assert_eq!(
+        write.company.len(),
+        1,
+        "the owner is kept: {:?}",
+        write.company
+    );
+    command(&write.company[0], 9001, &hex(&operator));
+    assert_eq!(roster().await, vec![hex(&f.owner)]);
+    sqlx::query("UPDATE relay_members SET service = FALSE WHERE community_id = $1 AND pubkey = $2")
+        .bind(f.community.as_uuid())
+        .bind(hex(&f.owner))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // A member the operator CLI wrote with no relay running, and the startup
+    // reconcile: it goes on; and the reconcile takes off whoever left.
+    let late = Keys::generate();
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(f.community.as_uuid())
+        .bind(hex(&late))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let changes = f
+        .state
+        .db
+        .reconcile_company_roster(f.community, &keys)
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    command(&changes[0], 9000, &hex(&late));
+    sqlx::query("DELETE FROM relay_members WHERE community_id = $1 AND pubkey = $2")
+        .bind(f.community.as_uuid())
+        .bind(hex(&late))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let changes = f
+        .state
+        .db
+        .reconcile_company_roster(f.community, &keys)
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    command(&changes[0], 9001, &hex(&late));
+    assert_eq!(roster().await, vec![hex(&f.owner)]);
+    assert!(f
+        .state
+        .db
+        .reconcile_company_roster(f.community, &keys)
+        .await
+        .unwrap()
+        .is_empty());
+}

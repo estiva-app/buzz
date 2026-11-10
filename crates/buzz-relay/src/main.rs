@@ -935,6 +935,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             tenant,
             &state,
             startup_membership_list,
+            // The startup reconcile republishes the Company team's roster.
+            Vec::new(),
         )
         .await;
     }
@@ -1221,6 +1223,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                     .await
                 }
             }
+            buzz_relay::handlers::company_folder::reconcile_company_folder_roster(&company_state)
+                .await;
         });
     }
 

@@ -28,6 +28,78 @@ pub async fn warn_without_company_folder(state: &Arc<AppState>) {
     }
 }
 
+/// Put everyone in the company on the Company team and take off whoever left
+/// (SPEC §3.4), then republish its roster. Run at every start, after the mark:
+/// on the first start of a relay with this rule it is the upgrade's backfill,
+/// and later it catches a member the operator CLI added with no relay running.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/everyone-in-the-company-is-on-the-company-teams-list-and-the-relay-keeps-it.md
+pub async fn reconcile_company_folder_roster(state: &Arc<AppState>) {
+    let Ok(tenant) =
+        crate::tenant::bind_deployment_community(&state.db, &state.config.relay_url).await
+    else {
+        return;
+    };
+    let Ok(Some(folder)) = state.db.company_folder(tenant.community()).await else {
+        return;
+    };
+    // Services first, all in one write, so none of them is ever put on it.
+    if !state.config.service_keys.is_empty() {
+        match state
+            .db
+            .mark_relay_services(
+                tenant.community(),
+                &state.config.service_keys,
+                &state.relay_keypair,
+            )
+            .await
+        {
+            Ok(write) => {
+                if write.outcome > 0 {
+                    info!(
+                        marked = write.outcome,
+                        "BUZZ_SERVICE_KEYS marked as services"
+                    );
+                }
+                crate::handlers::side_effects::fan_out_nip43_membership_list(
+                    &tenant,
+                    state,
+                    write.snapshot,
+                    write.company,
+                )
+                .await;
+            }
+            Err(e) => {
+                // Keeping the roster now would put the unmarked services on it.
+                warn!(error = %e, "BUZZ_SERVICE_KEYS not marked; Company Folder roster not kept; retried at the next start");
+                return;
+            }
+        }
+    }
+    match state
+        .db
+        .reconcile_company_roster(tenant.community(), &state.relay_keypair)
+        .await
+    {
+        Ok(changes) => {
+            if !changes.is_empty() {
+                info!(%folder, changes = changes.len(), "Company Folder roster kept in step with the workspace");
+            }
+            crate::handlers::side_effects::fan_out_company_roster(&tenant, state, changes).await;
+            // Republish even when nothing changed, so a republish that failed
+            // after an earlier change is not left stale.
+            if let Err(e) =
+                crate::handlers::side_effects::emit_group_discovery_events(&tenant, state, folder)
+                    .await
+            {
+                warn!(%folder, error = %e, "Company Folder roster republish failed; retried at the next start");
+            }
+        }
+        Err(e) => {
+            warn!(%folder, error = %e, "Company Folder roster not kept; retried at the next start");
+        }
+    }
+}
+
 /// Mark `BUZZ_COMPANY_FOLDER` in the deployment's workspace, then sign its
 /// `kind:39000` with the mark (see [`mark_company_folder`]). Anything it does
 /// not mark is logged and left as it is. Run at every start, so a sign that

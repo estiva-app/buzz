@@ -1195,11 +1195,23 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
             sign(9008, vec![t(&["h", &h])]),
         ]
     };
+    // The groups archived flag is refused on any team, the Company team's
+    // included, before the Company team's own rule (TEA-9).
     for event in unkeep(f.home) {
         let (status, body) = f.try_publish(&event).await;
         assert_ne!(body["accepted"], true, "kind {}: {body}", event.kind);
+        let flag = event.kind.as_u16() == 9002
+            && event
+                .tags
+                .iter()
+                .any(|t| t.kind().to_string() == "archived");
+        let want = if flag {
+            "invalid: archive-by-field: a team is archived by its archived field"
+        } else {
+            "invalid: company-team-kept: the Company team is kept for good"
+        };
         assert!(
-            body.to_string().contains("Company team is kept for good"),
+            body.to_string().contains(want),
             "kind {} {status}: {body}",
             event.kind
         );
@@ -1508,7 +1520,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     for (event, why) in [
         (
             signed(&f.peer, 9022, vec![t(&["h", &h])], "", now),
-            "stays on the Company team",
+            "invalid: company-team-kept: everyone in the company stays on the Company team",
         ),
         (
             signed(
@@ -1518,7 +1530,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
                 "",
                 now,
             ),
-            "stays on the Company team",
+            "invalid: company-team-kept: everyone in the company stays on the Company team",
         ),
         (
             signed(
@@ -1528,7 +1540,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
                 "",
                 now,
             ),
-            "only someone in the company",
+            "invalid: not-in-company: only someone in the company",
         ),
         (
             signed(
@@ -1538,7 +1550,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
                 "",
                 now,
             ),
-            "only does a job is on no team",
+            "invalid: service-key: a key that only does a job is on no team",
         ),
     ] {
         let (status, body) = f.try_publish(&event).await;
@@ -1583,8 +1595,11 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     // A self-join is held to the same rules: a service joins no team, and an
     // outsider does not join the Company team.
     for (key, why) in [
-        (&app, "only does a job is on no team"),
-        (&outsider, "only someone in the company"),
+        (&app, "invalid: service-key: a key that only does a job"),
+        (
+            &outsider,
+            "invalid: not-in-company: only someone in the company",
+        ),
     ] {
         let join = signed(key, 9021, vec![t(&["h", &h])], "", now);
         let (status, body) = f.request_as(key, "/events", json!(join)).await;

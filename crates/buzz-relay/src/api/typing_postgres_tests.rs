@@ -132,7 +132,10 @@ async fn non_member_typing_is_rejected() {
         .post(&outsider, &f.typing(&outsider, Some(f.channel)))
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"], "restricted: not a channel member", "{body}");
+    assert_eq!(
+        body["error"], "restricted: not-member: not a channel member",
+        "{body}"
+    );
 }
 
 #[tokio::test]

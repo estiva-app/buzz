@@ -36,6 +36,11 @@ pub use crate::channel_members::{
 /// refuses the event first; this is the store's backstop.
 pub const COMPANY_FOLDER_KEPT: &str = "the Company team is kept for good";
 
+/// [`COMPANY_FOLDER_KEPT`] as the refusal the client reads, with its code.
+pub fn company_folder_kept() -> String {
+    buzz_core::refusal::Code::CompanyTeamKept.refuse(COMPANY_FOLDER_KEPT)
+}
+
 /// A channel row as returned from the database.
 #[derive(Debug, Clone)]
 pub struct ChannelRecord {
@@ -1070,7 +1075,7 @@ async fn update_channel_on(
         .fetch_optional(tx.conn())
         .await?;
         if company == Some(true) {
-            return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+            return Err(DbError::AccessDenied(company_folder_kept()));
         }
     }
 
@@ -1297,7 +1302,7 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
         None => return Err(DbError::ChannelNotFound(channel_id)),
         Some(r) => {
             if archive && r.try_get::<bool, _>("company")? {
-                return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+                return Err(DbError::AccessDenied(company_folder_kept()));
             }
             let archived_at: Option<DateTime<Utc>> = r.try_get("archived_at")?;
             if archive && archived_at.is_some() {
@@ -1399,7 +1404,11 @@ pub(crate) async fn apply_channel_metadata_event(
     // channel already in the requested state.
     match (locked.archived(), edit.archived) {
         (true, Some(false)) | (false, None | Some(true)) => {}
-        (true, _) => return Err(DbError::AccessDenied("channel is archived".to_string())),
+        (true, _) => {
+            return Err(DbError::AccessDenied(
+                buzz_core::refusal::Code::Archived.refuse("channel is archived"),
+            ))
+        }
         (false, Some(false)) => {
             return Err(DbError::AccessDenied("channel is not archived".to_string()));
         }
@@ -1482,7 +1491,7 @@ async fn soft_delete_on(w: &mut ChannelSettingsWriter<'_>) -> Result<()> {
             .fetch_optional(w.tx.conn())
             .await?;
     if company == Some(true) {
-        return Err(DbError::AccessDenied(COMPANY_FOLDER_KEPT.to_string()));
+        return Err(DbError::AccessDenied(company_folder_kept()));
     }
     sqlx::query("UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(community_id.as_uuid())

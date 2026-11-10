@@ -13,6 +13,7 @@ use buzz_core::kind::{
     KIND_MEMBER_REMOVED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS,
     KIND_NIP29_GROUP_METADATA, KIND_NIP43_MEMBERSHIP_LIST, KIND_REACTION, KIND_THREAD_SUMMARY,
 };
+use buzz_core::refusal::Code;
 use buzz_core::StoredEvent;
 use buzz_db::channel::{MemberRecord, MemberRole};
 
@@ -678,19 +679,21 @@ async fn refuse_leaving_the_company_folder(
     };
     for person in people {
         if state.db.is_in_company(tenant.community(), &person).await? {
-            return Err(anyhow::anyhow!(COMPANY_FOLDER_HOLDS_EVERYONE));
+            anyhow::bail!(Code::CompanyTeamKept.refuse(COMPANY_FOLDER_HOLDS_EVERYONE));
         }
     }
     Ok(())
 }
 
+/// The Company team is never deleted, made private or given a ttl. Archiving
+/// it by the groups flag is refused as for any team (`archive-by-field`,
+/// after the settings check), and by its field at the `kind:1851`.
 fn refuse_unkeeping_company_folder(kind: u32, event: &Event) -> anyhow::Result<()> {
     let unkeeps = match kind {
         9008 => true,
         9002 => event.tags.iter().any(|t| {
             let value = t.content().unwrap_or_default();
             match t.kind().to_string().as_str() {
-                "archived" => value == "true",
                 "visibility" => value == "private",
                 "ttl" => !value.is_empty(),
                 _ => false,
@@ -699,9 +702,52 @@ fn refuse_unkeeping_company_folder(kind: u32, event: &Event) -> anyhow::Result<(
         _ => false,
     };
     if unkeeps {
-        return Err(anyhow::anyhow!(COMPANY_FOLDER_KEPT));
+        anyhow::bail!(Code::CompanyTeamKept.refuse(COMPANY_FOLDER_KEPT));
     }
     Ok(())
+}
+
+/// Why a team's groups `archived` flag is refused (SPEC §6.5).
+pub(crate) const ARCHIVE_BY_FIELD: &str =
+    "a team is archived by its archived field, not by the groups flag";
+
+/// A team is archived only by its `archived` field (SPEC §6.5): a
+/// `kind:9002` setting the groups `archived` flag on a team (a group the
+/// relay holds a `kind:30890` listing for) is refused. Clearing the flag
+/// lands, so a team that carries it can be unfrozen; a conversation space or
+/// a DM, which holds no listing, keeps the flag.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-is-archived-only-by-its-field.md
+async fn refuse_archive_by_flag(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    kind: u32,
+    event: &Event,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    let sets_flag = kind == 9002
+        && event
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "archived" && t.content() == Some("true"));
+    if sets_flag && holds_folder_state(tenant, state, channel_id).await? {
+        anyhow::bail!(Code::ArchiveByField.refuse(ARCHIVE_BY_FIELD));
+    }
+    Ok(())
+}
+
+/// The refusal of a change to a group carrying the groups `archived` flag. A
+/// team says so as a team, as `team_archived` does; another group is a
+/// channel.
+async fn flag_archived(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<String> {
+    Ok(if holds_folder_state(tenant, state, channel_id).await? {
+        Code::Archived.refuse(format_args!("team {channel_id} is archived"))
+    } else {
+        Code::Archived.refuse(super::ingest::CHANNEL_ARCHIVED)
+    })
 }
 
 /// Validate an admin kind event BEFORE storage.
@@ -768,14 +814,14 @@ pub async fn validate_admin_event(
     if kind == 9021 {
         let joiner = event.pubkey.to_hex();
         if state.db.is_service(tenant.community(), &joiner).await? {
-            return Err(anyhow::anyhow!(SERVICE_ON_NO_TEAM));
+            anyhow::bail!(Code::ServiceKey.refuse(SERVICE_ON_NO_TEAM));
         }
         if channel.company && !state.db.is_in_company(tenant.community(), &joiner).await? {
-            return Err(anyhow::anyhow!(COMPANY_FOLDER_ONLY_THE_COMPANY));
+            anyhow::bail!(Code::NotInCompany.refuse(COMPANY_FOLDER_ONLY_THE_COMPANY));
         }
     }
     if kind != 9002 && channel.archived_at.is_some() && !is_self_departure(event) {
-        return Err(anyhow::anyhow!("channel is archived"));
+        anyhow::bail!(flag_archived(tenant, state, channel_id).await?);
     }
 
     match kind {
@@ -956,13 +1002,24 @@ pub async fn validate_admin_event(
                     || k == "unlisted"
             });
             if has_privileged_tag {
-                if may_change_group_settings(tenant, state, channel_id, &actor_bytes).await? {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!(
+                if !may_change_group_settings(tenant, state, channel_id, &actor_bytes).await? {
+                    return Err(anyhow::anyhow!(
                         "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted changes"
-                    ))
+                    ));
                 }
+                // After authorization, so whoever may not change the settings
+                // is told so whether or not the group is a team; and not for
+                // a resend of a stored event, which storage answers as the
+                // duplicate it is.
+                let stored = state
+                    .db
+                    .get_event_by_id_for_event_write(tenant.community(), event.id.as_bytes())
+                    .await?
+                    .is_some();
+                if !stored {
+                    refuse_archive_by_flag(tenant, state, kind, event, channel_id).await?;
+                }
+                Ok(())
             } else {
                 // topic/purpose: any member whose role may post (never a
                 // guest).
@@ -1561,10 +1618,10 @@ pub(crate) async fn validate_folder_command(
     if folder_command_touches_roles(&op, &current, &named, &holders)
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
-        anyhow::bail!("{ONLY_MEMBERS_MARK}");
+        anyhow::bail!(Code::NotMember.refuse(ONLY_MEMBERS_MARK));
     }
     if let Some(reason) =
-        list_change_refusal(tenant, state, channel_id, &op, &current, &named, &holders).await?
+        list_change_refusal(tenant, state, event, channel_id, &current, &holders).await?
     {
         anyhow::bail!("{reason}");
     }
@@ -1632,9 +1689,10 @@ async fn validate_move(
 
 /// A move worked out against both listings the relay holds now, or why it is
 /// refused: both teams hold a listing, the source lists every named topic and
-/// at least one named entry, and a side whose marks it changes needs the
-/// mover on that team's roster (taking a space out of the source, or marking
-/// one in the target).
+/// at least one named entry, the mover can open every topic it moves, neither
+/// team is archived when a topic moves, and a side whose marks it changes
+/// needs the mover on that team's roster (taking a space out of the source,
+/// or marking one in the target).
 async fn plan_move(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -1643,13 +1701,6 @@ async fn plan_move(
     target: Uuid,
     named: &[FolderEntry],
 ) -> anyhow::Result<Result<buzz_core::listing::Move, String>> {
-    // An archived team keeps its list: nothing moves into or out of it (§6.5).
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-archived-teams-list-is-kept-by-the-server-and-a-topic-made-outside-a-team-is-the-company-teams.md
-    for team in [source, target] {
-        if team_is_archived(tenant, state, team).await? {
-            return Ok(Err(team_archived(team)));
-        }
-    }
     let (Some(from), Some(to)) = (
         read_folder_state(tenant, state, source).await?,
         read_folder_state(tenant, state, target).await?,
@@ -1658,19 +1709,38 @@ async fn plan_move(
     };
     let (from, to) = (folder_contents_of(&from), folder_contents_of(&to));
     let holders = holders_of(tenant, state, from.iter().chain(&to).chain(named)).await?;
-    // A topic is a `30840` address, or an id this relay holds as one.
+    // The source's list answers first: it says only what the mover, who
+    // writes in the source, can read. A topic is a `30840` address, or an id
+    // this relay holds as one.
     let is_topic = |entry: &FolderEntry| topic_address_of(entry, &holders).is_some();
     let plan = match buzz_core::listing::moved(&from, &to, named, is_topic, &holders) {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
     };
+    // Every topic named is now one the source lists. A move lists it on the
+    // target, so the mover must be able to open it, as for an add.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
+    let moving: Vec<&FolderEntry> = named.iter().collect();
+    if !may_open_topics(tenant, state, event, &moving, false, &holders).await? {
+        return Ok(Err(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN)));
+    }
+    // An archived team keeps its topics: none moves into or out of it, while
+    // a project or an issue still does (§6.5).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-archived-teams-list-is-kept-by-the-server-and-a-topic-made-outside-a-team-is-the-company-teams.md
+    if archive_keeps(tenant, state, &moving, &holders).await? {
+        for team in [source, target] {
+            if team_is_archived(tenant, state, team).await? {
+                return Ok(Err(team_archived(team)));
+            }
+        }
+    }
     let actor = event.pubkey.to_bytes();
     for (touches, team) in [
         (plan.source_touches_roles, source),
         (plan.target_touches_roles, target),
     ] {
         if touches && !is_posting_member(tenant, state, team, &actor).await? {
-            return Ok(Err(ONLY_MEMBERS_MARK.into()));
+            return Ok(Err(Code::NotMember.refuse(ONLY_MEMBERS_MARK)));
         }
     }
     Ok(Ok(plan))
@@ -1773,10 +1843,20 @@ const TOPIC_GOES_HOME_FIRST: &str = "a topic on no team's list goes first to its
 /// §6.5 "No relay lock, but for a team's list"), after `team <id> `.
 const TEAM_ARCHIVED: &str = "is archived; its list does not change";
 
-/// [`TEAM_ARCHIVED`] for `team`. Apps match the word `archived`.
+/// [`TEAM_ARCHIVED`] for `team`, after its code.
 fn team_archived(team: Uuid) -> String {
-    format!("team {team} {TEAM_ARCHIVED}")
+    Code::Archived.refuse(format_args!("team {team} {TEAM_ARCHIVED}"))
 }
+
+/// The refusal of an `add`, `set` or `remove` naming a topic the signer
+/// cannot open, or (an `add` or `set`) a topic address the relay holds
+/// nothing at: one answer for both, so it never tells whether a topic exists.
+const TOPIC_YOU_CANNOT_OPEN: &str = "you may list only a topic you can open";
+
+/// The refusal of a first listing of a topic made outside any team, on a
+/// relay with no Company team, by somebody who is not its author.
+const AUTHOR_LISTS_FIRST: &str =
+    "a topic made outside any team is listed first by its author, as no Company team is marked";
 
 /// Whether a `kind:1852` changes the team's marks, read against the listing
 /// the relay holds now (`buzz_core::listing::touches_roles`).
@@ -1854,61 +1934,151 @@ fn topics_named(
     (addresses, ids)
 }
 
-/// Why the relay refuses an `add`, `remove` or `set` on a team's list, read
-/// against the listing it holds now, or `None` (SPEC §3.3, §6.5): an archived
+/// Why the relay refuses the `add`, `remove` or `set` `event` on a team's
+/// list, read against the listing it holds now, or `None` (SPEC §3.3, §6.5):
+/// a topic the signer cannot open is never listed or taken off; an archived
 /// team keeps its topics; a topic is listed by one team, leaves it only by
-/// moving (or once deleted or archived), and goes first to its home. Checked
-/// at the gate and again under the team's lock, as another command may have
-/// changed a list in between.
+/// moving (or once deleted or archived), and goes first to its home (with no
+/// Company team, first by its author). Checked at the gate and again under
+/// the team's lock, as another command may have changed a list in between.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-topic-always-has-a-team-and-moves-in-one-action.md
 async fn list_change_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
+    event: &Event,
     channel_id: Uuid,
-    op: &str,
     current: &[FolderEntry],
-    named: &[FolderEntry],
     holders: &buzz_core::listing::Holders,
 ) -> anyhow::Result<Option<String>> {
-    let Some(next) = buzz_core::listing::next(op, current, named, holders) else {
+    let op = extract_tag_value(event, "op").unwrap_or_default();
+    let named = folder_entries(event);
+    let Some(next) = buzz_core::listing::next(&op, current, &named, holders) else {
         return Ok(None);
     };
     let gone: Vec<&FolderEntry> = current
         .iter()
         .filter(|e| !next.iter().any(|n| n.is(e, holders)))
         .collect();
-    let changed: Vec<&FolderEntry> = named.iter().chain(gone.iter().copied()).collect();
-    if archive_keeps(tenant, state, &changed, holders).await?
-        && team_is_archived(tenant, state, channel_id).await?
-    {
-        return Ok(Some(team_archived(channel_id)));
-    }
     // An entry the team lists already is not new, so re-marking or
     // unmarking it is never refused for another team's list or its home.
-    let new: Vec<&FolderEntry> = match op {
+    let new: Vec<&FolderEntry> = match op.as_str() {
         "add" | "set" => named
             .iter()
             .filter(|n| !current.iter().any(|e| e.is(n, holders)))
             .collect(),
         _ => Vec::new(),
     };
+    // The access refusal comes first, so no later answer tells the signer
+    // anything about a topic they cannot open.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
+    // What a command lists must be a topic the signer can open, and so must
+    // what it takes off (a `remove`, or a `set` leaving it out).
+    if !may_open_topics(tenant, state, event, &new, true, holders).await?
+        || !may_open_topics(tenant, state, event, &gone, false, holders).await?
+    {
+        return Ok(Some(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN)));
+    }
+    let changed: Vec<&FolderEntry> = named.iter().chain(gone.iter().copied()).collect();
+    if archive_keeps(tenant, state, &changed, holders).await?
+        && team_is_archived(tenant, state, channel_id).await?
+    {
+        return Ok(Some(team_archived(channel_id)));
+    }
     if lists_another_teams_topic(tenant, state, channel_id, &new, holders).await? {
-        return Ok(Some(ONE_TEAM_PER_TOPIC.into()));
+        return Ok(Some(Code::Changed.refuse(ONE_TEAM_PER_TOPIC)));
     }
     if removes_a_staying_topic(tenant, state, channel_id, &gone, holders).await? {
-        return Ok(Some(TOPIC_LEAVES_BY_MOVING.into()));
+        return Ok(Some(Code::LeavesByMoving.refuse(TOPIC_LEAVES_BY_MOVING)));
     }
     // Past the check above no other team lists a new topic, and this one
     // does not yet: each is on no team's list, so it may come only home.
     for (topic, _) in live_topics(tenant, state, &new, holders).await? {
-        if home_of(tenant, state, &topic)
-            .await?
-            .is_some_and(|home| home != channel_id)
-        {
-            return Ok(Some(TOPIC_GOES_HOME_FIRST.into()));
+        match home_of(tenant, state, &topic).await? {
+            Some(home) if home != channel_id => {
+                return Ok(Some(Code::NotHome.refuse(TOPIC_GOES_HOME_FIRST)));
+            }
+            // With no Company team, the team that lists it first keeps it,
+            // and only its author lists it first: the signer, never an
+            // agent acting for its owner.
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-server-has-a-company-team-and-without-one-the-first-team-to-list-a-topic-keeps-it.md
+            None if topic.event.pubkey != event.pubkey => {
+                return Ok(Some(Code::AuthorListsFirst.refuse(AUTHOR_LISTS_FIRST)));
+            }
+            _ => {}
         }
     }
     Ok(None)
+}
+
+/// A check could not read the store: the relay's error, which the client may
+/// retry, never a refusal of the event.
+#[derive(Debug)]
+pub(crate) struct StoreUnavailable(pub(crate) String);
+
+impl std::fmt::Display for StoreUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StoreUnavailable {}
+
+/// Whether the signer of `event` may open every topic `entries` name: each
+/// one's `h` is a team (or group) they read, as a member or because it is
+/// open, an agent where its owner does (the write gate's test, with no role
+/// needed), each team checked once. A topic with no `h` is the workspace's,
+/// open to everyone who got past its gate, and goes on to the home rule.
+///
+/// When `held_or_refused`, a topic address the relay holds nothing at (or
+/// only deleted), and an id it holds no file at, are refused as a topic the
+/// signer cannot open, so the answer never says whether one exists;
+/// otherwise they are skipped, so a listing can still be cleaned of them.
+async fn may_open_topics(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    entries: &[&FolderEntry],
+    held_or_refused: bool,
+    holders: &buzz_core::listing::Holders,
+) -> anyhow::Result<bool> {
+    let held = live_topics(tenant, state, entries, holders).await?;
+    let mut teams = Vec::new();
+    for entry in entries {
+        if held_or_refused && entry.tag == "o" && holders.address_of(&entry.value).is_none() {
+            return Ok(false);
+        }
+        let Some(address) = topic_address_of(entry, holders) else {
+            continue;
+        };
+        let Some((topic, _)) = held.iter().find(|(_, held)| held == address) else {
+            if held_or_refused {
+                return Ok(false);
+            }
+            continue;
+        };
+        teams.extend(extract_h_tag_channel(&topic.event));
+    }
+    teams.sort_unstable();
+    teams.dedup();
+    for h in teams {
+        match super::ingest::check_channel_membership(
+            tenant.community(),
+            state,
+            h,
+            &event.pubkey.to_bytes(),
+            None,
+            super::ingest::ChannelWrite::Membership,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(reason) if reason.starts_with("error: ") => {
+                return Err(StoreUnavailable(reason).into())
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// Whether an archived team keeps `changed` as they are: they name one of its
@@ -2288,12 +2458,12 @@ async fn apply_folder_command(
     if buzz_core::listing::touches_roles(&current, &next, named, &holders)
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
-        anyhow::bail!("{ONLY_MEMBERS_MARK}: not applied");
+        anyhow::bail!("{}: not applied", Code::NotMember.refuse(ONLY_MEMBERS_MARK));
     }
     // Another team may have listed the topic since, under its own lock, or
     // the team been archived.
     if let Some(reason) =
-        list_change_refusal(tenant, state, channel_id, op, &current, named, &holders).await?
+        list_change_refusal(tenant, state, event, channel_id, &current, &holders).await?
     {
         anyhow::bail!("{reason}: not applied");
     }
@@ -2894,6 +3064,11 @@ pub(crate) struct PutUserPlan {
     targets: Vec<(PutUserTarget, Option<String>)>,
 }
 
+/// The start of a `kind:9000` refusal naming several people, all refused for
+/// reasons with no one code, before the JSON report of each person's reason.
+/// Its first word is not followed by `: `, so no app reads it as a code.
+const NOBODY_ADDED: &str = "nobody is added";
+
 /// Validate a kind:9000 before storage, person by person, so one refused
 /// person does not refuse the others. Refuses the event only when the event
 /// itself is bad or nobody it names may be added.
@@ -2910,7 +3085,7 @@ pub(crate) async fn validate_put_user(
         .await
         .map_err(|_| anyhow::anyhow!("channel not found"))?;
     if channel.archived_at.is_some() {
-        anyhow::bail!("channel is archived");
+        anyhow::bail!(flag_archived(tenant, state, channel_id).await?);
     }
     // Estiva: an add goes into a team only — a stream or forum holding its
     // relay-signed listing (SPEC §3.3) — never a DM or another group, so an
@@ -2977,9 +3152,9 @@ pub(crate) async fn validate_put_user(
                 .is_in_company(tenant.community(), &target_hex)
                 .await?;
         let outcome = if service {
-            Err(SERVICE_ON_NO_TEAM.to_string())
+            Err(Code::ServiceKey.refuse(SERVICE_ON_NO_TEAM))
         } else if outsider {
-            Err(COMPANY_FOLDER_ONLY_THE_COMPANY.to_string())
+            Err(Code::NotInCompany.refuse(COMPANY_FOLDER_ONLY_THE_COMPANY))
         } else {
             match decision {
                 Err(denied) => Err(denied.to_string()),
@@ -3022,11 +3197,22 @@ pub(crate) async fn validate_put_user(
         if let [(_, Some(reason))] = checked.as_slice() {
             anyhow::bail!("{reason}");
         }
+        // Everyone refused for one code: the refusal carries it, before the
+        // report. Otherwise it is uncoded, and says so in words.
+        let codes: Vec<Option<Code>> = checked
+            .iter()
+            .map(|(_, refusal)| refusal.as_deref().and_then(Code::of))
+            .collect();
         let mut report = PutUserReport::default();
         for (target, refusal) in checked {
             report.reject(&target.pubkey, refusal.unwrap_or_default());
         }
-        anyhow::bail!("{}", report.message());
+        match codes.first().copied().flatten() {
+            Some(code) if codes.iter().all(|c| *c == Some(code)) => {
+                anyhow::bail!(code.refuse(report.json()))
+            }
+            _ => anyhow::bail!("{NOBODY_ADDED} {}", report.json()),
+        }
     }
     Ok(PutUserPlan {
         channel_id,
@@ -3055,10 +3241,14 @@ impl PutUserReport {
         }
     }
 
-    /// The OK message: `members: ` and a JSON object of the non-empty lists.
-    /// Grouping refusals by reason keeps 100 people well under a client's
-    /// receipt size limit.
+    /// The OK message: `members: ` and the report.
     fn message(&self) -> String {
+        format!("members: {}", self.json())
+    }
+
+    /// A JSON object of the non-empty lists. Grouping refusals by reason
+    /// keeps 100 people well under a client's receipt size limit.
+    fn json(&self) -> serde_json::Value {
         let mut report = serde_json::Map::new();
         for (key, pubkeys) in [
             ("added", &self.added),
@@ -3079,7 +3269,7 @@ impl PutUserReport {
                 .collect();
             report.insert("rejected".into(), rejected.into());
         }
-        format!("members: {}", serde_json::Value::Object(report))
+        serde_json::Value::Object(report)
     }
 }
 
@@ -5770,7 +5960,8 @@ mod tests {
 
         for (kind, tags, refused) in [
             (9008, vec![h], true),
-            (9002, vec![h, &["archived", "true"][..]], true),
+            // The flag is `archive-by-field`'s, as on any team.
+            (9002, vec![h, &["archived", "true"][..]], false),
             (9002, vec![h, &["visibility", "private"]], true),
             (9002, vec![h, &["ttl", "3600"]], true),
             (9002, vec![h, &["name", "Estiva HQ"]], false),

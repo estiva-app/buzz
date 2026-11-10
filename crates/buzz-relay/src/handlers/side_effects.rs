@@ -829,13 +829,20 @@ pub async fn validate_admin_event(
         // each person's result for `apply_put_user`.
         9000 => Err(anyhow::anyhow!("kind:9000 requires validate_put_user")),
         9001 => {
-            // REMOVE_USER: self-remove allowed unless actor is the last owner; removing others requires owner/admin
+            // REMOVE_USER: self-remove as kind:9022; removing others requires
+            // owner/admin, or a workspace owner/admin on a team with no owner.
             let target_pubkey =
                 extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
             let members = state.db.get_members(tenant.community(), channel_id).await?;
             if target_pubkey == actor_bytes {
-                // Self-removal: must be an active member, and cannot be the last owner.
-                channel_authz::decide_self_departure(&members, &actor_bytes)?;
+                // Self-removal: must be an active member; only the Company team keeps its last owner.
+                channel_authz::decide_self_departure(&members, &actor_bytes, channel.company)?;
+                Ok(())
+            } else if state
+                .db
+                .acts_as_owner_of_ownerless(tenant.community(), channel_id, &actor_bytes)
+                .await?
+            {
                 Ok(())
             } else {
                 match channel_authz::classify_remove_other(&members, &actor_bytes) {
@@ -1204,10 +1211,10 @@ pub async fn validate_admin_event(
             Ok(())
         }
         9022 => {
-            // LEAVE_REQUEST: must be an active member, and cannot be the last owner.
-            // Identical rule to kind:9001 self-removal, including its wording.
+            // LEAVE_REQUEST: must be an active member; only the Company team
+            // keeps its last owner. Identical rule to kind:9001 self-removal.
             let members = state.db.get_members(tenant.community(), channel_id).await?;
-            channel_authz::decide_self_departure(&members, &actor_bytes)?;
+            channel_authz::decide_self_departure(&members, &actor_bytes, channel.company)?;
             Ok(())
         }
         _ => Ok(()),
@@ -1574,6 +1581,15 @@ async fn may_change_group_settings(
     if members
         .iter()
         .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
+    {
+        return Ok(true);
+    }
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+    if !members.iter().any(|m| m.role == "owner")
+        && state
+            .db
+            .acts_as_owner_of_ownerless(tenant.community(), channel_id, actor)
+            .await?
     {
         return Ok(true);
     }
@@ -2113,14 +2129,25 @@ async fn team_is_archived(
     {
         return Ok(true);
     }
-    let admins = state
-        .db
-        .get_members(tenant.community(), team)
-        .await?
+    let members = state.db.get_members(tenant.community(), team).await?;
+    let ownerless = !members.iter().any(|m| m.role == "owner");
+    let mut admins: Vec<Vec<u8>> = members
         .into_iter()
         .filter(|m| m.role == "owner" || m.role == "admin")
         .map(|m| m.pubkey)
         .collect();
+    // A team with no owner is looked after by the workspace's owners and
+    // admins, whose archive counts as its own owners' would.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+    if ownerless {
+        for steward in state.db.list_relay_members(tenant.community()).await? {
+            if steward.role == "owner" || steward.role == "admin" {
+                if let Ok(pubkey) = hex::decode(&steward.pubkey) {
+                    admins.push(pubkey);
+                }
+            }
+        }
+    }
     let address = format!(
         "{}:{}:{team}",
         buzz_core::kind::KIND_NIP29_GROUP_METADATA,
@@ -3126,12 +3153,24 @@ pub(crate) async fn validate_put_user(
     // order `put_members` writes them in: an heir named first lets the sole
     // owner step down after, and an owner who steps down can't then grant an
     // elevated role.
+    //
+    // On a team with no owner, a workspace owner or admin acts as its owner
+    // for the whole event, decided once as `put_members` decides it.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+    let actor_looks_after = state
+        .db
+        .acts_as_owner_of_ownerless(tenant.community(), channel_id, &actor_bytes)
+        .await?;
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
-        let actor_role: Option<MemberRole> = members
-            .iter()
-            .find(|m| m.pubkey == actor_bytes)
-            .and_then(|m| m.role.parse().ok());
+        let actor_role: Option<MemberRole> = if actor_looks_after {
+            Some(MemberRole::Owner)
+        } else {
+            members
+                .iter()
+                .find(|m| m.pubkey == actor_bytes)
+                .and_then(|m| m.role.parse().ok())
+        };
         let decision = channel_authz::decide_put_user(
             &channel.visibility,
             join_role,
@@ -3431,17 +3470,8 @@ async fn handle_remove_user(
     let target_pubkey = extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
-    // Guard: prevent last-owner orphaning on self-removal (kind 9001).
-    if target_pubkey == actor_bytes {
-        let members = state
-            .db
-            .get_members_for_event_write(tenant.community(), channel_id)
-            .await?;
-        if channel_authz::is_sole_owner(&members, &actor_bytes) {
-            return Err(ChannelAuthzError::LastOwnerRemovalTransferFirst.into());
-        }
-    }
-
+    // A team's last owner may leave it; `remove_member` keeps the Company
+    // team's last owner and refuses removing anyone else's last owner.
     state
         .db
         .remove_member(tenant.community(), channel_id, &target_pubkey, &actor_bytes)
@@ -4216,15 +4246,8 @@ async fn handle_leave_request(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
-    // Guard: prevent last-owner orphaning on leave.
-    let members = state
-        .db
-        .get_members_for_event_write(tenant.community(), channel_id)
-        .await?;
-    if channel_authz::is_sole_owner(&members, &actor_bytes) {
-        return Err(ChannelAuthzError::LastOwnerRemovalTransferFirst.into());
-    }
-
+    // A team's last owner may leave it; `remove_member` keeps the Company
+    // team's last owner.
     state
         .db
         .remove_member(tenant.community(), channel_id, &actor_bytes, &actor_bytes)

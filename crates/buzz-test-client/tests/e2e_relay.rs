@@ -2483,22 +2483,18 @@ async fn promote_co_owner(url: &str, channel_id: &str, owner: &Keys, co_owner: &
     );
 }
 
-/// Binds kind:9001's production `validate_admin_event` call to the WebSocket
-/// OK frame. The DB applier has a different rejection message, so this exact
-/// historical result can only come from the pre-storage relay validator.
+/// A team's last owner may leave it (Estiva TEA-10): kind:9001 self-removal
+/// passes the pre-storage validator and the DB applier, end to end.
 #[tokio::test]
 #[ignore]
-async fn test_nip29_departure_wire_kind_9001_sole_owner_rejected() {
+async fn test_nip29_departure_wire_kind_9001_sole_owner_leaves() {
     let url = relay_url();
     let owner = Keys::generate();
     let channel_id = create_test_channel(&owner).await;
 
     let result = self_departure_ws(&url, &channel_id, &owner, 9001).await;
 
-    assert_eq!(
-        result,
-        (false, "invalid: cannot remove the last owner".to_string())
-    );
+    assert_eq!(result, (true, String::new()));
 }
 
 /// An open channel lets the nonmember event reach the per-kind validator; a
@@ -2533,21 +2529,17 @@ async fn test_nip29_departure_wire_kind_9001_co_owner_allowed() {
     assert_eq!(result, (true, String::new()));
 }
 
-/// Binds kind:9022's distinct production `validate_admin_event` call to the
-/// same historical WebSocket rejection contract as self-removal.
+/// kind:9022 takes the same path as self-removal: a team's last owner leaves.
 #[tokio::test]
 #[ignore]
-async fn test_nip29_departure_wire_kind_9022_sole_owner_rejected() {
+async fn test_nip29_departure_wire_kind_9022_sole_owner_leaves() {
     let url = relay_url();
     let owner = Keys::generate();
     let channel_id = create_test_channel(&owner).await;
 
     let result = self_departure_ws(&url, &channel_id, &owner, 9022).await;
 
-    assert_eq!(
-        result,
-        (false, "invalid: cannot remove the last owner".to_string())
-    );
+    assert_eq!(result, (true, String::new()));
 }
 
 #[tokio::test]
@@ -2651,9 +2643,11 @@ async fn test_nip29_departure_wire_archived_channel_allows_self_leave() {
         );
     }
 
-    let (accepted, msg) = self_departure_ws(&url, &channel_id, &owner, 9022).await;
-    assert!(!accepted, "the last owner must not leave");
-    assert!(msg.contains("last owner"), "{msg}");
+    assert_eq!(
+        self_departure_ws(&url, &channel_id, &owner, 9022).await,
+        (true, String::new()),
+        "the last owner leaves an archived channel too"
+    );
 }
 
 /// Any active member who may write can add any ordinary role to a private

@@ -153,11 +153,11 @@ buzz channels join --channel "$CHANNEL_ID" | jq .
 # Expected: {"event_id":"...","accepted":true,"message":"..."}
 
 # channels leave
-# NOTE: Fails with 400 "cannot remove the last owner" if this identity is the
-# sole owner (which it is after channels create). To test leave successfully,
-# first add-member a second pubkey as owner. The relay enforces ≥1 owner.
+# NOTE: A team's sole owner may leave it (Estiva TEA-10); the workspace's owners
+# and admins then look after the team. Only the Company team keeps its last
+# owner, and refuses a leave by anyone in the company (company-team-kept).
 buzz channels leave --channel "$CHANNEL_ID" | jq .
-# Expected: {"event_id":"...","accepted":true,"message":"..."} (or 400 if last owner)
+# Expected: {"event_id":"...","accepted":true,"message":"..."}
 
 # Re-join so we can send messages
 buzz channels join --channel "$CHANNEL_ID" | jq .

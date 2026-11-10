@@ -35,6 +35,9 @@ pub enum Code {
     NotInCompany,
     /// The change puts a service key on a team.
     ServiceKey,
+    /// A `member:<P>` or `follow:<P>` change does not carry `["p", P]`, with
+    /// `P` a lowercase hex key.
+    PersonNotNamed,
 }
 
 impl Code {
@@ -51,6 +54,7 @@ impl Code {
             Self::CompanyTeamKept => "company-team-kept",
             Self::NotInCompany => "not-in-company",
             Self::ServiceKey => "service-key",
+            Self::PersonNotNamed => "person-not-named",
         }
     }
 
@@ -82,6 +86,7 @@ impl Code {
             Self::CompanyTeamKept,
             Self::NotInCompany,
             Self::ServiceKey,
+            Self::PersonNotNamed,
         ]
         .into_iter()
         .find(|code| {

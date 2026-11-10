@@ -1351,6 +1351,9 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
         if let Some(prev) = prev {
             tags.push(t(&["prev", &prev.id.to_hex()]));
         }
+        if let Some(person) = field.strip_prefix("member:") {
+            tags.push(t(&["p", person]));
+        }
         sign(1851, tags, "", at)
     };
     let member = format!("member:{}", f.peer.public_key().to_hex());

@@ -130,6 +130,44 @@ async fn only_p_sets_follow_p() {
     }
 }
 
+/// ALO-19 (Miky, 2026-11-10): a `member:<P>` or `follow:<P>` change names
+/// its person in `["p", P]`, so the person is told; the relay refuses one
+/// without it, and takes the same change with it.
+/// Mutation: drop the `p` check in `membership_change_refusal` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_membership_change_names_its_person() {
+    let (state, tenant, owner, outsider, team) = team("member-p").await;
+    let h = team.to_string();
+    let topic = format!("30840:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let person = Keys::generate().public_key().to_hex();
+    let me = outsider.public_key().to_hex();
+    let (member, follow) = (format!("member:{person}"), format!("follow:{me}"));
+    let want = "invalid: a membership change names its person in a p tag";
+    // (signer, field, value, p, the refusal or None)
+    for (keys, field, value, p, refusal) in [
+        (&owner, &member, "true", None, Some(want)),
+        (&owner, &member, "true", Some(&me), Some(want)),
+        (&outsider, &follow, "all", None, Some(want)),
+        (&owner, &member, "true", Some(&person), None),
+        (&outsider, &follow, "all", Some(&me), None),
+    ] {
+        let mut tags: Vec<&[&str]> = vec![];
+        let (a, f, v, hh) = (["a", &topic], ["field", field], ["value", value], ["h", &h]);
+        tags.extend([&a[..], &f[..], &v[..], &hh[..]]);
+        let pt;
+        if let Some(p) = p {
+            pt = ["p", p.as_str()];
+            tags.push(&pt[..]);
+        }
+        let result = send(&state, &tenant, keys, 1851, &tags).await;
+        match refusal {
+            Some(want) => refused(&result, want),
+            None => accepted(&result),
+        }
+    }
+}
+
 /// Somebody not in a team cannot add anyone to it; once they join, they can.
 /// Mutation: let a non-member add where joining gives `member` (Buzz) → RED.
 #[tokio::test]

@@ -74,8 +74,10 @@ pub fn is_member_field(name: &str) -> bool {
 /// wrong way (§11.8), whatever its `a` names — a team's chat is its `39000`
 /// address, which [`parse_change`] does not keep: a `member:` or `follow:`
 /// inside a `set`; a `follow:<P>` not signed by `P`, where `P` is the
-/// signer's lowercase hex exactly; and a `follow:<P>` whose value is not
-/// `all`, `important` or empty, since not following is never public.
+/// signer's lowercase hex exactly; a `follow:<P>` whose value is not
+/// `all`, `important` or empty, since not following is never public; and a
+/// `member:<P>` or `follow:<P>` without `["p", P]`, so the person it names is
+/// told (ALO-19, Miky 2026-11-10).
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-level-on-a-place-is-theirs-alone.md
 pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<String> {
     let named = |name: &'static str| {
@@ -89,19 +91,27 @@ pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<S
         return Some(invalid("member: and follow: are never in a set"));
     }
     for name in named("field").filter_map(|t| t.get(1)) {
-        let Some(person) = name.strip_prefix(FOLLOW_PREFIX) else {
+        if let Some(person) = name.strip_prefix(FOLLOW_PREFIX) {
+            if person != signer {
+                return Some("restricted: only the person a follow: field names may set it".into());
+            }
+            match named("value")
+                .next()
+                .and_then(|t| t.get(1))
+                .map(String::as_str)
+            {
+                Some("all" | "important" | "") => {}
+                _ => return Some(invalid("follow: is all, important or empty")),
+            }
+        }
+        let Some(person) = name
+            .strip_prefix("member:")
+            .or_else(|| name.strip_prefix(FOLLOW_PREFIX))
+        else {
             continue;
         };
-        if person != signer {
-            return Some("restricted: only the person a follow: field names may set it".into());
-        }
-        match named("value")
-            .next()
-            .and_then(|t| t.get(1))
-            .map(String::as_str)
-        {
-            Some("all" | "important" | "") => {}
-            _ => return Some(invalid("follow: is all, important or empty")),
+        if !named("p").any(|t| t.get(1).is_some_and(|p| p == person)) {
+            return Some(invalid("a membership change names its person in a p tag"));
         }
     }
     None
@@ -1021,6 +1031,7 @@ mod tests {
                 &["field", &format!("follow:{who}")],
                 &["value", value],
                 &["h", FOLDER],
+                &["p", who],
             ])
         };
         let a = addr();
@@ -1059,6 +1070,7 @@ mod tests {
                     &["a", &a],
                     &["field", &format!("member:{other}")],
                     &["value", "true"],
+                    &["p", &other],
                 ]),
                 None,
             ),
@@ -1074,5 +1086,47 @@ mod tests {
             }
         }
         assert!(is_member_field(&format!("follow:{me}")));
+    }
+
+    /// ALO-19 (Miky, 2026-11-10): a `member:<P>` or `follow:<P>` change
+    /// carries `["p", P]`, so the person it names is told; one without it,
+    /// or whose `p` names somebody else, is refused.
+    /// Mutation: drop the `p` check in `membership_change_refusal` → RED.
+    #[test]
+    fn a_membership_change_names_its_person_in_a_p_tag() {
+        let me = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let a = addr();
+        let change = |field: String, value: &str, p: Option<&str>| {
+            let mut t = tags(&[
+                &["a", &a],
+                &["field", &field],
+                &["value", value],
+                &["h", FOLDER],
+            ]);
+            if let Some(p) = p {
+                t.push(vec!["p".into(), p.into()]);
+            }
+            t
+        };
+        let refusal = Some(invalid("a membership change names its person in a p tag"));
+        let member = || format!("member:{other}");
+        let follow = || format!("follow:{me}");
+        for (t, want) in [
+            (change(member(), "true", Some(&other)), None),
+            (change(member(), "false", Some(&other)), None),
+            (change(member(), "true", None), refusal.clone()),
+            (change(member(), "true", Some(&me)), refusal.clone()),
+            (
+                change(member(), "true", Some(&other.to_uppercase())),
+                refusal.clone(),
+            ),
+            (change(follow(), "all", Some(&me)), None),
+            (change(follow(), "all", None), refusal.clone()),
+            (change(follow(), "important", Some(&other)), refusal.clone()),
+            (change("title".into(), "x", None), None),
+        ] {
+            assert_eq!(membership_change_refusal(&me, &t), want, "{t:?}");
+        }
     }
 }

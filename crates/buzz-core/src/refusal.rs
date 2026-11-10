@@ -67,6 +67,31 @@ impl Code {
     pub fn refuse(self, sentence: impl Display) -> String {
         format!("{}: {}: {sentence}", self.prefix(), self.as_str())
     }
+
+    /// The code `reason` starts with, when it is one of these, after its
+    /// prefix.
+    pub fn of(reason: &str) -> Option<Self> {
+        [
+            Self::Archived,
+            Self::NotMember,
+            Self::Changed,
+            Self::NotHome,
+            Self::LeavesByMoving,
+            Self::AuthorListsFirst,
+            Self::ArchiveByField,
+            Self::CompanyTeamKept,
+            Self::NotInCompany,
+            Self::ServiceKey,
+        ]
+        .into_iter()
+        .find(|code| {
+            reason
+                .strip_prefix(code.prefix())
+                .and_then(|rest| rest.strip_prefix(": "))
+                .and_then(|rest| rest.strip_prefix(code.as_str()))
+                .is_some_and(|rest| rest.starts_with(": "))
+        })
+    }
 }
 
 /// `reason` as a rule refusal: `invalid: ` before it, unless it already
@@ -108,26 +133,22 @@ mod tests {
     }
 
     #[test]
-    fn every_code_fits_the_grammar() {
-        for code in [
-            Code::Archived,
-            Code::NotMember,
-            Code::Changed,
-            Code::NotHome,
-            Code::LeavesByMoving,
-            Code::AuthorListsFirst,
-            Code::ArchiveByField,
-            Code::CompanyTeamKept,
-            Code::NotInCompany,
-            Code::ServiceKey,
+    fn a_refusal_tells_its_code() {
+        assert_eq!(
+            Code::of(&Code::ServiceKey.refuse("x")),
+            Some(Code::ServiceKey)
+        );
+        assert_eq!(
+            Code::of(&Code::NotMember.refuse("x")),
+            Some(Code::NotMember)
+        );
+        for uncoded in [
+            "invalid: channel not found",
+            "invalid: not-member: wrong prefix",
+            "policy:nobody — this agent has disabled external channel additions",
+            "invalid: archived",
         ] {
-            let s = code.as_str();
-            assert!(s.starts_with(|c: char| c.is_ascii_lowercase()), "{s}");
-            assert!(
-                s.chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
-                "{s}"
-            );
+            assert_eq!(Code::of(uncoded), None, "{uncoded}");
         }
     }
 }

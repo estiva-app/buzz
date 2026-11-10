@@ -1027,6 +1027,15 @@ fn rule_refusal(reason: impl std::fmt::Display) -> IngestError {
     IngestError::Rejected(buzz_core::refusal::invalid(reason))
 }
 
+/// A validator's error as the client hears it: a refusal, or the relay's own
+/// error when a check could not read the store, so the client may retry.
+fn validation_error(error: anyhow::Error) -> IngestError {
+    match error.downcast_ref::<crate::handlers::side_effects::StoreUnavailable>() {
+        Some(unavailable) => IngestError::Internal(unavailable.to_string()),
+        None => rule_refusal(error),
+    }
+}
+
 /// The channel write gate: member OR open-visibility channel, plus, for
 /// [`ChannelWrite::Post`], the role-table write rule ([`may_post`]).
 ///
@@ -3355,26 +3364,26 @@ async fn ingest_event_inner(
         Some(
             crate::handlers::side_effects::validate_put_user(tenant, &event, state)
                 .await
-                .map_err(rule_refusal)?,
+                .map_err(validation_error)?,
         )
     } else {
         if crate::handlers::side_effects::is_admin_kind(kind_u32) {
             crate::handlers::side_effects::validate_admin_event(tenant, kind_u32, &event, state)
                 .await
-                .map_err(rule_refusal)?;
+                .map_err(validation_error)?;
         }
         if kind_u32 == buzz_core::kind::KIND_FOLDER_COMMAND {
             // A move writes the source's list too: the same gates as a write
             // in it (token scope, membership or an open team, not archived),
             // as the `h` gate covers the target.
-            folder_move = crate::handlers::side_effects::move_source(&event)
-                .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            folder_move =
+                crate::handlers::side_effects::move_source(&event).map_err(rule_refusal)?;
             if let Some(source) = folder_move {
                 check_channel_write(tenant, state, &auth, source).await?;
             }
             crate::handlers::side_effects::validate_folder_command(tenant, &event, state)
                 .await
-                .map_err(rule_refusal)?;
+                .map_err(validation_error)?;
         }
         None
     };
@@ -3402,7 +3411,7 @@ async fn ingest_event_inner(
         }
         crate::handlers::side_effects::validate_standard_deletion_event(tenant, &event, state)
             .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+            .map_err(rule_refusal)?;
     }
 
     if channel_id.is_some() {
@@ -7470,13 +7479,24 @@ mod postgres_tests {
         db_url: &str,
         role: &str,
     ) -> Result<sqlx::PgPool, sqlx::Error> {
+        table_blind_pool(admin, db_url, role, "channels").await
+    }
+
+    /// A pool whose connections run as `role`, which can do everything ingest
+    /// needs except `SELECT` on `table`.
+    async fn table_blind_pool(
+        admin: &sqlx::PgPool,
+        db_url: &str,
+        role: &str,
+        table: &str,
+    ) -> Result<sqlx::PgPool, sqlx::Error> {
         for q in [
             format!("GRANT USAGE ON SCHEMA public TO {role}"),
             format!(
                 "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {role}"
             ),
             format!("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}"),
-            format!("REVOKE SELECT ON channels FROM {role}"),
+            format!("REVOKE SELECT ON {table} FROM {role}"),
             format!("GRANT {role} TO CURRENT_USER"),
         ] {
             role_sql(admin, q).await?;
@@ -7719,6 +7739,83 @@ mod postgres_tests {
             }
             Err(other) => panic!("a failed source lookup must be internal, got {other:?}"),
             Ok(_) => panic!("a failed source lookup must deny the move, got accepted"),
+        }
+    }
+
+    /// A database error in a list command's topic-access check is the
+    /// relay's, so the client may retry: never a refusal (TEA-9). The command
+    /// goes through the validation ingest runs and the mapping it answers
+    /// with (`validation_error`); the ingest gates before it read the same
+    /// table, so they are left out. Only the access check on the topic's own
+    /// team reads `channel_members` here, which fails.
+    /// Mutation: map every validation error through `rule_refusal` → the
+    /// client is told `error: database error…` as a refusal → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_failed_topic_access_lookup_is_internal() {
+        use crate::handlers::group_state_postgres_tests as group;
+        use nostr::{Keys, Tag};
+
+        let db_url = std::env::var("BUZZ_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .unwrap_or_else(|_| "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string()); // sadscan:disable np.postgres.1
+        let admin = sqlx::PgPool::connect(&db_url)
+            .await
+            .expect("connect test Postgres");
+        let role = format!("access_probe_{}", Uuid::new_v4().simple());
+        create_role(&admin, &role)
+            .await
+            .expect("create restricted role");
+
+        let outcome = async {
+            let healthy = group::state().await;
+            let tenant = group::community(&healthy, "access-probe").await;
+            let (owner, stranger) = (Keys::generate(), Keys::generate());
+            let team = group::create_team(&healthy, &tenant, &owner, &[]).await;
+            let private =
+                group::create_team(&healthy, &tenant, &stranger, &[&["visibility", "private"]])
+                    .await;
+            let d = Uuid::new_v4().to_string();
+            let topic = EventBuilder::new(Kind::Custom(30840), "")
+                .tags([
+                    Tag::parse(["d", &d]).unwrap(),
+                    Tag::parse(["h", &private.to_string()]).unwrap(),
+                ])
+                .sign_with_keys(&stranger)
+                .expect("sign topic");
+            let made = ingest_event(&healthy, &tenant, topic, group::http_auth(&stranger))
+                .await
+                .expect("topic");
+            assert!(made.accepted, "{}", made.message);
+
+            let restricted = table_blind_pool(&admin, &db_url, &role, "channel_members").await?;
+            let failing = build_canvas_ingest_state(&db_url, &restricted).await;
+            let add = EventBuilder::new(Kind::Custom(1852), "")
+                .tags([
+                    Tag::parse(["h", &team.to_string()]).unwrap(),
+                    Tag::parse(["op", "add"]).unwrap(),
+                    Tag::parse(["o", &d]).unwrap(),
+                ])
+                .sign_with_keys(&owner)
+                .expect("sign add");
+            let result =
+                crate::handlers::side_effects::validate_folder_command(&tenant, &add, &failing)
+                    .await
+                    .map_err(validation_error);
+            restricted.close().await;
+            Ok::<_, sqlx::Error>(result)
+        }
+        .await;
+
+        drop_role(&admin, &role)
+            .await
+            .expect("drop restricted role");
+        match outcome.expect("test setup") {
+            Err(IngestError::Internal(reason)) => {
+                assert!(reason.starts_with("error: database error"), "{reason}")
+            }
+            Err(other) => panic!("a failed access lookup must be internal, got {other:?}"),
+            Ok(()) => panic!("a failed access lookup must not pass"),
         }
     }
 

@@ -255,7 +255,7 @@ mod row_zero_host_binding {
     /// run *before* the channel-scope branch, so any of them could red this row
     /// while the override path was never reached. To rule that out, the
     /// override assertion below also pins the reason string
-    /// `"restricted: not a channel member"` — the exact
+    /// `"restricted: not-member: not a channel member"` — the exact
     /// `IngestError::Rejected` the override path emits. That makes the red mean
     /// "A rejected *because* the host-derived community refused the `#h` claim,"
     /// not merely "A rejected." (Dawn + Mari converged on this independently
@@ -313,7 +313,7 @@ mod row_zero_host_binding {
         // (`bind_community` 404, bridge-auth 403, NIP-98 replay, relay
         // membership 403, JSON parse 400) that would red this row while the
         // override path was never reached. The override path emits exactly
-        // `IngestError::Rejected("restricted: not a channel member")`:
+        // `IngestError::Rejected("restricted: not-member: not a channel member")`:
         // `get_channel(A, b_ch_id)` returns None against A's community, the
         // open-channel bypass cannot apply, and the host-resolved community
         // refuses the claim. Pinning the reason string converts "A rejected
@@ -322,16 +322,16 @@ mod row_zero_host_binding {
         // prove. (Two cold reviewers, Dawn + Mari, converged on this
         // independently from the sanitization and channels-membership sides.)
         assert!(
-            body_a.contains("restricted: not a channel member"),
+            body_a.contains("restricted: not-member: not a channel member"),
             "row zero violated: A rejected, but not via the channel-scope \
              override branch — body {body_a:?} does not carry the \
-             \"restricted: not a channel member\" reason, so the red could be \
+             \"restricted: not-member: not a channel member\" reason, so the red could be \
              an incidental earlier gate (auth/parse/relay-membership) rather \
              than the host-binding refusing the client-supplied `#h` claim"
         );
 
         // And the rejection must not leak B's existence: the generic
-        // channel-scope rejection ("restricted: not a channel member") reveals
+        // channel-scope rejection ("restricted: not-member: not a channel member") reveals
         // nothing about whether the channel exists elsewhere. The B channel UUID
         // appearing in A's rejection body would itself be a cross-community
         // existence oracle.

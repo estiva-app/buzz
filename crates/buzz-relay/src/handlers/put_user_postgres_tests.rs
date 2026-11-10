@@ -48,6 +48,16 @@ fn report(message: &str) -> serde_json::Value {
     serde_json::from_str(json).expect("members report JSON")
 }
 
+/// The JSON report of a `kind:9000` that refused everyone it names for
+/// reasons with no one code: an uncoded refusal, so the word after `invalid: `
+/// is not followed by `: ` (TEA-9).
+fn refused_report(message: &str) -> serde_json::Value {
+    let json = message
+        .strip_prefix("invalid: nobody is added ")
+        .unwrap_or_else(|| panic!("no refused report: {message}"));
+    serde_json::from_str(json).expect("members report JSON")
+}
+
 async fn role_of(
     state: &AppState,
     tenant: &TenantContext,
@@ -292,9 +302,8 @@ async fn put_user_refuses_the_event_when_nobody_can_be_added() {
         )
         .await,
     );
-    let json = several.strip_prefix("invalid: ").expect("invalid prefix");
     assert_eq!(
-        report(json),
+        refused_report(&several),
         serde_json::json!({
             "rejected": [{
                 "reason": "policy:nobody — this agent has disabled external channel additions",
@@ -526,9 +535,8 @@ async fn put_user_decides_each_person_after_the_ones_before() {
         Err(error) => panic!("expected a rejection, got {error:?}"),
         Ok(result) => panic!("expected a rejection, got OK {}", result.message),
     };
-    let json = refused.strip_prefix("invalid: ").expect("invalid prefix");
     assert_eq!(
-        report(json),
+        refused_report(&refused),
         serde_json::json!({
             "rejected": [
                 {

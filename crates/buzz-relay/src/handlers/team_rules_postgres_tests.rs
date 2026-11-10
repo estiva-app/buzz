@@ -975,14 +975,19 @@ async fn flag_archived(state: &AppState, channel: Uuid) {
 /// setting the groups flag on a team is refused with `archive-by-field`, the
 /// Company team's included (before its own `company-team-kept`), and changes
 /// nothing; on a conversation space, which holds no listing, it lands.
-/// Clearing the flag on a team that carries it lands.
-/// Mutations: drop `refuse_archive_by_flag` in `validate_admin_event` → the
-/// team's flag lands → RED; call it after the Company team's check → the
-/// Company team answers `company-team-kept` → RED.
+/// Somebody who may not change the settings gets the same answer on a team
+/// as on a conversation space. A team carrying the flag refuses a roster
+/// change as a team, and clearing the flag lands. A flag set before the group
+/// became a team, sent again, is a duplicate.
+/// Mutations: drop `refuse_archive_by_flag` → the team's flag lands → RED;
+/// count `archived` again in the Company team's check → the Company team
+/// answers `company-team-kept` → RED; check the flag before authorization →
+/// the outsider is told `archive-by-field` on the team → RED; check it before
+/// the duplicate → the resend is refused → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_team_is_archived_only_by_its_field() {
-    let (state, tenant, owner, _, team) = team("archive-by-field").await;
+    let (state, tenant, owner, outsider, team) = team("archive-by-field").await;
     let space = create_channel(&state, &tenant, &owner, &[]).await;
     let company = create_team(&state, &tenant, &owner, &[]).await;
     crate::handlers::company_folder::mark_company_folder(&state, &tenant, company)
@@ -1019,10 +1024,57 @@ async fn a_team_is_archived_only_by_its_field() {
     accepted(&flag(space, "true").await);
     assert!(archived(space).await);
 
-    // A team that carries the flag can be unfrozen.
+    // Somebody who may not change the settings is told so, team or not.
+    let other_space = create_channel(&state, &tenant, &owner, &[]).await;
+    for channel in [team, other_space] {
+        let tags: [&[&str]; 2] = [&["h", &channel.to_string()], &["archived", "true"]];
+        refused(
+            &send(&state, &tenant, &outsider, 9002, &tags).await,
+            "invalid: actor not authorized",
+        );
+    }
+
+    // A team that carries the flag says so as a team, and can be unfrozen.
     flag_archived(&state, team).await;
+    let h = team.to_string();
+    let outsider_hex = outsider.public_key().to_hex();
+    let want = format!("invalid: archived: team {team} is archived");
+    for kind in [9000, 9001] {
+        coded(
+            &send(
+                &state,
+                &tenant,
+                &owner,
+                kind,
+                &[&["h", &h], &["p", &outsider_hex]],
+            )
+            .await,
+            &want,
+        );
+    }
     accepted(&flag(team, "false").await);
     assert!(!archived(team).await);
+
+    // A `kind:9002` stored before its group became a team is answered as the
+    // duplicate it is when sent again.
+    let became = create_channel(&state, &tenant, &owner, &[]).await;
+    let first = signed(
+        &owner,
+        9002,
+        &[&["h", &became.to_string()], &["archived", "true"]],
+    );
+    let resend = || ingest_event(&state, &tenant, first.clone(), http_auth(&owner));
+    accepted(&resend().await);
+    accepted(&flag(became, "false").await);
+    start_listing(&state, &tenant, &owner, became).await;
+    match resend().await {
+        Ok(ok) => assert!(
+            ok.accepted && ok.message.starts_with("duplicate:"),
+            "{}",
+            ok.message
+        ),
+        Err(error) => panic!("a resend is a duplicate: {error:?}"),
+    }
 }
 
 /// A topic the signer cannot open is never listed (TEA-9, decided at
@@ -1031,11 +1083,12 @@ async fn a_team_is_archived_only_by_its_field() {
 /// an address the relay holds nothing at, and changes no list; so is a remove
 /// of a listed topic the remover cannot open. The access answer comes before
 /// every other, the archive's included, so none tells whether a topic exists.
-/// A topic in an open team passes on to the home rule, and a remove of an
-/// address the relay holds nothing at lands (clean-up).
-/// Mutation: drop the `may_open_topics` check in `list_change_refusal` → the
+/// An add or set of an id the relay holds no file at answers the same. A
+/// topic in an open team passes on to the home rule, and a remove of an
+/// address or id the relay holds nothing at lands (clean-up).
+/// Mutations: drop the `may_open_topics` check in `list_change_refusal` → the
 /// private topic's add is refused `not-home` instead, and the missing one
-/// lands → RED.
+/// lands → RED; take an unheld `o` as a plain entry → its add lands → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_topic_you_cannot_open_is_never_listed() {
@@ -1050,6 +1103,8 @@ async fn a_topic_you_cannot_open_is_never_listed() {
         stranger.public_key().to_hex(),
         Uuid::new_v4()
     );
+    // An id the relay holds no file at answers as a hidden topic's id does.
+    let unknown = Uuid::new_v4().to_string();
     let want = "restricted: not-member: you may list only a topic you can open";
     for (op, entry) in [
         ("add", ["a", hidden.as_str()]),
@@ -1057,6 +1112,8 @@ async fn a_topic_you_cannot_open_is_never_listed() {
         ("set", ["a", hidden.as_str()]),
         ("add", ["a", nothing.as_str()]),
         ("set", ["a", nothing.as_str()]),
+        ("add", ["o", unknown.as_str()]),
+        ("set", ["o", unknown.as_str()]),
     ] {
         coded(
             &command(&state, &tenant, &owner, &h, op, &[&entry]).await,
@@ -1069,8 +1126,9 @@ async fn a_topic_you_cannot_open_is_never_listed() {
         &command(&state, &tenant, &owner, &h, "add", &[&["a", &visible]]).await,
         "invalid: not-home: ",
     );
-    // A listing is cleaned of an address the relay holds nothing at.
+    // A listing is cleaned of an address or an id the relay holds nothing at.
     accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &nothing]]).await);
+    accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["o", &unknown]]).await);
     // The write gate's own refusal carries the same code.
     coded(
         &command(
@@ -1200,7 +1258,10 @@ async fn with_no_company_team_only_the_author_lists_a_topic_first() {
 /// Each Company team refusal carries its code (TEA-7's rules, TEA-9's
 /// codes): a ttl on the Company team is `company-team-kept`, someone not in
 /// the company put on it is `not-in-company`, and a service key put on any
-/// team is `service-key`.
+/// team is `service-key`, also when a `kind:9000` names several and all are
+/// refused for it.
+/// Mutation: answer an all-refused `kind:9000` with an uncoded report → the
+/// two service keys answer without `service-key` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn each_company_team_refusal_carries_its_code() {
@@ -1233,29 +1294,185 @@ async fn each_company_team_refusal_carries_its_code() {
         .await,
         "invalid: not-in-company: only someone in the company is on the Company team",
     );
-    let service = Keys::generate().public_key().to_hex();
-    let admitted = state
-        .db
-        .admit_relay_member(
-            tenant.community(),
-            &service,
-            "member",
-            true,
-            None,
-            &state.relay_keypair,
-        )
-        .await
-        .expect("admit a service key");
-    assert!(admitted.outcome, "the service key is admitted");
+    let mut services = Vec::new();
+    for _ in 0..2 {
+        let service = Keys::generate().public_key().to_hex();
+        let admitted = state
+            .db
+            .admit_relay_member(
+                tenant.community(),
+                &service,
+                "member",
+                true,
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .expect("admit a service key");
+        assert!(admitted.outcome, "the service key is admitted");
+        services.push(service);
+    }
+    let h = team.to_string();
     coded(
         &send(
             &state,
             &tenant,
             &owner,
             9000,
-            &[&["h", &team.to_string()], &["p", &service]],
+            &[&["h", &h], &["p", &services[0]]],
         )
         .await,
         "invalid: service-key: a key that only does a job is on no team",
     );
+    // Several people all refused for one code: the report carries it.
+    let both: [&[&str]; 3] = [&["h", &h], &["p", &services[0]], &["p", &services[1]]];
+    coded(
+        &send(&state, &tenant, &owner, 9000, &both).await,
+        "invalid: service-key: {",
+    );
+}
+
+/// The owner's team, a stranger's topic made in the stranger's private team
+/// and listed on the owner's team by the stranger (added to it for that), and
+/// the topic's id: a topic the owner's team lists but the owner cannot open.
+async fn a_hidden_topic_on_the_team(
+    label: &str,
+) -> (Arc<AppState>, TenantContext, Keys, Uuid, String) {
+    let (state, tenant, owner, stranger, team) = team(label).await;
+    let h = team.to_string();
+    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
+    let private_h = private.to_string();
+    let (hidden_d, _) = new_topic(&state, &tenant, &stranger, &private_h).await;
+    let stranger_hex = stranger.public_key().to_hex();
+    let add: [&[&str]; 2] = [&["h", &h], &["p", &stranger_hex]];
+    accepted(&send(&state, &tenant, &owner, 9000, &add).await);
+    let listed: [&[&str]; 1] = [&["o", &hidden_d]];
+    accepted(&command(&state, &tenant, &stranger, &private_h, "add", &listed).await);
+    let moved: [&[&str]; 2] = [&["from", &private_h], &["o", &hidden_d]];
+    accepted(&command(&state, &tenant, &stranger, &h, "move", &moved).await);
+    (state, tenant, owner, team, hidden_d)
+}
+
+/// A move into an archived team gives the same answer for a topic the signer
+/// cannot open as for one that does not exist (TEA-9 security review): the
+/// source's list decides `changed` first, and the archive answers only for
+/// what moves.
+/// Mutation: run `archive_keeps` over every named entry before `moved()` in
+/// `plan_move` → the private topic answers `archived`, the missing one
+/// `changed` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_move_into_an_archived_team_says_nothing_of_a_topic_you_cannot_open() {
+    let (state, tenant, owner, stranger, archived) = team("move-oracle").await;
+    let source = create_team(&state, &tenant, &owner, &[]).await;
+    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
+    let (_, hidden) = new_topic(&state, &tenant, &stranger, &private.to_string()).await;
+    let nothing = format!(
+        "30840:{}:{}",
+        stranger.public_key().to_hex(),
+        Uuid::new_v4()
+    );
+    let (h, from) = (archived.to_string(), source.to_string());
+    let relay = state.relay_keypair.public_key().to_hex();
+    let address = format!("39000:{relay}:{h}");
+    let archive: [&[&str]; 4] = [
+        &["a", &address],
+        &["field", "archived"],
+        &["value", "true"],
+        &["h", &h],
+    ];
+    accepted(&send(&state, &tenant, &owner, 1851, &archive).await);
+    for topic in [&hidden, &nothing] {
+        let tags: [&[&str]; 2] = [&["from", &from], &["a", topic]];
+        coded(
+            &command(&state, &tenant, &owner, &h, "move", &tags).await,
+            "invalid: changed: the team a move leaves does not list ",
+        );
+    }
+}
+
+/// A `set` that leaves out a listed topic the signer cannot open is refused
+/// `not-member`, as a `remove` of it is, and changes no list (TEA-9 security
+/// review).
+/// Mutation: check only the entries a `set` adds in `list_change_refusal` →
+/// the set answers `leaves-by-moving` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_set_never_takes_off_a_topic_you_cannot_open() {
+    let (state, tenant, owner, team, _) = a_hidden_topic_on_the_team("set-hidden").await;
+    let listed = entries(&state, &tenant, team).await;
+    coded(
+        &command(&state, &tenant, &owner, &team.to_string(), "set", &[]).await,
+        "restricted: not-member: you may list only a topic you can open",
+    );
+    assert_eq!(listed, entries(&state, &tenant, team).await);
+}
+
+/// A move lists its topics on the target, so a topic the signer cannot open
+/// does not move, and nothing changes (TEA-9 security review).
+/// Mutation: drop the `may_open_topics` check in `plan_move` → the move lands
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_topic_you_cannot_open_never_moves() {
+    let (state, tenant, owner, team, hidden_d) = a_hidden_topic_on_the_team("move-hidden").await;
+    let other = create_team(&state, &tenant, &owner, &[]).await;
+    let lists = || async {
+        (
+            entries(&state, &tenant, team).await,
+            entries(&state, &tenant, other).await,
+        )
+    };
+    let before = lists().await;
+    let tags: [&[&str]; 2] = [&["from", &team.to_string()], &["o", &hidden_d]];
+    coded(
+        &command(&state, &tenant, &owner, &other.to_string(), "move", &tags).await,
+        "restricted: not-member: you may list only a topic you can open",
+    );
+    assert_eq!(before, lists().await);
+}
+
+/// A topic made with no `h` is anyone's to open in the workspace, and goes
+/// through the home rule like any topic made outside a team (TEA-9 security
+/// review): with no Company team, its author lists it first and another
+/// member is refused `author-lists-first`; with one, it goes home there.
+/// Mutation: refuse a topic with no `h` in `may_open_topics` → every add
+/// answers `not-member` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_topic_with_no_team_is_listed_by_the_home_rule() {
+    let state = state().await;
+    let unteamed = |tenant: TenantContext, keys: Keys| {
+        let state = state.clone();
+        async move {
+            let d = Uuid::new_v4().to_string();
+            let tags: [&[&str]; 2] = [&["d", &d], &["title", "topic"]];
+            accepted(&send(&state, &tenant, &keys, 30840, &tags).await);
+            d
+        }
+    };
+    let (qa1, qa2) = (Keys::generate(), Keys::generate());
+
+    let tenant = community(&state, "unteamed-no-company").await;
+    let h = create_team(&state, &tenant, &qa2, &[]).await.to_string();
+    let d = unteamed(tenant.clone(), qa1.clone()).await;
+    coded(
+        &command(&state, &tenant, &qa2, &h, "add", &[&["o", &d]]).await,
+        "invalid: author-lists-first: ",
+    );
+    accepted(&command(&state, &tenant, &qa1, &h, "add", &[&["o", &d]]).await);
+
+    let tenant = community(&state, "unteamed-company").await;
+    let team = create_team(&state, &tenant, &qa1, &[]).await.to_string();
+    let company = create_team(&state, &tenant, &qa1, &[]).await;
+    crate::handlers::company_folder::mark_company_folder(&state, &tenant, company)
+        .await
+        .expect("mark the Company team");
+    let d = unteamed(tenant.clone(), qa1.clone()).await;
+    coded(
+        &command(&state, &tenant, &qa1, &team, "add", &[&["o", &d]]).await,
+        "invalid: not-home: ",
+    );
+    let home = company.to_string();
+    accepted(&command(&state, &tenant, &qa1, &home, "add", &[&["o", &d]]).await);
 }

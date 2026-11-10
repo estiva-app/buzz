@@ -144,8 +144,8 @@ async fn only_p_sets_follow_p() {
     }
 }
 
-/// ALO-19 (Miky, 2026-11-10): a `member:<P>` or `follow:<P>` change names
-/// its person in `["p", P]`, so the person is told; the relay refuses one
+/// ALO-21 (Miky, 2026-11-10): a `member:<P>` or `follow:<P>` change names
+/// its person in `["p", P]`, so a `#p` read finds it; the relay refuses one
 /// without it, and takes the same change with it.
 /// Mutation: drop the `p` check in `membership_change_refusal` → RED.
 #[tokio::test]
@@ -157,7 +157,7 @@ async fn a_membership_change_names_its_person() {
     let person = Keys::generate().public_key().to_hex();
     let me = outsider.public_key().to_hex();
     let (member, follow) = (format!("member:{person}"), format!("follow:{me}"));
-    let want = "invalid: a membership change names its person in a p tag";
+    let want = "invalid: person-not-named: a membership change names its person in a p tag";
     // (signer, field, value, p, the refusal or None)
     for (keys, field, value, p, refusal) in [
         (&owner, &member, "true", None, Some(want)),

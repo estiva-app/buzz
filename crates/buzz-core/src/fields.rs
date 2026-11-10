@@ -64,10 +64,13 @@ pub const DELETED_FIELD: &str = "deleted";
 /// The prefix of a person's level on a place, `follow:<P>` (§11.8).
 pub const FOLLOW_PREFIX: &str = "follow:";
 
+/// The prefix of a person's membership of a file, `member:<P>` (§11.8).
+pub const MEMBER_PREFIX: &str = "member:";
+
 /// Who is on a file, and at what level, is kept beside it (§11.8): never in a
 /// `set`, never needs a `prev`, never a field's current change.
 pub fn is_member_field(name: &str) -> bool {
-    name.starts_with("member:") || name.starts_with(FOLLOW_PREFIX)
+    name.starts_with(MEMBER_PREFIX) || name.starts_with(FOLLOW_PREFIX)
 }
 
 /// The relay's refusal of a `kind:1851` that sets a membership field the
@@ -92,7 +95,14 @@ pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<S
         return Some(invalid("a member or follow field is never in a set"));
     }
     for name in named("field").filter_map(|t| t.get(1)) {
-        if let Some(person) = name.strip_prefix(FOLLOW_PREFIX) {
+        let (person, follow) = match name.strip_prefix(FOLLOW_PREFIX) {
+            Some(person) => (person, true),
+            None => match name.strip_prefix(MEMBER_PREFIX) {
+                Some(person) => (person, false),
+                None => continue,
+            },
+        };
+        if follow {
             if person != signer {
                 return Some("restricted: only the person a follow: field names may set it".into());
             }
@@ -105,14 +115,16 @@ pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<S
                 _ => return Some(invalid("a follow value is all, important or empty")),
             }
         }
-        let Some(person) = name
-            .strip_prefix("member:")
-            .or_else(|| name.strip_prefix(FOLLOW_PREFIX))
-        else {
-            continue;
-        };
-        if !named("p").any(|t| t.get(1).is_some_and(|p| p == person)) {
-            return Some(invalid("a membership change names its person in a p tag"));
+        // A `#p` read matches the key exactly, so P is a lowercase hex key.
+        let is_key = person.len() == 64
+            && person
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !is_key || !named("p").any(|t| t.get(1).is_some_and(|p| p == person)) {
+            return Some(
+                crate::refusal::Code::PersonNotNamed
+                    .refuse("a membership change names its person in a p tag"),
+            );
         }
     }
     None
@@ -1110,7 +1122,10 @@ mod tests {
             }
             t
         };
-        let refusal = Some(invalid("a membership change names its person in a p tag"));
+        let refusal = Some(
+            "invalid: person-not-named: a membership change names its person in a p tag"
+                .to_string(),
+        );
         let member = || format!("member:{other}");
         let follow = || format!("follow:{me}");
         for (t, want) in [
@@ -1126,6 +1141,28 @@ mod tests {
             (change(follow(), "all", None), refusal.clone()),
             (change(follow(), "important", Some(&other)), refusal.clone()),
             (change("title".into(), "x", None), None),
+            // P is a lowercase hex key, even when a `p` repeats it.
+            (
+                change(
+                    format!("member:{}", other.to_uppercase()),
+                    "true",
+                    Some(&other.to_uppercase()),
+                ),
+                refusal.clone(),
+            ),
+            (
+                change("member:x".into(), "true", Some("x")),
+                refusal.clone(),
+            ),
+            // A second `field` is checked too.
+            (
+                {
+                    let mut t = change(member(), "true", Some(&other));
+                    t.push(vec!["field".into(), format!("member:{me}")]);
+                    t
+                },
+                refusal.clone(),
+            ),
         ] {
             assert_eq!(membership_change_refusal(&me, &t), want, "{t:?}");
         }

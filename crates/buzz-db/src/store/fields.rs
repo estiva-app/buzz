@@ -108,6 +108,12 @@ async fn load_root(
 /// `P` is left out, as a reader ignores it (§11.8). Every change stored since
 /// ingest parses changes is well formed; one stored before that a reader would
 /// skip could hide an older change of its field.
+///
+/// Each change's tags are unpacked once, for every value the order needs, and
+/// only the winners' light tags are built. A change's tags carry its values,
+/// a project's whole text among them: unpacked five times over and the winners
+/// read back from `events`, a list of 89 projects (1,189 changes) took 4.7 s on
+/// production's database, and 0.7 s this way, with the same rows (ALO-14).
 pub(crate) async fn load_changes(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
@@ -118,27 +124,28 @@ pub(crate) async fn load_changes(
     }
     let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH changes AS ( \
-           SELECT e.id, e.created_at, e.pubkey, e.tags, \
-             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
-               WHERE t->>0 = 'a' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS a, \
-             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
-               WHERE t->>0 = 'h' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS h, \
-             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
-               WHERE t->>0 = 'ts' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS ts, \
-             (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
-               WHERE t->>0 = 'value' ORDER BY n LIMIT 1) AS value, \
+           SELECT e.id, e.created_at, e.pubkey, e.tags, x.a, x.h, x.ts, x.value, x.fields, \
              floor(extract(epoch FROM e.created_at))::bigint AS secs \
            FROM events e \
+           CROSS JOIN LATERAL ( \
+             SELECT \
+               (array_agg(t->>1 ORDER BY n) \
+                 FILTER (WHERE t->>0 = 'a' AND COALESCE(t->>1, '') <> ''))[1] AS a, \
+               (array_agg(t->>1 ORDER BY n) \
+                 FILTER (WHERE t->>0 = 'h' AND COALESCE(t->>1, '') <> ''))[1] AS h, \
+               (array_agg(t->>1 ORDER BY n) \
+                 FILTER (WHERE t->>0 = 'ts' AND COALESCE(t->>1, '') <> ''))[1] AS ts, \
+               (array_agg(t->>1 ORDER BY n) FILTER (WHERE t->>0 = 'value'))[1] AS value, \
+               array_agg(t->>1) FILTER (WHERE jsonb_typeof(t) = 'array' \
+                 AND t->>0 IN ('field', 'set') AND COALESCE(t->>1, '') <> '') AS fields \
+             FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
+           ) x \
            WHERE e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
              AND e.tags @? $3::jsonpath \
          ), ranked AS ( \
-           SELECT DISTINCT ON (c.a, c.h, f.field) c.id, c.created_at \
+           SELECT DISTINCT ON (c.a, c.h, f.field) c.id, c.created_at, c.tags \
            FROM changes c \
-           CROSS JOIN LATERAL ( \
-             SELECT t->>1 AS field FROM jsonb_array_elements(c.tags) t \
-             WHERE jsonb_typeof(t) = 'array' AND t->>0 IN ('field', 'set') \
-               AND COALESCE(t->>1, '') <> '' \
-           ) f \
+           CROSS JOIN LATERAL unnest(c.fields) AS f(field) \
            WHERE NOT (f.field LIKE 'member:%' AND c.value = 'false' \
                       AND f.field <> 'member:' || encode(c.pubkey, 'hex')) \
            ORDER BY c.a, c.h, f.field, \
@@ -147,8 +154,7 @@ pub(crate) async fn load_changes(
                c.secs * 1000) DESC, \
              c.id DESC \
          ) \
-         SELECT DISTINCT e.id, e.created_at, {LIGHT_TAGS} FROM ranked r \
-         JOIN events e ON e.community_id = $1 AND e.id = r.id AND e.created_at = r.created_at"
+         SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS} FROM ranked"
     )))
     .bind(community.as_uuid())
     .bind(KIND_LL_CHANGE as i32)

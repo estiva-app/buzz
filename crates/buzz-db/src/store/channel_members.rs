@@ -837,6 +837,16 @@ pub async fn put_members(
     let mut owner_delta: i64 = 0;
     let mut owners_before: Option<i64> = None;
 
+    // A workspace owner or admin acts as an owner of a team with none, for
+    // this whole event: decided once, before anyone in it is applied, so an
+    // owner they name first does not take their authority for the rest.
+    let actor_looks_after = match invited_by {
+        Some(actor) => {
+            acts_as_owner_of_ownerless_tx(tx.conn(), community_id, channel_id, actor).await?
+        }
+        None => false,
+    };
+
     let mut decided: Vec<Result<(Option<String>, MemberRole)>> = Vec::with_capacity(targets.len());
     for target in targets {
         if target.pubkey.len() != 32 {
@@ -855,6 +865,11 @@ pub async fn put_members(
                     .map_err(|_| DbError::InvalidData(format!("invalid role in database: {r}")))
             })
             .transpose()?;
+        let actor_role = if actor_looks_after {
+            Some(MemberRole::Owner)
+        } else {
+            actor_role
+        };
 
         let effective_role =
             match buzz_core::channel::decide_member_put(buzz_core::channel::MemberPut {
@@ -1023,7 +1038,9 @@ pub async fn remove_member(
     // as `add_member`).
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
 
-    if !is_self_remove {
+    if !is_self_remove
+        && !acts_as_owner_of_ownerless_tx(tx.conn(), community_id, channel_id, actor_pubkey).await?
+    {
         let actor_role_str = get_active_role_tx(tx.conn(), community_id, channel_id, actor_pubkey)
             .await?
             .ok_or_else(|| DbError::AccessDenied("actor is not an active member".to_string()))?;
@@ -1037,11 +1054,17 @@ pub async fn remove_member(
         }
     }
 
-    // Defense-in-depth: prevent removing the last owner regardless of caller.
-    // Callers (REST handlers, NIP-29 handlers) also check this, but the DB
-    // layer enforces it as the final safety net.
+    // Defense-in-depth: nobody removes a team's last owner, regardless of
+    // caller. A team's last owner may leave it themselves (record
+    // a-teams-last-owner-may-leave-and-the-company-teams-owners-look-after-it),
+    // except from the Company team, which is never left without one (TEA-7).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-last-owner-may-leave-and-the-company-teams-owners-look-after-it.md
     let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
-    if target_role.as_deref() == Some("owner") {
+    let may_leave_ownerless = is_self_remove
+        && !get_channel_tx(tx.conn(), community_id, channel_id)
+            .await?
+            .company;
+    if target_role.as_deref() == Some("owner") && !may_leave_ownerless {
         let row = sqlx::query(
             "SELECT COUNT(*) as cnt FROM channel_members \
              WHERE community_id = $1 AND channel_id = $2 AND role = 'owner' AND removed_at IS NULL",
@@ -1747,6 +1770,52 @@ async fn get_active_role_tx(
     Ok(row.map(|r| r.try_get("role")).transpose()?)
 }
 
+/// The question [`acts_as_owner_of_ownerless`] answers, read on `conn`.
+const ACTS_AS_OWNER_OF_OWNERLESS: &str = "SELECT \
+     EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2 \
+             AND c.deleted_at IS NULL AND c.channel_type::text IN ('stream', 'forum')) \
+     AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id = $1 \
+             AND cm.channel_id = $2 AND cm.removed_at IS NULL AND cm.role = 'owner') \
+     AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = $1 \
+             AND rm.pubkey = encode($3, 'hex') AND rm.role IN ('owner', 'admin')) AS acts";
+
+/// Whether `actor` acts as an owner of a team that has none: the team (a
+/// stream or forum, never a DM) has no active owner, and `actor` is an owner
+/// or admin of the workspace on the relay's roster — the same people who may
+/// delete a team. They rename it, give its roles and remove its members as its
+/// own owners could, without being on it.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+pub async fn acts_as_owner_of_ownerless(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> Result<bool> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    acts_as_owner_of_ownerless_tx(&mut connection, community_id, channel_id, actor).await
+}
+
+/// Transaction-aware variant of [`acts_as_owner_of_ownerless`], for a caller
+/// holding the channel's membership lock.
+async fn acts_as_owner_of_ownerless_tx(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(ACTS_AS_OWNER_OF_OWNERLESS)
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(actor)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
 /// Transaction-aware variant of [`get_channel`].
 async fn get_channel_tx(
     tx: &mut PgConnection,
@@ -2280,6 +2349,18 @@ impl Db {
         invited_by: Option<&[u8]>,
     ) -> Result<Vec<Result<PutMemberResult>>> {
         put_members(&self.pool, community_id, channel_id, targets, invited_by).await
+    }
+
+    /// Whether `actor` acts as an owner of a team that has none (see
+    /// [`acts_as_owner_of_ownerless`]).
+    #[datastore_span(name = "acts_as_owner_of_ownerless", system = "postgresql")]
+    pub async fn acts_as_owner_of_ownerless(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        actor: &[u8],
+    ) -> Result<bool> {
+        acts_as_owner_of_ownerless(&self.pool, community_id, channel_id, actor).await
     }
 
     /// Removes a member from a channel.

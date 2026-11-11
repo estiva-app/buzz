@@ -10,12 +10,8 @@
 //! ## Error strings are the wire contract
 //!
 //! Every [`ChannelAuthzError`] message is returned to clients verbatim in the
-//! NIP-29 `OK` frame. The variants deliberately preserve the two historically
-//! distinct last-owner phrasings — [`ChannelAuthzError::LastOwnerRemoval`] for
-//! the pre-storage validator and
-//! [`ChannelAuthzError::LastOwnerRemovalTransferFirst`] for the side-effect
-//! appliers. The *rule* is defined once in [`is_sole_owner`]; only the wording
-//! differs per call site.
+//! NIP-29 `OK` frame. The last-owner *rule* is defined once in
+//! [`is_sole_owner`].
 
 use buzz_db::channel::{
     decide_member_put, ChannelJoinRole, MemberPut, MemberPutDenial, MemberRecord, MemberRole,
@@ -39,12 +35,9 @@ pub enum ChannelAuthzError {
     /// Actor is not an active member of the channel.
     #[error("actor is not an active member")]
     NotActiveMember,
-    /// Removing the channel's only owner would orphan it (validator wording).
+    /// Removing the channel's only owner would orphan it.
     #[error("cannot remove the last owner")]
     LastOwnerRemoval,
-    /// Removing the channel's only owner would orphan it (applier wording).
-    #[error("cannot remove the last owner — transfer ownership first")]
-    LastOwnerRemovalTransferFirst,
     /// `owner_only` policy on an agent with no owner recorded.
     #[error("policy:owner_only — agent has no owner set")]
     PolicyOwnerOnlyNoOwner,
@@ -96,14 +89,22 @@ pub fn is_sole_owner(members: &[MemberRecord], pubkey: &[u8]) -> bool {
 ///
 /// Shared by kind:9001 self-removal and kind:9022 leave — they enforced
 /// character-identical rules and messages before this seam existed.
+///
+/// A team's last owner may leave it, and the workspace's owners and admins
+/// then look after it. A channel that `keeps_last_owner` still refuses its
+/// last owner: the Company team, never left without an owner (TEA-7), and any
+/// group that is not a team (no `kind:30890`), which nobody would look after.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-last-owner-may-leave-and-the-company-teams-owners-look-after-it.md
 pub fn decide_self_departure(
     members: &[MemberRecord],
     actor: &[u8],
+    keeps_last_owner: bool,
 ) -> Result<(), ChannelAuthzError> {
     if !members.iter().any(|m| m.pubkey == actor) {
         return Err(ChannelAuthzError::NotActiveMember);
     }
-    if is_sole_owner(members, actor) {
+    if keeps_last_owner && is_sole_owner(members, actor) {
         return Err(ChannelAuthzError::LastOwnerRemoval);
     }
     Ok(())
@@ -293,14 +294,17 @@ mod tests {
     }
 
     /// kind:9001 self-removal and kind:9022 leave share one rule: the actor
-    /// must be an active member, and must not be the channel's only owner.
+    /// must be an active member. A team's only owner may leave it; only the
+    /// Company team (`keeps_last_owner`) still pins its only owner. Each row
+    /// is the Company team's answer; a team answers the same except that the
+    /// sole owner leaves.
     #[test]
     fn self_departure_table() {
         let cases: &[DepartureCase] = &[
             // Non-member cannot leave.
             (&[(1, "owner")], 9, Some(ChannelAuthzError::NotActiveMember)),
             (&[], 1, Some(ChannelAuthzError::NotActiveMember)),
-            // Sole owner is pinned.
+            // Sole owner is pinned on the Company team.
             (
                 &[(1, "owner"), (2, "member")],
                 1,
@@ -323,9 +327,17 @@ mod tests {
         for (entries, actor, expected) in cases {
             let members = roster(entries);
             assert_eq!(
-                decide_self_departure(&members, &pk(*actor)).err(),
+                decide_self_departure(&members, &pk(*actor), true).err(),
                 *expected,
-                "roster {entries:?} actor {actor}"
+                "Company team: roster {entries:?} actor {actor}"
+            );
+            let on_a_team = expected
+                .clone()
+                .filter(|e| *e != ChannelAuthzError::LastOwnerRemoval);
+            assert_eq!(
+                decide_self_departure(&members, &pk(*actor), false).err(),
+                on_a_team,
+                "team: roster {entries:?} actor {actor}"
             );
         }
     }
@@ -884,10 +896,6 @@ mod tests {
             (
                 ChannelAuthzError::LastOwnerRemoval,
                 "cannot remove the last owner",
-            ),
-            (
-                ChannelAuthzError::LastOwnerRemovalTransferFirst,
-                "cannot remove the last owner — transfer ownership first",
             ),
             (
                 ChannelAuthzError::PolicyOwnerOnlyNoOwner,

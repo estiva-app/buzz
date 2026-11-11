@@ -3229,10 +3229,26 @@ async fn ingest_event_inner(
                 },
                 state_for_request(tenant, auth.pubkey()),
             );
-            auth_result.map_err(|e| match target_denial {
-                Some(reason) => target_denied(reason),
-                None => IngestError::Rejected(e),
-            })?;
+            // A workspace owner or admin looks after a team with no owner
+            // without being on it, a private one too: they add, give roles
+            // and remove there as its owners would (side_effects decides).
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+            let looks_after = auth_result.is_err()
+                && (kind_u32 == KIND_NIP29_PUT_USER || kind_u32 == KIND_NIP29_REMOVE_USER)
+                && crate::handlers::side_effects::looks_after_ownerless_team(
+                    tenant,
+                    state,
+                    ch_id,
+                    &pubkey_bytes,
+                )
+                .await
+                .unwrap_or(false);
+            if !looks_after {
+                auth_result.map_err(|e| match target_denial {
+                    Some(reason) => target_denied(reason),
+                    None => IngestError::Rejected(e),
+                })?;
+            }
         }
     }
 

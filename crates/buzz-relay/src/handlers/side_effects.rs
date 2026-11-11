@@ -835,13 +835,13 @@ pub async fn validate_admin_event(
                 extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
             let members = state.db.get_members(tenant.community(), channel_id).await?;
             if target_pubkey == actor_bytes {
-                // Self-removal: must be an active member; only the Company team keeps its last owner.
-                channel_authz::decide_self_departure(&members, &actor_bytes, channel.company)?;
+                // Self-removal: must be an active member; the Company team and
+                // a group that is not a team keep their last owner.
+                let keeps_last_owner = keeps_last_owner(tenant, state, &channel).await?;
+                channel_authz::decide_self_departure(&members, &actor_bytes, keeps_last_owner)?;
                 Ok(())
-            } else if state
-                .db
-                .acts_as_owner_of_ownerless(tenant.community(), channel_id, &actor_bytes)
-                .await?
+            } else if !members.iter().any(|m| m.role == "owner")
+                && looks_after_ownerless_team(tenant, state, channel_id, &actor_bytes).await?
             {
                 Ok(())
             } else {
@@ -1211,10 +1211,12 @@ pub async fn validate_admin_event(
             Ok(())
         }
         9022 => {
-            // LEAVE_REQUEST: must be an active member; only the Company team
-            // keeps its last owner. Identical rule to kind:9001 self-removal.
+            // LEAVE_REQUEST: must be an active member; the Company team and a
+            // group that is not a team keep their last owner. Identical rule
+            // to kind:9001 self-removal.
             let members = state.db.get_members(tenant.community(), channel_id).await?;
-            channel_authz::decide_self_departure(&members, &actor_bytes, channel.company)?;
+            let keeps_last_owner = keeps_last_owner(tenant, state, &channel).await?;
+            channel_authz::decide_self_departure(&members, &actor_bytes, keeps_last_owner)?;
             Ok(())
         }
         _ => Ok(()),
@@ -1586,14 +1588,41 @@ async fn may_change_group_settings(
     }
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
     if !members.iter().any(|m| m.role == "owner")
-        && state
-            .db
-            .acts_as_owner_of_ownerless(tenant.community(), channel_id, actor)
-            .await?
+        && looks_after_ownerless_team(tenant, state, channel_id, actor).await?
     {
         return Ok(true);
     }
     actor_owns_any_owner_agent(state, tenant.community(), &members, actor).await
+}
+
+/// Whether `actor` looks after `channel_id` as a team with no owner (SPEC
+/// §3.3): a team — it holds a relay-signed `kind:30890` — with no active
+/// owner, and `actor` an owner or admin of the workspace on the relay's
+/// roster. A DM or another group that is not a team is never looked after.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+pub(crate) async fn looks_after_ownerless_team(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    Ok(state
+        .db
+        .acts_as_owner_of_ownerless(tenant.community(), channel_id, actor)
+        .await?
+        && holds_folder_state(tenant, state, channel_id).await?)
+}
+
+/// Whether a channel keeps its last owner when they leave (SPEC §3.3, §3.4):
+/// the Company team does, and so does a group that is not a team, since
+/// nobody would look after it. Any other team lets its last owner go.
+async fn keeps_last_owner(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel: &buzz_db::channel::ChannelRecord,
+) -> anyhow::Result<bool> {
+    Ok(channel.company || !holds_folder_state(tenant, state, channel.id).await?)
 }
 
 /// Refuse a `kind:1852` Folder command before it is stored when it names the
@@ -2139,7 +2168,7 @@ async fn team_is_archived(
     // A team with no owner is looked after by the workspace's owners and
     // admins, whose archive counts as its own owners' would.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
-    if ownerless {
+    if ownerless && holds_folder_state(tenant, state, team).await? {
         for steward in state.db.list_relay_members(tenant.community()).await? {
             if steward.role == "owner" || steward.role == "admin" {
                 if let Ok(pubkey) = hex::decode(&steward.pubkey) {
@@ -3157,10 +3186,12 @@ pub(crate) async fn validate_put_user(
     // On a team with no owner, a workspace owner or admin acts as its owner
     // for the whole event, decided once as `put_members` decides it.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
-    let actor_looks_after = state
-        .db
-        .acts_as_owner_of_ownerless(tenant.community(), channel_id, &actor_bytes)
-        .await?;
+    // (`is_team` above: this group holds its listing.)
+    let actor_looks_after = !members.iter().any(|m| m.role == "owner")
+        && state
+            .db
+            .acts_as_owner_of_ownerless(tenant.community(), channel_id, &actor_bytes)
+            .await?;
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
         let actor_role: Option<MemberRole> = if actor_looks_after {

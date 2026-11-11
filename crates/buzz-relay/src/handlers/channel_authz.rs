@@ -10,12 +10,8 @@
 //! ## Error strings are the wire contract
 //!
 //! Every [`ChannelAuthzError`] message is returned to clients verbatim in the
-//! NIP-29 `OK` frame. The variants deliberately preserve the two historically
-//! distinct last-owner phrasings — [`ChannelAuthzError::LastOwnerRemoval`] for
-//! the pre-storage validator and
-//! [`ChannelAuthzError::LastOwnerRemovalTransferFirst`] for the side-effect
-//! appliers. The *rule* is defined once in [`is_sole_owner`]; only the wording
-//! differs per call site.
+//! NIP-29 `OK` frame. The last-owner *rule* is defined once in
+//! [`is_sole_owner`].
 
 use buzz_db::channel::{
     decide_member_put, ChannelJoinRole, MemberPut, MemberPutDenial, MemberRecord, MemberRole,
@@ -39,12 +35,9 @@ pub enum ChannelAuthzError {
     /// Actor is not an active member of the channel.
     #[error("actor is not an active member")]
     NotActiveMember,
-    /// Removing the channel's only owner would orphan it (validator wording).
+    /// Removing the channel's only owner would orphan it.
     #[error("cannot remove the last owner")]
     LastOwnerRemoval,
-    /// Removing the channel's only owner would orphan it (applier wording).
-    #[error("cannot remove the last owner — transfer ownership first")]
-    LastOwnerRemovalTransferFirst,
     /// `owner_only` policy on an agent with no owner recorded.
     #[error("policy:owner_only — agent has no owner set")]
     PolicyOwnerOnlyNoOwner,
@@ -98,8 +91,9 @@ pub fn is_sole_owner(members: &[MemberRecord], pubkey: &[u8]) -> bool {
 /// character-identical rules and messages before this seam existed.
 ///
 /// A team's last owner may leave it, and the workspace's owners and admins
-/// then look after it. Only a channel that `keeps_last_owner` — the Company
-/// team, never left without an owner (TEA-7) — still refuses its last owner.
+/// then look after it. A channel that `keeps_last_owner` still refuses its
+/// last owner: the Company team, never left without an owner (TEA-7), and any
+/// group that is not a team (no `kind:30890`), which nobody would look after.
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-last-owner-may-leave-and-the-company-teams-owners-look-after-it.md
 pub fn decide_self_departure(
@@ -902,10 +896,6 @@ mod tests {
             (
                 ChannelAuthzError::LastOwnerRemoval,
                 "cannot remove the last owner",
-            ),
-            (
-                ChannelAuthzError::LastOwnerRemovalTransferFirst,
-                "cannot remove the last owner — transfer ownership first",
             ),
             (
                 ChannelAuthzError::PolicyOwnerOnlyNoOwner,

@@ -1529,18 +1529,7 @@ async fn a_topic_with_no_team_is_listed_by_the_home_rule() {
 #[ignore = "requires Postgres"]
 async fn a_teams_last_owner_leaves_and_the_workspaces_admins_look_after_it() {
     let (state, tenant, owner, outsider, team) = team("last-owner-leaves").await;
-    let (steward, person) = (Keys::generate(), Keys::generate());
-    let _ = state
-        .db
-        .add_relay_member(
-            tenant.community(),
-            &steward.public_key().to_hex(),
-            "admin",
-            None,
-            &state.relay_keypair,
-        )
-        .await
-        .expect("a workspace admin");
+    let (steward, person) = (workspace_admin(&state, &tenant).await, Keys::generate());
     let h = team.to_string();
     let person_hex = person.public_key().to_hex();
     accepted(
@@ -1598,7 +1587,7 @@ async fn a_teams_last_owner_leaves_and_the_workspaces_admins_look_after_it() {
             &[&["h", &h], &["p", &outsider_hex, "admin"]],
         )
         .await,
-        "",
+        "only owners/admins may grant elevated roles",
     );
 
     // The workspace admin renames it and gives its roles, without joining it.
@@ -1688,5 +1677,105 @@ async fn a_teams_last_owner_leaves_and_the_workspaces_admins_look_after_it() {
         )
         .await,
         "cannot remove the last owner",
+    );
+}
+
+/// A workspace owner or admin, for the TEA-10 tests.
+async fn workspace_admin(state: &Arc<AppState>, tenant: &TenantContext) -> Keys {
+    let steward = Keys::generate();
+    let _ = state
+        .db
+        .add_relay_member(
+            tenant.community(),
+            &steward.public_key().to_hex(),
+            "admin",
+            None,
+            &state.relay_keypair,
+        )
+        .await
+        .expect("a workspace admin");
+    steward
+}
+
+/// Only a team is looked after: a group that is not a team (no listing) keeps
+/// its last owner, and a workspace admin is nobody special on one with no
+/// owner. A private team is looked after like an open one, by a workspace
+/// admin who is not on it (TEA-10).
+/// Mutations: drop `holds_folder_state` from `keeps_last_owner` → the group's
+/// last owner leaves → RED; from `looks_after_ownerless_team` → the steward
+/// renames the group → RED; drop the steward exception in ingest's membership
+/// check → the private team's add is refused → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn only_a_team_is_looked_after_a_private_one_too() {
+    let (state, tenant, owner, outsider, _) = team("only-teams-looked-after").await;
+    let steward = workspace_admin(&state, &tenant).await;
+    let other_hex = Keys::generate().public_key().to_hex();
+
+    let group = create_channel(&state, &tenant, &owner, &[]).await;
+    let g = group.to_string();
+    refused(
+        &send(&state, &tenant, &owner, 9022, &[&["h", &g]]).await,
+        "cannot remove the last owner",
+    );
+    sqlx::query("UPDATE channel_members SET role = 'member' WHERE channel_id = $1")
+        .bind(group)
+        .execute(state.db.pool())
+        .await
+        .expect("leave the group with no owner");
+    refused(
+        &send(
+            &state,
+            &tenant,
+            &steward,
+            9002,
+            &[&["h", &g], &["name", "taken"]],
+        )
+        .await,
+        "actor not authorized",
+    );
+
+    // A private team its last owner left is looked after too: the workspace
+    // admin, not on it, adds someone and removes them.
+    let private = create_team(
+        &state,
+        &tenant,
+        &owner,
+        &[&["channel_type", "forum"], &["visibility", "private"]],
+    )
+    .await;
+    let p = private.to_string();
+    accepted(&send(&state, &tenant, &owner, 9022, &[&["h", &p]]).await);
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &steward,
+            9000,
+            &[&["h", &p], &["p", &other_hex]],
+        )
+        .await,
+    );
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &steward,
+            9001,
+            &[&["h", &p], &["p", &other_hex]],
+        )
+        .await,
+    );
+    // Somebody who is not a workspace admin is not let in by this.
+    refused(
+        &send(
+            &state,
+            &tenant,
+            &outsider,
+            9000,
+            &[&["h", &p], &["p", &other_hex]],
+        )
+        .await,
+        "not-member",
     );
 }

@@ -857,9 +857,15 @@ async fn reaction_target_author(state: &AppState, target: EventId) -> Result<Pub
     message
         .verify()
         .map_err(|e| format!("message to react to failed verification: {e}"))?;
+    // An unreachable NIP-11 document must not stop the reaction: without the
+    // relay key the message's signer is named, as for an unknown relay.
     let relay_pubkey = if buzz_sdk_pkg::relay_attributed_author(&message).is_some() {
         crate::commands::identity_archive::fetch_relay_self(state)
-            .await?
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("buzz-desktop: relay self lookup failed, naming the signer: {e}");
+                None
+            })
             .and_then(|hex| PublicKey::from_hex(&hex).ok())
     } else {
         None

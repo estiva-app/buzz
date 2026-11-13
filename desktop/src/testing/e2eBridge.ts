@@ -10651,10 +10651,17 @@ async function handleAddReaction(
   }
 
   const emoji = args.emoji.trim();
-  // Real add_reaction events carry only the target `e` tag. Channel live
-  // subscriptions already know which channel matched and restore that context
-  // before merging the event into the timeline cache.
+  // Real add_reaction events carry the target `e` and then its author's `p`
+  // (the mock names the signer; it has no relay-attributed messages). Channel
+  // live subscriptions already know which channel matched and restore that
+  // context before merging the event into the timeline cache.
+  const targetAuthor = mockMessages
+    .get(channelId)
+    ?.find((event) => event.id === args.eventId)?.pubkey;
   const tags: string[][] = [["e", args.eventId]];
+  if (targetAuthor) {
+    tags.push(["p", targetAuthor]);
+  }
   if (args.emojiUrl) {
     const shortcode = emoji.replace(/^:+/, "").replace(/:+$/, "").toLowerCase();
     tags.push(["emoji", shortcode, args.emojiUrl]);

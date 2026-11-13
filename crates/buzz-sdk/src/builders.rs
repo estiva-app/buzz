@@ -3383,6 +3383,20 @@ mod tests {
             effective_message_author(&attributed, Some(&relay_pk)),
             actor
         );
+        // ... alone too, and an `actor` that is not a key falls back to `p` ...
+        let actor_only = signed_by(&relay, &[&["actor", &actor_hex]]);
+        assert_eq!(
+            effective_message_author(&actor_only, Some(&relay_pk)),
+            actor
+        );
+        let bad_actor = signed_by(&relay, &[&["actor", "not-hex"], &["p", &owner_hex]]);
+        assert_eq!(effective_message_author(&bad_actor, Some(&relay_pk)), owner);
+        // ... with neither, the relay's own message is the relay's ...
+        let untagged = signed_by(&relay, &[]);
+        assert_eq!(
+            effective_message_author(&untagged, Some(&relay_pk)),
+            relay_pk
+        );
         // ... and an unknown relay key falls back to the signer.
         assert_eq!(effective_message_author(&workflow, None), relay_pk);
 

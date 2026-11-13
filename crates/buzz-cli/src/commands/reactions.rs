@@ -50,8 +50,13 @@ async fn fetch_target_author(
             "relay returned an event that is not {target_eid}"
         )));
     }
+    // An unreadable NIP-11 document must not stop the reaction: without the
+    // relay key the message's signer is named, as for an unknown relay.
     let relay_pubkey = if buzz_sdk::relay_attributed_author(&target).is_some() {
-        fetch_relay_pubkey(client).await?
+        fetch_relay_pubkey(client).await.unwrap_or_else(|e| {
+            eprintln!("warning: relay self lookup failed, naming the signer: {e}");
+            None
+        })
     } else {
         None
     };

@@ -337,10 +337,7 @@ mod tests {
         // Threaded original: the edit shares the original's thread session.
         let threaded = message(Some(&root));
         let edit = edit_event(&threaded.id.to_hex(), &[]);
-        let resolved = ResolvedEdit {
-            target_event_id: threaded.id.to_hex(),
-            target_thread_tags: crate::queue::parse_thread_tags(&threaded),
-        };
+        let resolved = ResolvedEdit::of_original(&threaded);
         let scope =
             SessionScope::derive_routed(SessionPolicy::Thread, ch, false, &edit, Some(&resolved));
         assert_eq!(thread_root(&scope), root);
@@ -348,10 +345,7 @@ mod tests {
         // Top-level original: the thread rooted at the original itself.
         let top = message(None);
         let edit = edit_event(&top.id.to_hex(), &[]);
-        let resolved = ResolvedEdit {
-            target_event_id: top.id.to_hex(),
-            target_thread_tags: crate::queue::parse_thread_tags(&top),
-        };
+        let resolved = ResolvedEdit::of_original(&top);
         let scope =
             SessionScope::derive_routed(SessionPolicy::Thread, ch, false, &edit, Some(&resolved));
         assert_eq!(thread_root(&scope), top.id.to_hex());

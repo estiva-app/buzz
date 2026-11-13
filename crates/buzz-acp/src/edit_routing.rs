@@ -13,7 +13,7 @@ use std::time::Duration;
 use nostr::{Alphabet, Event, EventId, Filter, Kind, SingleLetterTag};
 use uuid::Uuid;
 
-use crate::queue::{edit_target_id, parse_thread_tags, ResolvedEdit};
+use crate::queue::{edit_target_id, ResolvedEdit};
 use crate::relay::{RelayError, RestClient};
 
 /// Bound for the single original-event lookup. Matches the other bounded
@@ -77,10 +77,7 @@ where
     };
     match serde_json::from_value::<Event>(raw.clone()) {
         Ok(original) if original.id == target_id && original.verify().is_ok() => {
-            Some(ResolvedEdit {
-                target_event_id,
-                target_thread_tags: parse_thread_tags(&original),
-            })
+            Some(ResolvedEdit::of_original(&original))
         }
         Ok(_) => {
             tracing::warn!(edit_event_id = %event.id, target_event_id, "edit routing: original event failed id/signature verification");
@@ -152,6 +149,9 @@ mod tests {
             resolved.target_thread_tags.root_event_id.as_deref(),
             Some(root.as_str())
         );
+        // Reactions on the original name its author, not the edit's signer.
+        assert_ne!(edit.pubkey, original.pubkey);
+        assert_eq!(resolved.target_author.resolve(None), original.pubkey);
     }
 
     #[tokio::test]

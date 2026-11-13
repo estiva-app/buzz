@@ -820,16 +820,60 @@ pub async fn add_reaction(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let target_eid = EventId::from_hex(&event_id).map_err(|e| format!("invalid event ID: {e}"))?;
+    let target_author = reaction_target_author(&state, target_eid).await?;
     let builder = match emoji_url {
         // Custom-emoji reaction (NIP-30): kind:7 with `:shortcode:` content and
         // an `["emoji", shortcode, url]` tag. Delegates to the SDK builder so
         // shortcode normalization + validation match the relay exactly.
-        Some(url) => buzz_sdk_pkg::build_custom_emoji_reaction(target_eid, emoji.trim(), &url)
-            .map_err(|e| format!("invalid custom emoji reaction: {e}"))?,
-        None => events::build_reaction(target_eid, emoji.trim())?,
+        Some(url) => buzz_sdk_pkg::build_custom_emoji_reaction(
+            target_eid,
+            &target_author,
+            emoji.trim(),
+            &url,
+        )
+        .map_err(|e| format!("invalid custom emoji reaction: {e}"))?,
+        None => events::build_reaction(target_eid, &target_author, emoji.trim())?,
     };
     submit_event(builder, &state).await?;
     Ok(())
+}
+
+/// Who wrote the message a reaction targets, so the reaction can name them
+/// (its `p`). The frontend passes only the id, so the message is read back by
+/// id and checked; a message the relay signed on someone's behalf is
+/// attributed through the relay's (cached) NIP-11 `self` key, looked up only
+/// when the message carries an attribution tag at all.
+/// Why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
+async fn reaction_target_author(state: &AppState, target: EventId) -> Result<PublicKey, String> {
+    let events = query_relay(
+        state,
+        &[serde_json::json!({ "ids": [target.to_hex()], "limit": 1 })],
+    )
+    .await?;
+    let message = events
+        .into_iter()
+        .find(|event| event.id == target)
+        .ok_or("could not find the message to react to")?;
+    message
+        .verify()
+        .map_err(|e| format!("message to react to failed verification: {e}"))?;
+    // An unreachable NIP-11 document must not stop the reaction: without the
+    // relay key the message's signer is named, as for an unknown relay.
+    let relay_pubkey = if buzz_sdk_pkg::relay_attributed_author(&message).is_some() {
+        crate::commands::identity_archive::fetch_relay_self(state)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("buzz-desktop: relay self lookup failed, naming the signer: {e}");
+                None
+            })
+            .and_then(|hex| PublicKey::from_hex(&hex).ok())
+    } else {
+        None
+    };
+    Ok(buzz_sdk_pkg::effective_message_author(
+        &message,
+        relay_pubkey.as_ref(),
+    ))
 }
 
 #[tauri::command]

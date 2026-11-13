@@ -58,7 +58,8 @@ class _QuickReactionRow extends ConsumerWidget {
       if (onToggleReaction != null) {
         onToggleReaction!(value);
       } else {
-        pageRef.read(channelActionsProvider).addReaction(message.id, value);
+        final actions = pageRef.read(channelActionsProvider);
+        actions.addReaction(message.id, message.pubkey, value);
       }
     }
 

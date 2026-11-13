@@ -48,8 +48,11 @@ class _RecordingReactionActions implements ChannelActions {
   final added = <String>[];
   final removed = <String>[];
   @override
-  Future<void> addReaction(String eventId, String emoji) async =>
-      added.add(emoji);
+  Future<void> addReaction(
+    String eventId,
+    String authorPubkey,
+    String emoji,
+  ) async => added.add(emoji);
   @override
   Future<void> removeReaction(String eventId, String emoji) async =>
       removed.add(eventId);

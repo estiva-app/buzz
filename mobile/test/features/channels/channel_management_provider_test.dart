@@ -4,6 +4,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:nostr/nostr.dart' as nostr;
 import 'package:buzz/features/channels/channel_management_provider.dart';
 import 'package:buzz/features/channels/mobile_huddle_controller.dart';
+import 'package:buzz/shared/custom_emoji/custom_emoji_provider.dart';
 import 'package:buzz/shared/relay/relay.dart';
 
 /// Tests for [channelDetailsFromEvent].
@@ -549,6 +550,40 @@ void main() {
       expect(humanCount, 1);
       expect(session.historyQueryCount, 1);
     });
+  });
+
+  test('a reaction names whose message it reacts to after the e', () async {
+    final keys = nostr.Keys.generate();
+    final author = nostr.Keys.generate().public;
+    final session = _RecordingPublishRelaySession();
+    final actionsProvider = Provider<ChannelActions>((ref) {
+      return ChannelActions(
+        ref: ref,
+        session: session,
+        signedEventRelay: SignedEventRelay(session: session, nsec: keys.nsec),
+        currentPubkey: keys.public,
+      );
+    });
+    final container = ProviderContainer(
+      retry: (_, _) => null,
+      overrides: [
+        relaySessionProvider.overrideWith(() => session),
+        myPubkeyProvider.overrideWithValue(keys.public),
+        customEmojiListProvider.overrideWithValue(const []),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final target = 'ab' * 32;
+    final actions = container.read(actionsProvider);
+    await actions.addReaction(target, author.toUpperCase(), '👍');
+
+    final reaction = session.publishedEvents.single;
+    expect(reaction.kind, EventKind.reaction);
+    expect(reaction.tags, [
+      ['e', target],
+      ['p', author],
+    ]);
   });
 
   test(

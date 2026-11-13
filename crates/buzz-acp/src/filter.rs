@@ -392,7 +392,7 @@ pub async fn match_event(
         //    must not wake it. Why:
         //    https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
         if rule.require_mention {
-            let mentioned = event.kind.as_u16() != 7
+            let mentioned = u32::from(event.kind.as_u16()) != buzz_core::kind::KIND_REACTION
                 && event.tags.iter().any(|tag| {
                     let s = tag.as_slice();
                     s.first().map(|k| k.as_str()) == Some("p")

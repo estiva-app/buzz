@@ -318,7 +318,14 @@ class ChannelActions {
     _ref.invalidate(channelBotPubkeysProvider(channelId));
   }
 
-  Future<void> addReaction(String eventId, String emoji) async {
+  /// Reacts to the message [eventId] written by [authorPubkey]. The reaction
+  /// names that author as its last `p`, after the `e`. Why:
+  /// https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
+  Future<void> addReaction(
+    String eventId,
+    String authorPubkey,
+    String emoji,
+  ) async {
     final shortcode = normalizeShortcode(emoji);
     final emojiUrl = reactionEmojiUrl(
       emoji,
@@ -329,6 +336,7 @@ class ChannelActions {
       content: emoji,
       tags: [
         ['e', eventId],
+        ['p', authorPubkey.toLowerCase()],
         if (shortcode != null && emojiUrl != null)
           ['emoji', shortcode, emojiUrl],
       ],

@@ -937,6 +937,27 @@ pub struct PromptContext {
     /// the desktop keys per (agent, relay) pair, e.g. `session_config_captured`,
     /// mirroring the `managed_agent_runtime_lifecycle` frames.
     pub relay_url: String,
+    /// The relay signing key the listener's author gate last verified, so a
+    /// turn's 💬 names a relay-signed message's attributed author.
+    pub relay_identity: RelayIdentity,
+}
+
+/// The relay's signing key as the listener last verified it, shared with
+/// prompt tasks. Written only by the listener loop; `None` until verified.
+#[derive(Debug, Default)]
+pub struct RelayIdentity(std::sync::RwLock<Option<nostr::PublicKey>>);
+
+impl RelayIdentity {
+    /// The last verified key.
+    pub fn get(&self) -> Option<nostr::PublicKey> {
+        // A poisoned lock still holds a whole `Option<PublicKey>`.
+        *self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record the key the author gate verified.
+    pub fn set(&self, relay_self: Option<nostr::PublicKey>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = relay_self;
+    }
 }
 
 impl AgentPool {
@@ -2497,12 +2518,25 @@ pub async fn run_prompt_task(
     // Collects event IDs up front. On drop (any exit path — normal, early
     // return, or panic), spawns best-effort cleanup of both 👀 and 💬.
     // See `ReactionGuard` docs for ordering guarantees and known edge cases.
-    // Edits react on their visible original message, not the auxiliary edit.
-    let reaction_ids: Vec<String> = batch
+    // Edits react on their visible original message, not the auxiliary edit,
+    // and each reaction names that message's author.
+    let relay_self = ctx.relay_identity.get();
+    let reaction_targets: Vec<(String, nostr::PublicKey)> = batch
         .as_ref()
-        .map(|b| b.events.iter().map(|be| be.routing_event_id()).collect())
+        .map(|b| {
+            b.events
+                .iter()
+                .map(|be| {
+                    (
+                        be.routing_event_id(),
+                        be.reaction_author().resolve(relay_self.as_ref()),
+                    )
+                })
+                .collect()
+        })
         .unwrap_or_default();
-    let _reaction_guard = ReactionGuard::new(ctx.rest_client.clone(), reaction_ids.clone());
+    let reaction_ids: Vec<String> = reaction_targets.iter().map(|(id, _)| id.clone()).collect();
+    let _reaction_guard = ReactionGuard::new(ctx.rest_client.clone(), reaction_ids);
 
     // Resolve project authority exactly once, before any ACP session creation or
     // initial-message delivery. An indeterminate result is a local relay-state
@@ -3161,11 +3195,10 @@ pub async fn run_prompt_task(
     // 💬 — fire-and-forget so the prompt fires immediately.
     // The guard's cleanup (spawned on drop) removes 💬 after the turn completes.
     // A brief race where 💬 appears slightly after the agent starts is acceptable.
-    if !reaction_ids.is_empty() {
+    if !reaction_targets.is_empty() {
         let rest = ctx.rest_client.clone();
-        let ids = reaction_ids.clone();
         tokio::spawn(async move {
-            react_working(&rest, &ids).await;
+            react_working(&rest, &reaction_targets).await;
         });
     }
 
@@ -5469,10 +5502,17 @@ fn pct_encode(s: &str) -> String {
 
 /// Best-effort: add a reaction via a signed Nostr kind-7 event (NIP-25).
 ///
-/// Builds a reaction event with `buzz_sdk::build_reaction`, signs it with
-/// the keys already stored in `RestClient`, and submits via `POST /events`.
-/// Returns immediately on timeout or any error — reactions are cosmetic.
-pub(crate) async fn reaction_add(rest: &crate::relay::RestClient, event_id: &str, emoji: &str) {
+/// Builds a reaction event with `buzz_sdk::build_reaction`, naming
+/// `target_author` (who wrote the message at `event_id`) as its `p`, signs it
+/// with the keys already stored in `RestClient`, and submits via
+/// `POST /events`. Returns immediately on timeout or any error — reactions
+/// are cosmetic.
+pub(crate) async fn reaction_add(
+    rest: &crate::relay::RestClient,
+    event_id: &str,
+    target_author: &nostr::PublicKey,
+    emoji: &str,
+) {
     let target_id = match nostr::EventId::from_hex(event_id) {
         Ok(id) => id,
         Err(e) => {
@@ -5480,7 +5520,7 @@ pub(crate) async fn reaction_add(rest: &crate::relay::RestClient, event_id: &str
             return;
         }
     };
-    let builder = match buzz_sdk::build_reaction(target_id, emoji) {
+    let builder = match buzz_sdk::build_reaction(target_id, target_author, emoji) {
         Ok(b) => b,
         Err(e) => {
             tracing::warn!(event_id, emoji, "reaction add: build failed: {e}");
@@ -5650,14 +5690,14 @@ pub(crate) async fn reaction_remove(rest: &crate::relay::RestClient, event_id: &
 /// Prevents unbounded parallelism when a large batch of events arrives.
 const REACTION_CONCURRENCY: usize = 10;
 
-/// Add 💬 to all events, capped at `REACTION_CONCURRENCY` concurrent requests.
-/// Awaited inline before the prompt fires.
-async fn react_working(rest: &crate::relay::RestClient, event_ids: &[String]) {
-    for chunk in event_ids.chunks(REACTION_CONCURRENCY) {
+/// Add 💬 to every `(event id, its author)` target, capped at
+/// `REACTION_CONCURRENCY` concurrent requests.
+async fn react_working(rest: &crate::relay::RestClient, targets: &[(String, nostr::PublicKey)]) {
+    for chunk in targets.chunks(REACTION_CONCURRENCY) {
         futures_util::future::join_all(
             chunk
                 .iter()
-                .map(|eid| reaction_add(rest, eid, REACTION_WORKING)),
+                .map(|(eid, author)| reaction_add(rest, eid, author, REACTION_WORKING)),
         )
         .await;
     }
@@ -10483,6 +10523,7 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             memory_enabled: false,
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
+            relay_identity: Default::default(),
         }
     }
 

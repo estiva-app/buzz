@@ -637,6 +637,14 @@ mod inbound_author_gate {
             }
         }
 
+        /// The relay signing key last verified from NIP-11, if any. Reading it
+        /// cannot change what the gate trusts.
+        pub(crate) fn relay_pubkey(&self) -> Option<nostr::PublicKey> {
+            self.relay_self
+                .as_deref()
+                .and_then(|hex| nostr::PublicKey::from_hex(hex).ok())
+        }
+
         /// Whether delegated workflow attribution is currently available.
         ///
         /// Test-only: production code never branches on this.
@@ -823,6 +831,9 @@ struct QueuedNormalListenerEvent {
     /// Visible message that owns this event's lifecycle reactions: the
     /// original for an edit, otherwise the event itself.
     reaction_target_id: String,
+    /// Who wrote the message at `reaction_target_id`; the 👀 reaction names
+    /// them.
+    reaction_target_author: queue::MessageAuthor,
     /// The admitted event as a native steer would render it, including an
     /// edit's resolved original-message routing.
     steer_event: queue::BatchEvent,
@@ -832,14 +843,17 @@ struct QueuedNormalListenerEvent {
 }
 
 impl QueuedNormalListenerEvent {
-    fn mark_seen(&self, rest_client: &relay::RestClient) {
+    /// `relay_self` is the relay signing key the author gate verified, which
+    /// attributes a relay-signed message to the person it was written for.
+    fn mark_seen(&self, rest_client: &relay::RestClient, relay_self: Option<&nostr::PublicKey>) {
         if !self.accepted {
             return;
         }
         let rest_client = rest_client.clone();
         let event_id = self.reaction_target_id.clone();
+        let author = self.reaction_target_author.resolve(relay_self);
         tokio::spawn(async move {
-            pool::reaction_add(&rest_client, &event_id, "👀").await;
+            pool::reaction_add(&rest_client, &event_id, &author, "👀").await;
         });
     }
 
@@ -922,6 +936,8 @@ impl NormalListenerIngress {
             edit,
         } = self;
         let reaction_target_id = queue::reaction_target_id(&buzz_event.event);
+        let reaction_target_author =
+            queue::reaction_target_author(&buzz_event.event, edit.as_ref());
         let received_at = std::time::Instant::now();
         let steer_event = queue::BatchEvent {
             event: buzz_event.event.clone(),
@@ -943,6 +959,7 @@ impl NormalListenerIngress {
             scope: session_scope,
             effective_author,
             reaction_target_id,
+            reaction_target_author,
             steer_event,
             channel_is_dm,
         }
@@ -3760,7 +3777,12 @@ async fn run_harness(
                             // Fire-and-forget: on rare fast-failure paths the
                             // guard's cleanup may race with this add, leaving a
                             // cosmetic stale 👀. Acceptable — see ReactionGuard docs.
-                            queued.mark_seen(&ctx.rest_client);
+                            // Both reactions name the message's author as the
+                            // relay attributes it, so the run task reads the
+                            // relay key this gate verified.
+                            let relay_self = author_gate_ctx.relay_pubkey();
+                            ctx.relay_identity.set(relay_self);
+                            queued.mark_seen(&ctx.rest_client, relay_self.as_ref());
                             // Event is already queued. The authorized ingress
                             // retains its verified author, resolved scope, and
                             // event data through the optional steer/interrupt
@@ -10634,10 +10656,7 @@ mod edit_native_steer_tests {
             event: edit.clone(),
             prompt_tag: "@mention".into(),
             received_at: std::time::Instant::now(),
-            edit: Some(queue::ResolvedEdit {
-                target_event_id: original.id.to_hex(),
-                target_thread_tags: queue::parse_thread_tags(&original),
-            }),
+            edit: Some(queue::ResolvedEdit::of_original(&original)),
         };
         let body = native_steer_body(Uuid::new_v4(), &be);
         assert!(
@@ -10653,10 +10672,7 @@ mod edit_native_steer_tests {
         let original = message(None);
         let edit = edit_event(&original.id.to_hex(), &[]);
         let channel_id = Uuid::new_v4();
-        let resolved = queue::ResolvedEdit {
-            target_event_id: original.id.to_hex(),
-            target_thread_tags: queue::parse_thread_tags(&original),
-        };
+        let resolved = queue::ResolvedEdit::of_original(&original);
         let ingress = NormalListenerIngress {
             buzz_event: relay::BuzzEvent {
                 connection_generation: 0,
@@ -10672,6 +10688,12 @@ mod edit_native_steer_tests {
         let queued = ingress.push(&mut queue, scope, false);
         assert_eq!(queued.steer_event.edit, Some(resolved));
         assert_eq!(queued.reaction_target_id, original.id.to_hex());
+        // 👀 and 💬 both name the original's author, not the edit's signer.
+        assert_eq!(queued.reaction_target_author.resolve(None), original.pubkey);
+        assert_eq!(
+            queued.steer_event.reaction_author().resolve(None),
+            original.pubkey
+        );
     }
 
     /// Drive a routed edit of `original` through the listener's steer decision
@@ -10683,10 +10705,7 @@ mod edit_native_steer_tests {
         original: &nostr::Event,
     ) -> (Option<pool::SteerRequest>, Option<ControlSignal>) {
         let edit = edit_event(&original.id.to_hex(), &[]);
-        let resolved = queue::ResolvedEdit {
-            target_event_id: original.id.to_hex(),
-            target_thread_tags: queue::parse_thread_tags(original),
-        };
+        let resolved = queue::ResolvedEdit::of_original(original);
         steer_into_running_turn(false, Some(false), running_event, edit, Some(resolved))
     }
 
@@ -13228,10 +13247,7 @@ mod error_outcome_emission_tests {
         let root = "aa".repeat(32);
         let original = crate::edit_routing::test_support::message(Some(&root));
         let edit = crate::edit_routing::test_support::edit_event(&original.id.to_hex(), &[]);
-        let resolved = queue::ResolvedEdit {
-            target_event_id: original.id.to_hex(),
-            target_thread_tags: queue::parse_thread_tags(&original),
-        };
+        let resolved = queue::ResolvedEdit::of_original(&original);
         let (notice, _, _) = capture_model_not_found_notice(edit.clone(), Some(resolved)).await;
         notice.verify().unwrap();
         let threading = queue::parse_thread_tags(&notice);
@@ -13246,10 +13262,7 @@ mod error_outcome_emission_tests {
         let original = crate::edit_routing::test_support::message(None);
         let original_id = original.id.to_hex();
         let edit = crate::edit_routing::test_support::edit_event(&original_id, &[]);
-        let resolved = queue::ResolvedEdit {
-            target_event_id: original_id.clone(),
-            target_thread_tags: queue::parse_thread_tags(&original),
-        };
+        let resolved = queue::ResolvedEdit::of_original(&original);
         let (notice, _, _) = capture_model_not_found_notice(edit.clone(), Some(resolved)).await;
         let threading = queue::parse_thread_tags(&notice);
         assert_eq!(threading.root_event_id, Some(original_id.clone()));

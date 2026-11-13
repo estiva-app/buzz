@@ -9,7 +9,7 @@
 //! Each function validates inputs and returns a nostr::EventBuilder.
 //! Signing and submission happen in relay::submit_event.
 use buzz_core_pkg::kind::{KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST};
-use nostr::{EventBuilder, EventId, Kind, Tag};
+use nostr::{EventBuilder, EventId, Kind, PublicKey, Tag};
 use uuid::Uuid;
 
 mod message_tags;
@@ -396,14 +396,23 @@ pub fn build_delete_compat(
 
 // ── Reactions ────────────────────────────────────────────────────────────────
 
-/// Kind 7 — NIP-25 reaction.
-pub fn build_reaction(target_event_id: EventId, emoji: &str) -> Result<EventBuilder, String> {
+/// Kind 7 — NIP-25 reaction: `["e", target]` then `["p", target_author]`,
+/// naming whose message it reacts to as its last `p`.
+/// Why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
+pub fn build_reaction(
+    target_event_id: EventId,
+    target_author: &PublicKey,
+    emoji: &str,
+) -> Result<EventBuilder, String> {
     if emoji.chars().count() > MAX_EMOJI_CHARS {
         return Err(format!(
             "emoji exceeds maximum length of {MAX_EMOJI_CHARS} characters"
         ));
     }
-    let tags = vec![tag(vec!["e", &target_event_id.to_hex()])?];
+    let tags = vec![
+        tag(vec!["e", &target_event_id.to_hex()])?,
+        tag(vec!["p", &target_author.to_hex()])?,
+    ];
     Ok(EventBuilder::new(Kind::Custom(7), emoji).tags(tags))
 }
 
@@ -783,6 +792,23 @@ pub use workflows::{
 mod tests {
     use super::*;
     use nostr::Keys;
+    #[test]
+    fn reaction_names_the_target_then_its_author() {
+        let target = EventId::all_zeros();
+        let author = Keys::generate().public_key();
+        let event = build_reaction(target, &author, "👍")
+            .unwrap()
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                vec!["e".to_string(), target.to_hex()],
+                vec!["p".to_string(), author.to_hex()],
+            ]
+        );
+    }
     #[test]
     fn channel_builders_reject_hash_only_names() {
         let channel_id = Uuid::new_v4();

@@ -508,25 +508,77 @@ pub fn build_vote(
     Ok(EventBuilder::new(Kind::Custom(45002), content).tags(tags))
 }
 
+/// The person a relay-signed message is attributed to: its first `actor`
+/// tag when that is a valid pubkey, else its first valid `p` tag.
+///
+/// Meaningful only when the relay signed the message (workflow output and
+/// legacy attributed events); see [`effective_message_author`].
+pub fn relay_attributed_author(event: &nostr::Event) -> Option<nostr::PublicKey> {
+    let first_value = |name: &str| {
+        event.tags.iter().find_map(|tag| match tag.as_slice() {
+            [key, value, ..] if key == name => Some(value.clone()),
+            _ => None,
+        })
+    };
+    first_value("actor")
+        .and_then(|actor| nostr::PublicKey::from_hex(&actor).ok())
+        .or_else(|| {
+            event.tags.iter().find_map(|tag| match tag.as_slice() {
+                [key, value, ..] if key == "p" => nostr::PublicKey::from_hex(value).ok(),
+                _ => None,
+            })
+        })
+}
+
+/// Who wrote `event`, as the relay attributes it: for a message signed by
+/// `relay_pubkey` on someone's behalf, [`relay_attributed_author`]; otherwise
+/// (or when the relay key is unknown) the signer.
+///
+/// Mirrors the relay's `effective_message_author`, so a reaction built with
+/// [`build_reaction`] names the same person the relay does.
+pub fn effective_message_author(
+    event: &nostr::Event,
+    relay_pubkey: Option<&nostr::PublicKey>,
+) -> nostr::PublicKey {
+    if relay_pubkey == Some(&event.pubkey) {
+        if let Some(author) = relay_attributed_author(event) {
+            return author;
+        }
+    }
+    event.pubkey
+}
+
 /// Build a NIP-25 reaction event (kind 7). Emoji max 64 chars.
+///
+/// Tags are `["e", target]` then `["p", target_author]`: the reaction names
+/// whose message it reacts to as its last `p` (NIP-25). `target_author` is the
+/// message's effective author — for a message the relay signed on someone's
+/// behalf, the person it attributes the message to, not the relay.
+/// Why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
 pub fn build_reaction(
     target_event_id: nostr::EventId,
+    target_author: &nostr::PublicKey,
     emoji: &str,
 ) -> Result<EventBuilder, SdkError> {
     if emoji.chars().count() > 64 {
         return Err(SdkError::EmojiTooLong);
     }
-    let tags = vec![tag(&["e", &target_event_id.to_hex()])?];
+    let tags = vec![
+        tag(&["e", &target_event_id.to_hex()])?,
+        tag(&["p", &target_author.to_hex()])?,
+    ];
     Ok(EventBuilder::new(Kind::Custom(7), emoji).tags(tags))
 }
 
 /// Build a NIP-25 reaction event using a NIP-30 custom emoji.
 ///
-/// The reaction content is `:shortcode:` and the event carries exactly one
-/// `["emoji", shortcode, url]` tag, matching NIP-25's custom emoji reaction
-/// guidance.
+/// The reaction content is `:shortcode:` and the event carries
+/// `["e", target]`, `["p", target_author]` (see [`build_reaction`]) and
+/// exactly one `["emoji", shortcode, url]` tag, matching NIP-25's custom
+/// emoji reaction guidance.
 pub fn build_custom_emoji_reaction(
     target_event_id: nostr::EventId,
+    target_author: &nostr::PublicKey,
     shortcode: &str,
     url: &str,
 ) -> Result<EventBuilder, SdkError> {
@@ -535,6 +587,7 @@ pub fn build_custom_emoji_reaction(
     let content = format!(":{shortcode}:");
     let tags = vec![
         tag(&["e", &target_event_id.to_hex()])?,
+        tag(&["p", &target_author.to_hex()])?,
         tag(&["emoji", &shortcode, url])?,
     ];
     Ok(EventBuilder::new(Kind::Custom(7), content).tags(tags))
@@ -3265,9 +3318,81 @@ mod tests {
     #[test]
     fn reaction_happy_path() {
         let eid = event_id();
-        let ev = sign(build_reaction(eid, "👍").unwrap());
+        let author = keys().public_key();
+        let ev = sign(build_reaction(eid, &author, "👍").unwrap());
         assert_eq!(ev.kind.as_u16(), 7);
         assert_eq!(ev.content, "👍");
+    }
+
+    /// A reaction names whose message it reacts to as its last `p`, after
+    /// the `e` (decision a-reaction-names-whose-message-it-reacts-to).
+    #[test]
+    fn reaction_tags_are_target_then_its_author() {
+        let eid = event_id();
+        let author = keys().public_key();
+        let ev = sign(build_reaction(eid, &author, "👍").unwrap());
+        let tags: Vec<Vec<String>> = ev.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                vec!["e".to_string(), eid.to_hex()],
+                vec!["p".to_string(), author.to_hex()],
+            ]
+        );
+
+        let custom = sign(
+            build_custom_emoji_reaction(eid, &author, "parrot", "https://example.com/p.png")
+                .unwrap(),
+        );
+        let tags: Vec<Vec<String>> = custom.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                vec!["e".to_string(), eid.to_hex()],
+                vec!["p".to_string(), author.to_hex()],
+                vec![
+                    "emoji".to_string(),
+                    "parrot".to_string(),
+                    "https://example.com/p.png".to_string(),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn effective_message_author_follows_the_relays_attribution() {
+        let relay = keys();
+        let owner = keys().public_key();
+        let actor = keys().public_key();
+        let signed_by = |k: &Keys, tags: &[&[&str]]| {
+            EventBuilder::new(Kind::Custom(9), "m")
+                .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+                .sign_with_keys(k)
+                .unwrap()
+        };
+        let relay_pk = relay.public_key();
+        let owner_hex = owner.to_hex();
+        let actor_hex = actor.to_hex();
+
+        // Relay-signed: the first valid `p` names the author ...
+        let workflow = signed_by(&relay, &[&["p", "not-hex"], &["p", &owner_hex]]);
+        assert_eq!(effective_message_author(&workflow, Some(&relay_pk)), owner);
+        // ... an `actor` tag wins over `p` ...
+        let attributed = signed_by(&relay, &[&["p", &owner_hex], &["actor", &actor_hex]]);
+        assert_eq!(
+            effective_message_author(&attributed, Some(&relay_pk)),
+            actor
+        );
+        // ... and an unknown relay key falls back to the signer.
+        assert_eq!(effective_message_author(&workflow, None), relay_pk);
+
+        // Anyone else's message is its signer's, whatever it tags.
+        let person = keys();
+        let message = signed_by(&person, &[&["p", &owner_hex], &["actor", &actor_hex]]);
+        assert_eq!(
+            effective_message_author(&message, Some(&relay_pk)),
+            person.public_key()
+        );
     }
 
     #[test]
@@ -3275,7 +3400,7 @@ mod tests {
         let eid = event_id();
         let long_emoji = "a".repeat(65);
         assert!(matches!(
-            build_reaction(eid, &long_emoji),
+            build_reaction(eid, &keys().public_key(), &long_emoji),
             Err(SdkError::EmojiTooLong)
         ));
     }
@@ -3284,19 +3409,26 @@ mod tests {
     fn reaction_emoji_max_len_ok() {
         let eid = event_id();
         let max_emoji = "a".repeat(64);
-        assert!(build_reaction(eid, &max_emoji).is_ok());
+        assert!(build_reaction(eid, &keys().public_key(), &max_emoji).is_ok());
     }
 
     #[test]
     fn custom_emoji_reaction_happy_path() {
         let eid = event_id();
+        let author = keys().public_key();
         let ev = sign(
-            build_custom_emoji_reaction(eid, ":Party_Parrot:", "https://example.com/parrot.png")
-                .unwrap(),
+            build_custom_emoji_reaction(
+                eid,
+                &author,
+                ":Party_Parrot:",
+                "https://example.com/parrot.png",
+            )
+            .unwrap(),
         );
         assert_eq!(ev.kind.as_u16(), 7);
         assert_eq!(ev.content, ":party_parrot:");
         assert!(has_tag(&ev, "emoji", "party_parrot"));
+        assert!(has_tag(&ev, "p", &author.to_hex()));
     }
 
     #[test]
@@ -3304,7 +3436,13 @@ mod tests {
         let eid = event_id();
         let shortcode = "a".repeat(MAX_CUSTOM_EMOJI_SHORTCODE_LEN);
         let ev = sign(
-            build_custom_emoji_reaction(eid, &shortcode, "https://example.com/max.png").unwrap(),
+            build_custom_emoji_reaction(
+                eid,
+                &keys().public_key(),
+                &shortcode,
+                "https://example.com/max.png",
+            )
+            .unwrap(),
         );
 
         assert_eq!(ev.content, format!(":{shortcode}:"));
@@ -3318,7 +3456,12 @@ mod tests {
         let shortcode = "a".repeat(MAX_CUSTOM_EMOJI_SHORTCODE_LEN + 1);
 
         assert!(matches!(
-            build_custom_emoji_reaction(eid, &shortcode, "https://example.com/too-long.png"),
+            build_custom_emoji_reaction(
+                eid,
+                &keys().public_key(),
+                &shortcode,
+                "https://example.com/too-long.png"
+            ),
             Err(SdkError::InvalidInput(message)) if message.contains("exceeds 64 bytes")
         ));
     }

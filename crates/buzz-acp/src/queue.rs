@@ -13,7 +13,7 @@
 //!   still queue normally.
 //! - **Queue** — all events accumulate; batched on the next flush cycle.
 
-use nostr::{Event, ToBech32};
+use nostr::{Event, PublicKey, ToBech32};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -141,6 +141,12 @@ impl BatchEvent {
     /// visible original message for an edit, otherwise the event itself.
     pub fn routing_event_id(&self) -> String {
         reaction_target_id(&self.event)
+    }
+
+    /// Who wrote the message at [`routing_event_id`](Self::routing_event_id),
+    /// which reactions on it name.
+    pub fn reaction_author(&self) -> MessageAuthor {
+        reaction_target_author(&self.event, self.edit.as_ref())
     }
 
     /// Thread tags that route replies for this event. For an edit these are
@@ -1313,6 +1319,63 @@ pub struct ResolvedEdit {
     /// NIP-10 thread tags parsed from the fetched original message. A
     /// top-level original has no root; a threaded reply carries its root.
     pub target_thread_tags: ThreadTags,
+    /// Who wrote the fetched original, which lifecycle reactions on it name.
+    pub target_author: MessageAuthor,
+}
+
+impl ResolvedEdit {
+    /// Routing for an edit of `original`, a fetched and verified message.
+    pub fn of_original(original: &Event) -> Self {
+        Self {
+            target_event_id: original.id.to_hex(),
+            target_thread_tags: parse_thread_tags(original),
+            target_author: MessageAuthor::of(original),
+        }
+    }
+}
+
+/// Who wrote a message, held until the relay's signing key is known: the
+/// signer, and the person a relay-signed message attributes it to.
+/// [`resolve`](Self::resolve) gives the relay's `effective_message_author`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageAuthor {
+    pub(crate) signer: PublicKey,
+    pub(crate) attributed: Option<PublicKey>,
+}
+
+impl MessageAuthor {
+    /// The author inputs of `event`.
+    pub fn of(event: &Event) -> Self {
+        Self {
+            signer: event.pubkey,
+            attributed: buzz_sdk::relay_attributed_author(event),
+        }
+    }
+
+    /// The effective author: the attributed person when `relay_self` signed
+    /// the message, otherwise (or with no known relay key) the signer.
+    pub fn resolve(&self, relay_self: Option<&PublicKey>) -> PublicKey {
+        match self.attributed {
+            Some(attributed) if relay_self == Some(&self.signer) => attributed,
+            _ => self.signer,
+        }
+    }
+}
+
+/// Who wrote the message that owns `event`'s lifecycle reactions (see
+/// [`reaction_target_id`]): the edited original's author for an edit — the
+/// edit's own signer when the original could not be fetched — otherwise the
+/// event's. The reaction names them as its `p`.
+/// Why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
+pub(crate) fn reaction_target_author(event: &Event, edit: Option<&ResolvedEdit>) -> MessageAuthor {
+    match (edit_target_id(event), edit) {
+        (Some(_), Some(edit)) => edit.target_author,
+        (Some(_), None) => MessageAuthor {
+            signer: event.pubkey,
+            attributed: None,
+        },
+        (None, _) => MessageAuthor::of(event),
+    }
 }
 
 /// Return the original message id targeted by a kind:40003 edit event.
@@ -6747,6 +6810,45 @@ mod tests {
             .unwrap()
     }
 
+    fn test_author() -> MessageAuthor {
+        MessageAuthor {
+            signer: Keys::generate().public_key(),
+            attributed: None,
+        }
+    }
+
+    /// Lifecycle reactions name the author of the message they sit on: the
+    /// event's own (attributed when the relay signed it), the fetched
+    /// original's for an edit, and the edit's signer when that fetch failed.
+    #[test]
+    fn reaction_target_author_names_the_visible_messages_author() {
+        let relay = Keys::generate();
+        let owner = Keys::generate().public_key();
+        let workflow = EventBuilder::new(Kind::Custom(9), "from a workflow")
+            .tags([nostr::Tag::parse(["p", &owner.to_hex()]).unwrap()])
+            .sign_with_keys(&relay)
+            .unwrap();
+        let author = reaction_target_author(&workflow, None);
+        assert_eq!(author.resolve(Some(&relay.public_key())), owner);
+        assert_eq!(author.resolve(None), relay.public_key());
+
+        let original_author = test_author();
+        let edit = edit_event(&"11".repeat(32));
+        let resolved = ResolvedEdit {
+            target_event_id: "11".repeat(32),
+            target_thread_tags: ThreadTags::default(),
+            target_author: original_author,
+        };
+        assert_eq!(
+            reaction_target_author(&edit, Some(&resolved)).resolve(None),
+            original_author.signer
+        );
+        assert_eq!(
+            reaction_target_author(&edit, None).resolve(None),
+            edit.pubkey
+        );
+    }
+
     fn queued_edit(channel_id: Uuid, target: &str, edit: Option<ResolvedEdit>) -> QueuedEvent {
         QueuedEvent {
             edit,
@@ -6813,6 +6915,7 @@ mod tests {
             Some(ResolvedEdit {
                 target_event_id: original_id.clone(),
                 target_thread_tags: ThreadTags::default(),
+                target_author: test_author(),
             }),
         );
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n");
@@ -6836,6 +6939,7 @@ mod tests {
                     parent_event_id: Some("44".repeat(32)),
                     mentioned_pubkeys: vec![],
                 },
+                target_author: test_author(),
             }),
         );
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n");
@@ -6871,6 +6975,7 @@ mod tests {
                 parent_event_id: Some("cd".repeat(32)),
                 mentioned_pubkeys: vec![],
             },
+            target_author: test_author(),
         };
         q.push(queued_edit(ch, &target_id, Some(resolved.clone())));
         let interrupted = q.flush_next().expect("edit should dispatch");

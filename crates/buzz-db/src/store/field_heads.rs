@@ -1,0 +1,209 @@
+//! Estiva: each file field's current change, kept as it is written (SPEC §6.2,
+//! §6.13; migrations/1007_file_field_heads.sql).
+//!
+//! `file_field_heads` holds one row per (file, Folder, field): the change a
+//! list returns for it, by §6.3's order. It is exactly what folding the stored
+//! changes picks ([`fields::load_changes`](crate::fields)), kept instead of
+//! recomputed, so a list of files reads one row per field however many changes
+//! they have had: QA-1's 89 projects (1,189 changes) took 0.6–0.7 s of
+//! database time to fold on production, and the time grew with every save
+//! (ALO-25).
+//!
+//! It is written under the file's lock, in the admitted transaction that
+//! stores a change ([`add_change`]) or deletes one ([`refresh_after_deletion`],
+//! which folds the file again). Rows for changes stored before it existed, or
+//! by a relay that predates it, come from [`Db::backfill_field_heads`], which
+//! the relay runs at every start; the relay reads the table only once that
+//! backfill finds it equal to the fold (docs/database.md: expand, deploy,
+//! backfill, switch). Until then every read folds the stored changes.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
+
+use buzz_core::fields::{self, FILE_KINDS};
+use buzz_core::kind::KIND_LL_CHANGE;
+use buzz_core::CommunityId;
+use buzz_datastore_tracing::datastore_span;
+
+use crate::store::fields::{changes_cte, lock_file, CANDIDATES_CTE, HEAD_ORDER};
+use crate::{AdmittedTx, Db, Result};
+
+/// Files rewritten per admitted transaction by the backfill.
+const BACKFILL_BATCH: usize = 50;
+
+/// What [`Db::backfill_field_heads`] did in one community.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeadsBackfill {
+    /// Files it folded again.
+    pub files: usize,
+    /// Rows after it ran.
+    pub rows: i64,
+    /// (file, Folder, field)s where the table and a fold of the stored changes
+    /// disagree, read in one snapshot after the rewrite. Zero means a list may
+    /// read the table.
+    pub differences: i64,
+}
+
+/// `a` values that name a file of [`FILE_KINDS`], as a regex. Only changes to
+/// those reach [`add_change`]; a `kind:1851` on any other address (a Folder's
+/// `archived`) is stored like any event and is never a row.
+fn file_address_regex() -> String {
+    let kinds: Vec<String> = FILE_KINDS.iter().map(u32::to_string).collect();
+    format!("^({}):[^:]+:.+$", kinds.join("|"))
+}
+
+/// Every (file, Folder, field)'s current change among the stored changes that
+/// `filter` keeps, as `ranked (file, folder, field, id, created_at, order_ms)`.
+fn ranked_cte(filter: &str) -> String {
+    format!(
+        "{changes}, {CANDIDATES_CTE}, ranked AS ( \
+           SELECT DISTINCT ON (c.a, c.folder, c.field) \
+             c.a AS file, c.folder, c.field, c.id, c.created_at, c.order_ms \
+           FROM candidates c WHERE c.a ~ $3 \
+           ORDER BY c.a, c.folder, c.field, {HEAD_ORDER} \
+         )",
+        changes = changes_cte(filter),
+    )
+}
+
+/// Keep the change `event_id`, just stored in `tx`, as its fields' current
+/// change wherever it is newer than the one kept. Its file is locked by the
+/// caller ([`fields::insert_change_checked`](crate::fields)).
+pub(crate) async fn add_change(tx: &mut AdmittedTx, event_id: &[u8]) -> Result<()> {
+    let community = tx.community();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH {ranked} \
+         INSERT INTO file_field_heads \
+           (community_id, file, folder, field, change_id, change_created_at, order_ms) \
+         SELECT $1, file, folder, field, id, created_at, order_ms FROM ranked \
+         ON CONFLICT (community_id, file, folder, field) DO UPDATE SET \
+           change_id = EXCLUDED.change_id, \
+           change_created_at = EXCLUDED.change_created_at, \
+           order_ms = EXCLUDED.order_ms \
+         WHERE (EXCLUDED.order_ms, EXCLUDED.change_id) \
+           > (file_field_heads.order_ms, file_field_heads.change_id)",
+        ranked = ranked_cte(
+            "e.community_id = $1 AND e.kind = $2 AND e.id = $4 AND e.deleted_at IS NULL"
+        ),
+    )))
+    .bind(community.as_uuid())
+    .bind(KIND_LL_CHANGE as i32)
+    .bind(file_address_regex())
+    .bind(event_id)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+/// Fold `files` again from their stored changes and keep the result, under
+/// each file's lock.
+async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    for file in files.iter().filter_map(|f| fields::parse_file_address(f)) {
+        lock_file(tx, &file).await?;
+    }
+    let community = tx.community();
+    sqlx::query("DELETE FROM file_field_heads WHERE community_id = $1 AND file = ANY($2)")
+        .bind(community.as_uuid())
+        .bind(files)
+        .execute(tx.conn())
+        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "WITH {ranked} \
+         INSERT INTO file_field_heads \
+           (community_id, file, folder, field, change_id, change_created_at, order_ms) \
+         SELECT $1, file, folder, field, id, created_at, order_ms FROM ranked \
+         WHERE file = ANY($5)",
+        ranked = ranked_cte(
+            "e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
+             AND e.tags @? $4::jsonpath"
+        ),
+    )))
+    .bind(community.as_uuid())
+    .bind(KIND_LL_CHANGE as i32)
+    .bind(file_address_regex())
+    .bind(crate::event::exact_tag_jsonpath("a", files))
+    .bind(files)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
+/// Fold the file of the change `event_id` again, after a deletion removed the
+/// change (`kind:5` by id, `9005`): its field's previous change counts again.
+pub(crate) async fn refresh_after_deletion(tx: &mut AdmittedTx, event_id: &[u8]) -> Result<()> {
+    let file: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT (SELECT t->>1 FROM jsonb_array_elements(tags) WITH ORDINALITY x(t, n) \
+                 WHERE t->>0 = 'a' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) \
+         FROM events WHERE community_id = $1 AND id = $2 AND kind = $3",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(event_id)
+    .bind(KIND_LL_CHANGE as i32)
+    .fetch_optional(tx.conn())
+    .await?;
+    match file.flatten() {
+        Some(file) => refresh_files(tx, &[file]).await,
+        None => Ok(()),
+    }
+}
+
+impl Db {
+    /// Fold every file with a stored change in `community` again and keep the
+    /// result, then count where the table and a fold of the stored changes
+    /// disagree. Idempotent, in batches of [`BACKFILL_BATCH`] files, each its
+    /// own admitted transaction; a community whose deletion has started is
+    /// skipped. Writes after it keep the table by their own transactions, so
+    /// the count is taken in one snapshot of both.
+    #[datastore_span(name = "backfill_field_heads", system = "postgresql")]
+    pub async fn backfill_field_heads(&self, community: CommunityId) -> Result<HeadsBackfill> {
+        let files: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT a FROM ( \
+               SELECT (SELECT t->>1 FROM jsonb_array_elements(tags) WITH ORDINALITY x(t, n) \
+                       WHERE t->>0 = 'a' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) AS a \
+               FROM events WHERE community_id = $1 AND kind = $2 AND deleted_at IS NULL \
+             ) c WHERE a ~ $3 \
+             UNION SELECT file FROM file_field_heads WHERE community_id = $1 \
+             ORDER BY 1",
+        )
+        .bind(community.as_uuid())
+        .bind(KIND_LL_CHANGE as i32)
+        .bind(file_address_regex())
+        .fetch_all(&self.pool)
+        .await?;
+        for batch in files.chunks(BACKFILL_BATCH) {
+            let Some(mut tx) = crate::begin_community_sweep_transaction(
+                &self.pool,
+                community,
+                crate::observability::WriterOperation::Maintenance,
+            )
+            .await?
+            else {
+                return Ok(HeadsBackfill::default());
+            };
+            refresh_files(&mut tx, batch).await?;
+            tx.commit().await?;
+        }
+        let (rows, differences): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "WITH {ranked}, kept AS ( \
+               SELECT file, folder, field, change_id FROM file_field_heads \
+               WHERE community_id = $1 \
+             ) \
+             SELECT (SELECT count(*) FROM kept), count(*) FILTER ( \
+               WHERE r.id IS DISTINCT FROM k.change_id) \
+             FROM ranked r FULL JOIN kept k \
+               ON k.file = r.file AND k.folder = r.folder AND k.field = r.field",
+            ranked = ranked_cte("e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL"),
+        )))
+        .bind(community.as_uuid())
+        .bind(KIND_LL_CHANGE as i32)
+        .bind(file_address_regex())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(HeadsBackfill {
+            files: files.len(),
+            rows,
+            differences,
+        })
+    }
+}

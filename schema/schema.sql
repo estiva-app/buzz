@@ -143,6 +143,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/artifact_heads.sql
 \i tables/public/artifact_revisions.sql
 \i tables/public/file_search.sql
+\i tables/public/file_field_heads.sql
 
 -- partitions
 \i partitions/events.sql

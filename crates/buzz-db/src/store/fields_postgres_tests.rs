@@ -117,11 +117,28 @@ impl Fixture {
             fields::parse_change(&event.id.to_hex(), event.created_at.as_secs() as i64, &tags)
                 .unwrap()
                 .unwrap();
+        // The check reads the kept heads, as a relay does once its backfill is
+        // done; `newest` holds them equal to the fold after every write.
         self.db
-            .insert_change_checked(self.community, event, &change, None, None, fence)
+            .insert_change_checked(self.community, event, &change, None, None, fence, true)
             .await
             .unwrap()
             .1
+    }
+
+    /// `(differences, rows)` between `file_field_heads` and a fold of every
+    /// stored change in the community, after the backfill folds them again.
+    async fn backfill(&self) -> (i64, i64) {
+        let count = self.db.backfill_field_heads(self.community).await.unwrap();
+        (count.differences, count.rows)
+    }
+
+    async fn head_rows(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM file_field_heads WHERE community_id = $1")
+            .bind(self.community.as_uuid())
+            .fetch_one(&self.db.pool)
+            .await
+            .unwrap()
     }
 
     async fn stored(&self, event: &Event) -> bool {
@@ -147,12 +164,24 @@ impl Fixture {
                 folder: Some(FOLDER.into()),
             },
         };
-        self.db
-            .newest_changes(self.community, &[listed])
+        // Every list is read both ways: the kept heads, as each write left
+        // them, must answer exactly what folding the stored changes answers.
+        let folded = self
+            .db
+            .newest_changes(self.community, std::slice::from_ref(&listed), false)
             .await
             .unwrap()
             .remove(&file)
+            .unwrap();
+        let kept = self
+            .db
+            .newest_changes(self.community, &[listed], true)
+            .await
             .unwrap()
+            .remove(&file)
+            .unwrap();
+        assert_eq!(kept, folded, "the kept heads answer the fold's list");
+        folded
     }
 }
 
@@ -474,6 +503,100 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
     expected.sort();
     assert_eq!(newest.ids, expected);
     assert_eq!(newest.deleted, Some(both.id.to_hex()));
+}
+
+/// Each field's current change is kept as it is written, so a list reads one
+/// row per (file, Folder, field) however many changes there were (ALO-25). A
+/// deleted change gives its field back to the change before it; the startup
+/// backfill fills a table that predates the changes and then finds it equal
+/// to the fold. Mutations: drop `add_change` from the checked insert, or
+/// `refresh_after_deletion` from the by-id delete, or `refresh_files` from
+/// the backfill → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn each_fields_current_change_is_kept_as_it_is_written() {
+    let f = Fixture::new().await;
+    let off = FilesFence::Off;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let mut prev = root.clone();
+    let mut titles = Vec::new();
+    for i in 0..30 {
+        let next = Fixture::change(
+            &f.qa1,
+            &root,
+            &d,
+            T0 + 1 + i,
+            FOLDER,
+            &[("title", "t", Some(&prev))],
+        );
+        assert_eq!(f.write(&next, &off).await, ChangeWriteStatus::Inserted);
+        titles.push(next.clone());
+        prev = next;
+    }
+    let status = Fixture::change(
+        &f.qa2,
+        &root,
+        &d,
+        T0 + 40,
+        FOLDER,
+        &[("status", "done", None)],
+    );
+    assert_eq!(f.write(&status, &off).await, ChangeWriteStatus::Inserted);
+    // A change older by §6.3's order arrives last and keeps nothing.
+    let late = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 35,
+        FOLDER,
+        &[("status", "todo", None)],
+    );
+    assert_eq!(f.write(&late, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.head_rows().await, 2, "31 changes, two fields, two rows");
+    let mut expected = vec![prev.id.to_hex(), status.id.to_hex()];
+    expected.sort();
+    assert_eq!(f.newest(&root, &d).await.ids, expected);
+
+    // Deleting the newest title by id gives the field back to the one before.
+    let newest_title = titles.pop().unwrap();
+    assert!(f
+        .db
+        .soft_delete_event_and_update_thread(
+            f.community,
+            newest_title.id.as_bytes().as_slice(),
+            None,
+            None,
+        )
+        .await
+        .unwrap());
+    let mut expected = vec![titles.last().unwrap().id.to_hex(), status.id.to_hex()];
+    expected.sort();
+    assert_eq!(f.newest(&root, &d).await.ids, expected);
+    // The next title follows the one that is current again.
+    let after = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 50,
+        FOLDER,
+        &[("title", "t", titles.last())],
+    );
+    assert_eq!(f.write(&after, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.backfill().await, (0, 2));
+
+    // Changes stored before the table existed: the backfill fills it, and
+    // only then does the kept read answer the list.
+    sqlx::query("DELETE FROM file_field_heads WHERE community_id = $1")
+        .bind(f.community.as_uuid())
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.head_rows().await, 0);
+    assert_eq!(f.backfill().await, (0, 2));
+    let mut expected = vec![after.id.to_hex(), status.id.to_hex()];
+    expected.sort();
+    assert_eq!(f.newest(&root, &d).await.ids, expected);
 }
 
 #[tokio::test]

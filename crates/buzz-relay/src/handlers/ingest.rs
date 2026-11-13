@@ -4038,6 +4038,9 @@ async fn ingest_event_inner(
                 channel_id,
                 thread_params,
                 &state.config.files_fence,
+                state
+                    .field_heads_ready
+                    .load(std::sync::atomic::Ordering::Acquire),
             )
             .await
             .map_err(|e| IngestError::Internal(format!("error: {e}")))?;

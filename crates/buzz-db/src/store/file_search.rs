@@ -142,7 +142,7 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
 
     // Each field's current change, as a reader folds it (§6.2, §6.3): only
     // changes filed in the file's home count, and a removed one drops out.
-    let changes = load_changes(tx.conn(), community, &[file.to_tag_value()]).await?;
+    let changes = load_changes(tx.conn(), community, &[file.to_tag_value()], false).await?;
     let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file == *file));
     let head_ids: Vec<Vec<u8>> = words::WORD_FIELDS
         .iter()

@@ -52,5 +52,14 @@ async fn backfill_once(state: &AppState) -> buzz_db::Result<bool> {
         );
         complete &= count.differences == 0;
     }
-    Ok(complete)
+    // A community being deleted is skipped above; if its deletion is aborted
+    // it is active again with no rows, so wait until none is mid-deletion.
+    let mid_deletion = state.db.communities_mid_deletion().await?;
+    if mid_deletion > 0 {
+        info!(
+            mid_deletion,
+            "file field heads wait for community deletions to finish"
+        );
+    }
+    Ok(complete && mid_deletion == 0)
 }

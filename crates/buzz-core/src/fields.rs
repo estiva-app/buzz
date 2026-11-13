@@ -148,10 +148,16 @@ impl FileAddress {
     }
 }
 
-/// Parse `kind:pubkey:d` when the kind is one of [`FILE_KINDS`].
+/// Parse `kind:pubkey:d` when the kind is one of [`FILE_KINDS`], written as
+/// the plain number (`30850`, never `030850` or `+30850`), so a file has one
+/// address and the relay keeps its fields under it (ALO-25).
 pub fn parse_file_address(value: &str) -> Option<FileAddress> {
     let mut parts = value.splitn(3, ':');
-    let kind: u32 = parts.next()?.parse().ok()?;
+    let written = parts.next()?;
+    let kind: u32 = written.parse().ok()?;
+    if kind.to_string() != written {
+        return None;
+    }
     let pubkey = parts.next()?;
     let d = parts.next()?;
     if !FILE_KINDS.contains(&kind) || pubkey.is_empty() || d.is_empty() {
@@ -639,6 +645,21 @@ mod tests {
     const PK: &str = "c562b90f00000000000000000000000000000000000000000000000000000000";
     const D: &str = "a78e60b1-0000-4000-8000-000000000001";
     const FOLDER: &str = "folder-1";
+
+    /// A file has one address: a kind written another way names no file, so
+    /// its change is never folded, as the relay never keeps it (ALO-25).
+    /// Mutation: drop the plain-number check → RED.
+    #[test]
+    fn a_file_address_writes_its_kind_as_the_plain_number() {
+        let plain = format!("30850:{PK}:{D}");
+        assert_eq!(
+            parse_file_address(&plain).map(|f| f.to_tag_value()),
+            Some(plain)
+        );
+        for other in [format!("030850:{PK}:{D}"), format!("+30850:{PK}:{D}")] {
+            assert_eq!(parse_file_address(&other), None, "{other}");
+        }
+    }
 
     fn id(n: u8) -> String {
         format!("{n:02x}").repeat(32)

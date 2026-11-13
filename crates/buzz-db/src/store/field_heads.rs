@@ -149,6 +149,18 @@ pub(crate) async fn refresh_after_deletion(tx: &mut AdmittedTx, event_id: &[u8])
 }
 
 impl Db {
+    /// Communities whose deletion has started and is neither done nor
+    /// aborted. The backfill cannot write one; an abort makes it active again
+    /// with no rows, so lists must not read the kept heads while one exists.
+    pub async fn communities_mid_deletion(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM communities \
+             WHERE deletion_state <> 'active' AND deleted_at IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     /// Fold every file with a stored change in `community` again and keep the
     /// result, then count where the table and a fold of the stored changes
     /// disagree. Idempotent, one file per admitted transaction; a community

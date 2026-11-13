@@ -26,9 +26,6 @@ use buzz_datastore_tracing::datastore_span;
 use crate::store::fields::{changes_cte, lock_file, CANDIDATES_CTE, HEAD_ORDER};
 use crate::{AdmittedTx, Db, Result};
 
-/// Files rewritten per admitted transaction by the backfill.
-const BACKFILL_BATCH: usize = 50;
-
 /// What [`Db::backfill_field_heads`] did in one community.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HeadsBackfill {
@@ -142,19 +139,22 @@ pub(crate) async fn refresh_after_deletion(tx: &mut AdmittedTx, event_id: &[u8])
     .bind(KIND_LL_CHANGE as i32)
     .fetch_optional(tx.conn())
     .await?;
+    // A change to anything but a file (a Folder's `archived`) is never a row.
     match file.flatten() {
-        Some(file) => refresh_files(tx, &[file]).await,
-        None => Ok(()),
+        Some(file) if fields::parse_file_address(&file).is_some() => {
+            refresh_files(tx, &[file]).await
+        }
+        _ => Ok(()),
     }
 }
 
 impl Db {
     /// Fold every file with a stored change in `community` again and keep the
     /// result, then count where the table and a fold of the stored changes
-    /// disagree. Idempotent, in batches of [`BACKFILL_BATCH`] files, each its
-    /// own admitted transaction; a community whose deletion has started is
-    /// skipped. Writes after it keep the table by their own transactions, so
-    /// the count is taken in one snapshot of both.
+    /// disagree. Idempotent, one file per admitted transaction; a community
+    /// whose deletion has started is skipped. Writes after it keep the table
+    /// by their own transactions, so the count is taken in one snapshot of
+    /// both.
     #[datastore_span(name = "backfill_field_heads", system = "postgresql")]
     pub async fn backfill_field_heads(&self, community: CommunityId) -> Result<HeadsBackfill> {
         let files: Vec<String> = sqlx::query_scalar(
@@ -171,7 +171,10 @@ impl Db {
         .bind(file_address_regex())
         .fetch_all(&self.pool)
         .await?;
-        for batch in files.chunks(BACKFILL_BATCH) {
+        // One file per transaction, so it holds one file's lock at a time and
+        // cannot deadlock with the search backfill, which runs alongside it
+        // and takes the same locks in its own order.
+        for file in &files {
             let Some(mut tx) = crate::begin_community_sweep_transaction(
                 &self.pool,
                 community,
@@ -181,7 +184,7 @@ impl Db {
             else {
                 return Ok(HeadsBackfill::default());
             };
-            refresh_files(&mut tx, batch).await?;
+            refresh_files(&mut tx, std::slice::from_ref(file)).await?;
             tx.commit().await?;
         }
         let (rows, differences): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(

@@ -4,7 +4,7 @@
 //! Each write that stores or deletes a change keeps its file's rows in the same
 //! transaction, so the rows only need filling once for changes stored before
 //! the table existed, or by a relay that predates it. The backfill folds every
-//! file again, idempotently, in bounded admitted batches, then compares the
+//! file again, idempotently, one admitted transaction per file, then compares the
 //! table with a fold of the stored changes in one snapshot. It runs on every
 //! start, so a row an older relay left stale (a revert) is rewritten before
 //! anything reads it. Until no community shows a difference, lists and checks

@@ -35,6 +35,8 @@ pub mod connection;
 /// Relay error types.
 pub mod error;
 
+/// Estiva: the startup backfill of each file field's kept current change.
+pub mod field_heads_backfill;
 /// Estiva: the startup backfill of the file search index.
 pub mod file_search_backfill;
 /// WebSocket message handlers for NIP-01 client commands.

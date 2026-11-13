@@ -233,7 +233,13 @@ async fn with_newest_changes(
     let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
     let mut newest = state
         .db
-        .newest_changes(tenant.community(), &picked)
+        .newest_changes(
+            tenant.community(),
+            &picked,
+            state
+                .field_heads_ready
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
         .await
         .map_err(|e| internal_error(&format!("fields: newest changes: {e}")))?;
     let with_text = text_readable(state, tenant, pubkey, &listed, text_for).await?;

@@ -88,6 +88,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "delivery_log",
     "event_mentions",
     "events",
+    "file_field_heads",
     "file_search",
     "git_repo_names",
     "join_policy_acceptances",
@@ -150,6 +151,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "delivery_log",
     "artifact_heads",
     "artifact_revisions",
+    "file_field_heads",
     "file_search",
     "events",
     "parameterized_event_watermarks",
@@ -4506,12 +4508,12 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
             store.validate_catalog().await.expect("deletion catalog");
             let inventory = store.inventory_schema(community).await.expect("inventory");
             assert_eq!(inventory.scoped_tables.len(), EXPECTED_SCOPED_TABLES.len());
-            // Estiva: `file_search` is the one tenant table created with no
-            // fence (docs/database.md's checklist).
+            // Estiva: `file_search` and `file_field_heads` are the tenant
+            // tables created with no fence (docs/database.md's checklist).
             assert_eq!(
                 inventory.fenced_tables.len(),
                 if objects_present {
-                    EXPECTED_SCOPED_TABLES.len() - 1
+                    EXPECTED_SCOPED_TABLES.len() - 2
                 } else {
                     0
                 }
@@ -8525,11 +8527,23 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
             .bind(d)
         };
         seed("p1").execute(&db.pool).await.expect("seed row");
+        // `file_field_heads` is the same kind of table, with the same writers.
+        sqlx::query(
+            "INSERT INTO file_field_heads \
+               (community_id, file, folder, field, change_id, change_created_at, order_ms) \
+             VALUES ($1, '30850:07:p1', '', 'title', $2, now(), 0)",
+        )
+        .bind(community)
+        .bind([8u8; 32].as_slice())
+        .execute(&db.pool)
+        .await
+        .expect("seed heads row");
         let live = store
             .inventory_schema(request.community_id)
             .await
             .expect("inventory");
         assert_eq!(live.row_counts.get("file_search"), Some(&1));
+        assert_eq!(live.row_counts.get("file_field_heads"), Some(&1));
 
         store
             .approve(request.id, "approver", None)
@@ -8559,6 +8573,12 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
                 .expect("backfill skips a quiescing community"),
             crate::file_search::BackfillCount::default()
         );
+        assert_eq!(
+            db.backfill_field_heads(request.community_id)
+                .await
+                .expect("heads backfill skips a quiescing community"),
+            crate::field_heads::HeadsBackfill::default()
+        );
         assert_eq!(file_search_rows(&db, community).await, 1);
         let generation = store.fence(&claim.lease).await.expect("fence");
         let token = LeaseToken {
@@ -8579,6 +8599,7 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
             .expect("bindings");
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("file_search"), Some(&1));
+        assert_eq!(deleted.get("file_field_heads"), Some(&1));
         assert_eq!(file_search_rows(&db, community).await, 0);
 
         store

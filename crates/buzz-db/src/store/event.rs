@@ -1634,6 +1634,7 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
     if deleted {
         // Estiva: a removed first record or change takes its words out of
         // search in this write, and the newest remaining change counts (§6.13).
+        crate::store::field_heads::refresh_after_deletion(tx, event_id).await?;
         crate::store::file_search::reindex_after_deletion(tx, event_id).await?;
         if let Some(pid) = parent_event_id {
             sqlx::query(

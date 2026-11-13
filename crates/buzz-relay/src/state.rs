@@ -1271,6 +1271,10 @@ pub struct AppState {
     /// Estiva: set once the startup backfill has indexed every file of each
     /// searched type; NIP-11 advertises `file_search` only after (SPEC §6.13).
     pub file_search_ready: Arc<AtomicBool>,
+    /// Estiva: set once the startup backfill has found each file field's kept
+    /// current change equal to a fold of the stored changes; until then lists
+    /// and checks fold the changes (ALO-25).
+    pub field_heads_ready: Arc<AtomicBool>,
     /// Cached shared-dependency evaluation behind the diagnostic `/_status`
     /// endpoint, owned by [`crate::readiness::run_dependency_sampler`]. Never
     /// consulted by a Kubernetes probe, and never evaluated by a request.
@@ -1569,6 +1573,7 @@ impl AppState {
             audio_rooms: Arc::new(AudioRoomManager::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             file_search_ready: Arc::new(AtomicBool::new(false)),
+            field_heads_ready: Arc::new(AtomicBool::new(false)),
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),
             dependency_sampler_cancel: CancellationToken::new(),
             dependency_completion_publisher_cancel: CancellationToken::new(),

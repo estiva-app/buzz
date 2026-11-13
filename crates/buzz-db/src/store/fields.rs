@@ -1,10 +1,12 @@
 //! Estiva: a file's fields, each kept in order (SPEC §6.2, §6.13).
 //!
-//! There is no heads table: search keeps only the words of each file's current
-//! fields, in `file_search`. Each field's current change is folded from the stored
-//! `kind:1851`s whenever it is needed, reading their light tags only, never a
-//! `value`: under a per-file lock to check a change's `prev`, and for every
-//! file at once to answer a list. Deleted changes drop out by `deleted_at`.
+//! Each field's current change is folded from the stored `kind:1851`s, reading
+//! their light tags only, never a `value`: under a per-file lock to check a
+//! change's `prev`, and for every file at once to answer a list. Deleted
+//! changes drop out by `deleted_at`. The fold is also kept, in
+//! `file_field_heads` ([`field_heads`](crate::field_heads)), and read from
+//! there once the relay's backfill has found the two equal. Search keeps the
+//! words of each file's current fields, in `file_search`.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
 
 use std::collections::HashMap;
@@ -114,16 +116,59 @@ async fn load_root(
 /// a project's whole text among them: unpacked five times over and the winners
 /// read back from `events`, a list of 89 projects (1,189 changes) took 4.7 s on
 /// production's database, and 0.7 s this way, with the same rows (ALO-14).
+///
+/// With `kept`, the relay's backfill has found `file_field_heads` equal to
+/// this fold, and the same changes are read from it instead: one row per
+/// field, however many changes the files have had (ALO-25).
 pub(crate) async fn load_changes(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     addresses: &[String],
+    kept: bool,
 ) -> Result<Vec<Change>> {
     if addresses.is_empty() {
         return Ok(Vec::new());
     }
+    if kept {
+        let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT DISTINCT ON (e.id) e.id, e.created_at, {LIGHT_TAGS} \
+             FROM file_field_heads h \
+             JOIN events e ON e.community_id = h.community_id AND e.id = h.change_id \
+               AND e.created_at = h.change_created_at \
+             WHERE h.community_id = $1 AND h.file = ANY($2) AND e.deleted_at IS NULL"
+        )))
+        .bind(community.as_uuid())
+        .bind(addresses)
+        .fetch_all(conn)
+        .await?;
+        return Ok(parse_rows(rows));
+    }
     let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "WITH changes AS ( \
+        "WITH {changes}, {CANDIDATES_CTE}, ranked AS ( \
+           SELECT DISTINCT ON (c.a, c.folder, c.field) c.id, c.created_at, c.tags \
+           FROM candidates c \
+           ORDER BY c.a, c.folder, c.field, {HEAD_ORDER} \
+         ) \
+         SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS} FROM ranked",
+        changes = changes_cte(
+            "e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
+             AND e.tags @? $3::jsonpath"
+        ),
+    )))
+    .bind(community.as_uuid())
+    .bind(KIND_LL_CHANGE as i32)
+    .bind(a_tag_jsonpath(addresses))
+    .fetch_all(conn)
+    .await?;
+    Ok(parse_rows(rows))
+}
+
+/// `changes`: the stored changes `filter` keeps (over `events e`), each one's
+/// tags unpacked once for every value the order needs: its first `a`, `h` and
+/// `ts`, its first `value`, the fields it sets, and its second.
+pub(crate) fn changes_cte(filter: &str) -> String {
+    format!(
+        "changes AS ( \
            SELECT e.id, e.created_at, e.pubkey, e.tags, x.a, x.h, x.ts, x.value, x.fields, \
              floor(extract(epoch FROM e.created_at))::bigint AS secs \
            FROM events e \
@@ -140,29 +185,28 @@ pub(crate) async fn load_changes(
                  AND t->>0 IN ('field', 'set') AND COALESCE(t->>1, '') <> '') AS fields \
              FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
            ) x \
-           WHERE e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
-             AND e.tags @? $3::jsonpath \
-         ), ranked AS ( \
-           SELECT DISTINCT ON (c.a, c.h, f.field) c.id, c.created_at, c.tags \
-           FROM changes c \
-           CROSS JOIN LATERAL unnest(c.fields) AS f(field) \
-           WHERE NOT (f.field LIKE 'member:%' AND c.value = 'false' \
-                      AND f.field <> 'member:' || encode(c.pubkey, 'hex')) \
-           ORDER BY c.a, c.h, f.field, \
-             COALESCE(CASE WHEN c.ts ~ '^[+-]?0*[0-9]{{1,18}}$' THEN \
-               CASE WHEN floor(c.ts::numeric / 1000) = c.secs THEN c.ts::bigint END END, \
-               c.secs * 1000) DESC, \
-             c.id DESC \
-         ) \
-         SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS} FROM ranked"
-    )))
-    .bind(community.as_uuid())
-    .bind(KIND_LL_CHANGE as i32)
-    .bind(a_tag_jsonpath(addresses))
-    .fetch_all(conn)
-    .await?;
-    Ok(parse_rows(rows))
+           WHERE {filter} \
+         )"
+    )
 }
+
+/// `candidates`: each (change, field it sets) that can be the field's current
+/// change, with its Folder (`''` for none) and its §6.3 order in ms (a `ts`
+/// in the change's own second, else `created_at`). A `member:<P>`=`false` not
+/// signed by `P` is left out, as a reader ignores it (§11.8).
+pub(crate) const CANDIDATES_CTE: &str = "candidates AS ( \
+       SELECT c.id, c.created_at, c.tags, c.a, COALESCE(c.h, '') AS folder, f.field, \
+         COALESCE(CASE WHEN c.ts ~ '^[+-]?0*[0-9]{1,18}$' THEN \
+           CASE WHEN floor(c.ts::numeric / 1000) = c.secs THEN c.ts::bigint END END, \
+           c.secs * 1000) AS order_ms \
+       FROM changes c \
+       CROSS JOIN LATERAL unnest(c.fields) AS f(field) \
+       WHERE NOT (f.field LIKE 'member:%' AND c.value = 'false' \
+                  AND f.field <> 'member:' || encode(c.pubkey, 'hex')) \
+     )";
+
+/// Newest first by §6.3: the order, then the higher id.
+pub(crate) const HEAD_ORDER: &str = "c.order_ms DESC, c.id DESC";
 
 /// The per-file lock every checked change takes, so two changes to one file
 /// are checked one after the other.
@@ -232,7 +276,9 @@ fn refusal(
 /// Store a change to a file after checking it under the file's lock: every
 /// `prev` it carries must be its field's current change, and the fence's rules
 /// apply when its file is fenced. Refusals write nothing; a change setting
-/// several fields is taken whole or refused whole.
+/// several fields is taken whole or refused whole. A stored change is kept
+/// as its fields' current change in the same transaction; with `kept`, the
+/// check reads those instead of folding the file's changes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_change_checked(
     pool: &sqlx::PgPool,
@@ -242,6 +288,7 @@ pub(crate) async fn insert_change_checked(
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
     fence: &FilesFence,
+    kept: bool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
 ) -> Result<(StoredEvent, ChangeWriteStatus)> {
     let received_at = Utc::now();
@@ -277,7 +324,7 @@ pub(crate) async fn insert_change_checked(
     // from another Folder costs the same as one naming an absent file.
     let changes = match &root {
         Some(root) if fields::folds_into(change, root) => {
-            load_changes(tx.conn(), community, &[change.file.to_tag_value()]).await?
+            load_changes(tx.conn(), community, &[change.file.to_tag_value()], kept).await?
         }
         _ => Vec::new(),
     };
@@ -294,6 +341,7 @@ pub(crate) async fn insert_change_checked(
         return Ok((stored, ChangeWriteStatus::Duplicate));
     }
     crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+    crate::store::field_heads::add_change(&mut tx, event.id.as_bytes().as_slice()).await?;
     // Search reads the new words in this write, so they are findable once
     // its `OK` is sent (§6.13).
     if change
@@ -334,6 +382,7 @@ impl Db {
     /// `prev` it carries must be its field's current change, and the fence's
     /// rules apply when its file is fenced. Refusals write nothing; a change
     /// setting several fields is taken whole or refused whole.
+    #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "insert_change_checked", system = "postgresql")]
     pub async fn insert_change_checked(
         &self,
@@ -343,6 +392,7 @@ impl Db {
         channel_id: Option<Uuid>,
         thread_meta: Option<ThreadMetadataParams<'_>>,
         fence: &FilesFence,
+        kept: bool,
     ) -> Result<(StoredEvent, ChangeWriteStatus)> {
         insert_change_checked(
             &self.pool,
@@ -352,6 +402,7 @@ impl Db {
             channel_id,
             thread_meta,
             fence,
+            kept,
             self.push_enqueue.clone(),
         )
         .await
@@ -359,12 +410,14 @@ impl Db {
 
     /// For each root, the ids of the changes a list returns with it (§6.13):
     /// each field's current change once, never one that sets only the text
-    /// and never a `member:<P>` change. One light read for every root.
+    /// and never a `member:<P>` change. One light read for every root; with
+    /// `kept`, from each field's kept current change (ALO-25).
     #[datastore_span(name = "newest_changes", system = "postgresql")]
     pub async fn newest_changes(
         &self,
         community: CommunityId,
         roots: &[ListedRoot],
+        kept: bool,
     ) -> Result<HashMap<FileAddress, NewestChanges>> {
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
@@ -372,7 +425,7 @@ impl Db {
         )
         .await?;
         let addresses: Vec<String> = roots.iter().map(|r| r.file.to_tag_value()).collect();
-        let changes = load_changes(&mut conn, community, &addresses).await?;
+        let changes = load_changes(&mut conn, community, &addresses, kept).await?;
         let mut by_file: HashMap<&FileAddress, Vec<&Change>> = HashMap::new();
         for change in &changes {
             by_file.entry(&change.file).or_default().push(change);

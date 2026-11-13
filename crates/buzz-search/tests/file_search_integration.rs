@@ -139,6 +139,7 @@ impl Fixture {
                 None,
                 None,
                 &FilesFence::Off,
+                false,
             )
             .await
             .expect("store change");

@@ -20,6 +20,11 @@ impl Fixture {
         let state = bridge_handler_test_state()
             .await
             .expect("Postgres and Redis");
+        // A fresh community has no change written before the kept heads, so
+        // checks and lists read them, as on a relay whose backfill is done.
+        state
+            .field_heads_ready
+            .store(true, std::sync::atomic::Ordering::Release);
         let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
             .await
             .unwrap();

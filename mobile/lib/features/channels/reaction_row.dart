@@ -91,9 +91,8 @@ void showAddReactionPicker({
     onSelect: (emoji) {
       ref.read(recentEmojiProvider.notifier).record(emoji);
       armReactionBurst(ref, message, emoji);
-      ref
-          .read(channelActionsProvider)
-          .addReaction(message.id, message.pubkey, emoji);
+      final actions = ref.read(channelActionsProvider);
+      actions.addReaction(message.id, message.pubkey, emoji);
     },
   );
 }

@@ -575,9 +575,8 @@ void main() {
     addTearDown(container.dispose);
 
     final target = 'ab' * 32;
-    await container
-        .read(actionsProvider)
-        .addReaction(target, author.toUpperCase(), '👍');
+    final actions = container.read(actionsProvider);
+    await actions.addReaction(target, author.toUpperCase(), '👍');
 
     final reaction = session.publishedEvents.single;
     expect(reaction.kind, EventKind.reaction);

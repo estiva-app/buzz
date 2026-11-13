@@ -387,12 +387,17 @@ pub async fn match_event(
         // 3. Mention check — look for a `p` tag whose first element equals
         //    agent_pubkey_hex. Uses tag.as_slice() for stable, library-independent
         //    access — avoids relying on the Display impl of tag kind.
+        //    A reaction (kind 7) is never a mention: its NIP-25 `p` names the
+        //    author of the message it reacts to, so a 👍 on the agent's message
+        //    must not wake it. Why:
+        //    https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-reaction-names-whose-message-it-reacts-to.md
         if rule.require_mention {
-            let mentioned = event.tags.iter().any(|tag| {
-                let s = tag.as_slice();
-                s.first().map(|k| k.as_str()) == Some("p")
-                    && s.get(1).map(|v| v.as_str()) == Some(agent_pubkey_hex)
-            });
+            let mentioned = event.kind.as_u16() != 7
+                && event.tags.iter().any(|tag| {
+                    let s = tag.as_slice();
+                    s.first().map(|k| k.as_str()) == Some("p")
+                        && s.get(1).map(|v| v.as_str()) == Some(agent_pubkey_hex)
+                });
             if !mentioned {
                 continue;
             }
@@ -661,6 +666,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(matched.prompt_tag, "mentioned");
+
+        // A reaction naming the agent (NIP-25 `p` = the reacted message's
+        // author) is not a mention, even under an any-kind rule.
+        let reaction = make_event_with_p_tag(7, "+", agent_pubkey);
+        let result = match_event(&reaction, channel_id, &rules, agent_pubkey).await;
+        assert!(
+            result.is_none(),
+            "a 👍 on the agent's message must not wake it"
+        );
     }
 
     #[tokio::test]

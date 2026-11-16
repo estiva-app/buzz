@@ -867,6 +867,159 @@ async fn opening_a_file_reads_one_text_only_for_readers_of_its_home() {
     assert_eq!(ids(&body), vec![untouched.id.to_hex()]);
 }
 
+/// Estiva: the times read (`"fields": "times"`, SPEC §6.13) answers, for the
+/// files a filter picks (a project's issues by `#a`), when each field last
+/// changed and the fields each current change sets, the text's time without
+/// its words; a deleted file is answered with its `deleted` change; nobody
+/// gets a time whose event they could not read: the peer outside the private
+/// Folder gets no issue, and of the workspace-wide project no change at all.
+/// Mutation: ask `current_changes` for no file's text → RED (the owner gets
+/// no text time); answer the changes without re-entering `/query` → RED (the
+/// peer gets the project's changes).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
+    let f = Fixture::new().await;
+    let folder = f.private.to_string();
+    let now = nostr::Timestamp::now().as_secs();
+    let owner = f.owner.public_key().to_hex();
+    let project_d = Uuid::new_v4().to_string();
+    let project = signed(
+        &f.owner,
+        30850,
+        vec![
+            tag_of(&["d", &project_d]),
+            tag_of(&["buzz-channel", &folder]),
+        ],
+        "",
+        now - 100,
+    );
+    f.publish(&project).await;
+    let project_a = format!("30850:{owner}:{project_d}");
+    let issue_d = Uuid::new_v4().to_string();
+    let issue = signed(
+        &f.owner,
+        30851,
+        vec![
+            tag_of(&["d", &issue_d]),
+            tag_of(&["a", &project_a]),
+            tag_of(&["h", &folder]),
+        ],
+        "the first words of a long issue",
+        now - 90,
+    );
+    f.publish(&issue).await;
+    let change = |a: &str, d: &str, field: &str, value: &str, prev: &Event, at: u64| {
+        signed(
+            &f.owner,
+            1851,
+            vec![
+                tag_of(&["a", a]),
+                tag_of(&["O", d]),
+                tag_of(&["field", field]),
+                tag_of(&["value", value]),
+                tag_of(&["h", &folder]),
+                tag_of(&["prev", &prev.id.to_hex()]),
+            ],
+            "",
+            at,
+        )
+    };
+    let issue_a = format!("30851:{owner}:{issue_d}");
+    let status = change(&issue_a, &issue_d, "status", "started", &issue, now - 80);
+    let text = change(
+        &issue_a,
+        &issue_d,
+        buzz_core::fields::TEXT_FIELD,
+        "a whole new text",
+        &issue,
+        now - 70,
+    );
+    let title = change(&project_a, &project_d, "title", "Atlas", &project, now - 60);
+    let project_text = change(
+        &project_a,
+        &project_d,
+        buzz_core::fields::TEXT_FIELD,
+        "the plan",
+        &project,
+        now - 50,
+    );
+    for event in [&status, &text, &title, &project_text] {
+        f.publish(event).await;
+    }
+    let under = json!([{"fields": "times", "kinds": [30851], "#a": [project_a.clone()]}]);
+    let of_project = json!([{"fields": "times", "kinds": [30850], "#d": [project_d.clone()]}]);
+    let changed = |file: &Value| -> Vec<(String, Vec<String>)> {
+        file["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                let mut names: Vec<String> = c["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_str().unwrap().to_owned())
+                    .collect();
+                names.sort();
+                (c["id"].as_str().unwrap().to_owned(), names)
+            })
+            .collect()
+    };
+
+    let (status_code, body) = f.request("/query", under.clone()).await;
+    assert!(status_code.is_success(), "{body}");
+    let files = body["times"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{body}");
+    assert_eq!(files[0]["a"], issue_a);
+    assert_eq!(files[0]["under"], project_a);
+    assert_eq!(files[0]["h"], folder);
+    assert_eq!(files[0]["created_at"], now - 90);
+    assert_eq!(
+        changed(&files[0]),
+        vec![
+            (text.id.to_hex(), vec!["description".to_owned()]),
+            (status.id.to_hex(), vec!["status".to_owned()]),
+        ],
+        "newest first, the text's time included"
+    );
+    assert!(!body.to_string().contains("a whole new text"), "{body}");
+    assert!(!body.to_string().contains("first words"), "{body}");
+    assert!(!body.to_string().contains("\"sig\""), "{body}");
+
+    let (_, body) = f.request_as(&f.peer, "/query", under.clone()).await;
+    assert_eq!(body["times"], json!([]), "the peer reads no issue: {body}");
+
+    let (_, body) = f.request("/query", of_project.clone()).await;
+    assert_eq!(
+        changed(&body["times"][0]),
+        vec![
+            (project_text.id.to_hex(), vec!["description".to_owned()]),
+            (title.id.to_hex(), vec!["title".to_owned()]),
+        ]
+    );
+    // Stored workspace-wide, so the peer reads the record; its changes are
+    // filed in the private Folder and its home is that Folder: no time at all.
+    let (_, body) = f.request_as(&f.peer, "/query", of_project).await;
+    assert_eq!(body["times"][0]["a"], project_a, "{body}");
+    assert_eq!(body["times"][0]["changes"], json!([]), "{body}");
+
+    let deleted = change(
+        &issue_a,
+        &issue_d,
+        buzz_core::fields::DELETED_FIELD,
+        "true",
+        &issue,
+        now - 40,
+    );
+    f.publish(&deleted).await;
+    let (_, body) = f.request("/query", under).await;
+    let files = body["times"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "a deleted file is still answered: {body}");
+    assert_eq!(files[0]["changes"][0]["id"], deleted.id.to_hex());
+    assert_eq!(files[0]["changes"][0]["fields"], json!(["deleted"]));
+}
+
 /// Estiva: the list read with `search` (SPEC §6.13) answers the signed records
 /// and, beside them, a match per file in rank order, with the words around a
 /// text match; someone who cannot read the project's home finds nothing; a

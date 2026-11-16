@@ -591,7 +591,7 @@ mod tests {
         // not advertise.
         assert_eq!(
             doc(&state).await["file_list"],
-            serde_json::json!({"newest": true, "text": true})
+            serde_json::json!({"newest": true, "text": true, "times": true})
         );
         assert!(doc(&state).await.get("files").is_none());
         state.file_search_ready.store(true, Ordering::Release);

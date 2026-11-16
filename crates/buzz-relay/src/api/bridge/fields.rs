@@ -3,7 +3,8 @@
 //! change, never one that sets only the text. Opening a file, `"text": true`
 //! beside `#d`, adds the text's current change for a reader of its home. Every
 //! event is whole and signed: both reads re-enter `/query` itself, so each
-//! passes the read rules a `REQ` for it would pass.
+//! passes the read rules a `REQ` for it would pass. `"fields": "times"`
+//! answers only when each of those changes was made, from the same read.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/opening-a-file-reads-its-current-text-not-its-history.md
 
@@ -16,7 +17,7 @@ use axum::{http::StatusCode, Json};
 use buzz_core::fields::{self, FileAddress, Root};
 use buzz_core::file_search;
 use buzz_core::TenantContext;
-use buzz_db::fields::ListedRoot;
+use buzz_db::fields::{ListedRoot, NewestChanges};
 use buzz_db::file_search::{FileHit, FileSearchQuery};
 use serde_json::{json, Value};
 
@@ -40,13 +41,37 @@ pub(super) fn requested(filters: &[Value]) -> bool {
 
 const TEXT_KEY: &str = "text";
 
-/// Every filter must say `"fields": "newest"` and pick only file kinds;
-/// `"text": true` comes only with `#d`, and never with `search`.
-fn validate(filters: &[Value]) -> Result<(), QueryError> {
+/// What a list read answers: the signed records (`"newest"`), or only when
+/// each field last changed (`"times"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Newest,
+    Times,
+}
+
+/// Every filter must ask for the same `"fields"`, `"newest"` or `"times"`,
+/// and pick only file kinds; `"text": true` comes only with `#d`, and never
+/// with `search`; `"times"` takes neither.
+fn validate(filters: &[Value]) -> Result<Mode, QueryError> {
     let refuse = |msg| Err(api_error(StatusCode::BAD_REQUEST, msg));
+    let mode = match filters.first().and_then(|f| f.get(FIELDS_KEY)) {
+        Some(v) if v == "times" => Mode::Times,
+        _ => Mode::Newest,
+    };
+    let asked = match mode {
+        Mode::Newest => "newest",
+        Mode::Times => "times",
+    };
     for filter in filters {
-        if filter.get(FIELDS_KEY) != Some(&json!("newest")) {
-            return refuse("fields: every filter must ask for \"fields\": \"newest\"");
+        if filter.get(FIELDS_KEY) != Some(&json!(asked)) {
+            return refuse(
+                "fields: every filter must ask for the same \"fields\", \"newest\" or \"times\"",
+            );
+        }
+        if mode == Mode::Times
+            && (filter.get(TEXT_KEY).is_some() || filter.get(SEARCH_KEY).is_some())
+        {
+            return refuse("fields: \"times\" takes neither text nor search");
         }
         match filter.get(TEXT_KEY) {
             None | Some(Value::Bool(false)) => {}
@@ -77,7 +102,7 @@ fn validate(filters: &[Value]) -> Result<(), QueryError> {
             return refuse("fields: kinds must be file kinds (30840, 30842, 30850, 30851, 30852)");
         }
     }
-    Ok(())
+    Ok(mode)
 }
 
 /// Run filters through `/query`'s own read path.
@@ -150,9 +175,17 @@ async fn answer(
     pubkey: nostr::PublicKey,
     raw_filters: &[Value],
 ) -> QueryResult {
-    validate(raw_filters)?;
+    let mode = validate(raw_filters)?;
     if let Some(search) = search_request(raw_filters)? {
         return search_answer(state, tenant, pubkey, search).await;
+    }
+    let roots = read(state, tenant, pubkey, root_filters(raw_filters)).await?;
+    let listed: Vec<(Value, ListedRoot)> = roots
+        .into_iter()
+        .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))
+        .collect();
+    if mode == Mode::Times {
+        return times_answer(state, tenant, pubkey, listed).await;
     }
     // The files whose text is asked for: those a filter with `"text": true`
     // names by `#d`.
@@ -161,7 +194,13 @@ async fn answer(
         .filter(|f| f.get(TEXT_KEY) == Some(&Value::Bool(true)))
         .flat_map(|f| strings_of(f, "#d").unwrap_or_default())
         .collect();
-    let root_filters: Vec<Value> = raw_filters
+    let (events, _) = with_newest_changes(state, tenant, pubkey, listed, &text_for).await?;
+    Ok(Json(Value::Array(events)))
+}
+
+/// The filters that pick first records: the list read's own, without its keys.
+fn root_filters(raw_filters: &[Value]) -> Vec<Value> {
+    raw_filters
         .iter()
         .map(|f| {
             let mut f = f.clone();
@@ -171,14 +210,7 @@ async fn answer(
             }
             f
         })
-        .collect();
-    let roots = read(state, tenant, pubkey, root_filters).await?;
-    let listed: Vec<(Value, ListedRoot)> = roots
-        .into_iter()
-        .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))
-        .collect();
-    let (events, _) = with_newest_changes(state, tenant, pubkey, listed, &text_for).await?;
-    Ok(Json(Value::Array(events)))
+        .collect()
 }
 
 /// Of the files `text_for` names, those whose home the reader can read: their
@@ -230,45 +262,7 @@ async fn with_newest_changes(
     listed: Vec<(Value, ListedRoot)>,
     text_for: &HashSet<String>,
 ) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
-    let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
-    let mut newest = state
-        .db
-        .newest_changes(
-            tenant.community(),
-            &picked,
-            state
-                .field_heads_ready
-                .load(std::sync::atomic::Ordering::Acquire),
-        )
-        .await
-        .map_err(|e| internal_error(&format!("fields: newest changes: {e}")))?;
-    let with_text = text_readable(state, tenant, pubkey, &listed, text_for).await?;
-    for (file, newest) in &mut newest {
-        if let Some(text) = newest.text.take().filter(|_| with_text.contains(file)) {
-            newest.ids.push(text);
-        }
-    }
-
-    let mut wanted: Vec<String> = newest
-        .values()
-        .flat_map(|n| n.ids.iter().cloned())
-        .collect();
-    wanted.sort_unstable();
-    wanted.dedup();
-    let mut changes: HashMap<String, Value> = HashMap::with_capacity(wanted.len());
-    for chunk in wanted.chunks(IDS_PER_READ) {
-        let filter = json!({
-            "kinds": [buzz_core::kind::KIND_LL_CHANGE],
-            "ids": chunk,
-            "limit": chunk.len(),
-        });
-        for event in read(state, tenant, pubkey, vec![filter]).await? {
-            if let Some(id) = str_of(&event, "id") {
-                changes.insert(id.to_owned(), event);
-            }
-        }
-    }
-
+    let (newest, changes) = current_changes(state, tenant, pubkey, &listed, text_for).await?;
     let mut out_roots = Vec::with_capacity(listed.len());
     let mut kept = Vec::with_capacity(listed.len());
     let mut out_changes = Vec::new();
@@ -301,6 +295,131 @@ async fn with_newest_changes(
     Ok((out_roots, kept))
 }
 
+/// Each listed file's current changes, by id: each field's current change
+/// once, never a `member:<P>` one, and the text's only when `text_for` names
+/// the file and the reader can read its home. The changes are read through
+/// `/query` itself, so one the reader may not read is not among them.
+async fn current_changes(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    listed: &[(Value, ListedRoot)],
+    text_for: &HashSet<String>,
+) -> Result<(HashMap<FileAddress, NewestChanges>, HashMap<String, Value>), QueryError> {
+    let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
+    let mut newest = state
+        .db
+        .newest_changes(
+            tenant.community(),
+            &picked,
+            state
+                .field_heads_ready
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+        .await
+        .map_err(|e| internal_error(&format!("fields: newest changes: {e}")))?;
+    let with_text = text_readable(state, tenant, pubkey, listed, text_for).await?;
+    for (file, newest) in &mut newest {
+        if let Some(text) = newest.text.take().filter(|_| with_text.contains(file)) {
+            newest.ids.push(text);
+        }
+    }
+
+    let mut wanted: Vec<String> = newest
+        .values()
+        .flat_map(|n| n.ids.iter().cloned())
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut changes: HashMap<String, Value> = HashMap::with_capacity(wanted.len());
+    for chunk in wanted.chunks(IDS_PER_READ) {
+        let filter = json!({
+            "kinds": [buzz_core::kind::KIND_LL_CHANGE],
+            "ids": chunk,
+            "limit": chunk.len(),
+        });
+        for event in read(state, tenant, pubkey, vec![filter]).await? {
+            if let Some(id) = str_of(&event, "id") {
+                changes.insert(id.to_owned(), event);
+            }
+        }
+    }
+    Ok((newest, changes))
+}
+
+/// Answer a `"fields": "times"` read (SPEC §6.13): for each first record the
+/// filters pick, its address, Folder, first `a` (the file it sits under) and
+/// time, and for each of its current changes the change's id, time and the
+/// fields it sets with their values, the text's value left out. The relay's
+/// statement, not signed events: it is built from the same records and
+/// changes the list read would return (the text's only to a reader of the
+/// file's home), so a time is answered only where its event would be. A
+/// deleted file is answered too, its `deleted` change among the rest, since
+/// its events stay readable by id.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-relay-may-answer-when-a-file-changed-without-the-change.md
+async fn times_answer(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    listed: Vec<(Value, ListedRoot)>,
+) -> QueryResult {
+    let every: HashSet<String> = listed.iter().map(|(_, l)| l.file.d.clone()).collect();
+    let (newest, changes) = current_changes(state, tenant, pubkey, &listed, &every).await?;
+    let mut files = Vec::with_capacity(listed.len());
+    for (event, listed) in &listed {
+        let mut ids: Vec<&String> = newest
+            .get(&listed.file)
+            .map(|n| n.ids.iter().collect())
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut current: Vec<Value> = ids
+            .into_iter()
+            .filter_map(|id| changes.get(id))
+            .filter_map(change_times)
+            .collect();
+        current.sort_by_key(|c| std::cmp::Reverse(c["created_at"].as_i64().unwrap_or_default()));
+        let tags = tags_of(event);
+        let under = tags
+            .iter()
+            .find(|t| t.first().is_some_and(|n| n == "a"))
+            .and_then(|t| t.get(1));
+        let mut file = json!({
+            "a": listed.file.to_tag_value(),
+            "created_at": listed.root.created_at,
+            "h": listed.root.folder,
+            "changes": current,
+        });
+        if let Some(under) = under {
+            file["under"] = json!(under);
+        }
+        files.push(file);
+    }
+    Ok(Json(json!({ "times": files })))
+}
+
+/// One current change as the times read answers it: its id, its time, and
+/// the fields it sets with their values, the text's left out (`null`).
+fn change_times(change: &Value) -> Option<Value> {
+    let id = str_of(change, "id")?;
+    let created_at = change.get("created_at")?.as_i64()?;
+    let tags = tags_of(change);
+    let parsed = fields::parse_change(id, created_at, &tags).ok()??;
+    let set: serde_json::Map<String, Value> = parsed
+        .fields
+        .iter()
+        .map(|f| {
+            let value = if f.name == fields::TEXT_FIELD {
+                Value::Null
+            } else {
+                fields::value_of(&tags, &f.name).map_or(Value::Null, |v| json!(v))
+            };
+            (f.name.clone(), value)
+        })
+        .collect();
+    Some(json!({"id": id, "created_at": created_at, "fields": set}))
+}
+
 const SEARCH_KEY: &str = "search";
 
 /// Most files one search answers (SPEC §6.13); also its default.
@@ -315,7 +434,7 @@ const SEARCH_CANDIDATES: i64 = 100;
 /// switch (SPEC §6.13).
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-relay-advertises-the-list-read-apart-from-the-switch.md
 pub(crate) fn file_list_descriptor() -> Value {
-    json!({"newest": true, "text": true})
+    json!({"newest": true, "text": true, "times": true})
 }
 
 /// NIP-11 `file_search`: the types the list read finds by their words.
@@ -514,6 +633,50 @@ mod tests {
         ] {
             assert!(validate(std::slice::from_ref(&bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn times_is_asked_for_by_every_filter_alone() {
+        let ok = [
+            json!({"fields": "times", "kinds": [30851], "#a": ["30850:p:d"]}),
+            json!({"fields": "times", "kinds": [30842], "#d": ["x"]}),
+        ];
+        assert_eq!(validate(&ok).ok(), Some(Mode::Times));
+        assert_eq!(
+            validate(&[json!({"fields": "newest", "kinds": [30850]})]).ok(),
+            Some(Mode::Newest)
+        );
+        for bad in [
+            vec![ok[0].clone(), json!({"fields": "newest", "kinds": [30850]})],
+            vec![json!({"fields": "newest", "kinds": [30850]}), ok[0].clone()],
+            vec![json!({"fields": "times", "kinds": [30850], "#d": ["x"], "text": true})],
+            vec![json!({"fields": "times", "kinds": [30850], "search": "a"})],
+            vec![json!({"fields": "times", "kinds": [1851]})],
+        ] {
+            assert!(validate(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_is_answered_as_its_fields_without_the_text() {
+        let several = json!({
+            "id": "c1", "created_at": 9, "kind": 1851, "content": "",
+            "tags": [["a", "30851:pk:d1"], ["O", "d1"], ["set", "status", "done"],
+                     ["set", "description", "a long text"]],
+        });
+        let times = change_times(&several).unwrap();
+        assert_eq!(times["id"], "c1");
+        assert_eq!(times["created_at"], 9);
+        assert_eq!(times["fields"]["status"], "done");
+        assert!(times["fields"]["description"].is_null(), "{times}");
+        assert!(!times.to_string().contains("long text"), "{times}");
+        let text = json!({
+            "id": "c2", "created_at": 3, "kind": 1851, "content": "",
+            "tags": [["a", "30851:pk:d1"], ["field", "description"], ["value", "words"]],
+        });
+        let times = change_times(&text).unwrap();
+        assert!(times["fields"]["description"].is_null());
+        assert!(!times.to_string().contains("words"), "{times}");
     }
 
     #[test]

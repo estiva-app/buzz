@@ -955,8 +955,12 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
             .unwrap()
             .iter()
             .map(|c| {
-                let mut names: Vec<String> =
-                    c["fields"].as_object().unwrap().keys().cloned().collect();
+                let mut names: Vec<String> = c["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n.as_str().unwrap().to_owned())
+                    .collect();
                 names.sort();
                 (c["id"].as_str().unwrap().to_owned(), names)
             })
@@ -1013,7 +1017,7 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
     let files = body["times"].as_array().unwrap();
     assert_eq!(files.len(), 1, "a deleted file is still answered: {body}");
     assert_eq!(files[0]["changes"][0]["id"], deleted.id.to_hex());
-    assert_eq!(files[0]["changes"][0]["fields"]["deleted"], "true");
+    assert_eq!(files[0]["changes"][0]["fields"], json!(["deleted"]));
 }
 
 /// Estiva: the list read with `search` (SPEC §6.13) answers the signed records

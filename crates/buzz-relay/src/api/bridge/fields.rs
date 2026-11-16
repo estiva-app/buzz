@@ -262,7 +262,7 @@ async fn with_newest_changes(
     listed: Vec<(Value, ListedRoot)>,
     text_for: &HashSet<String>,
 ) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
-    let (newest, changes) = current_changes(state, tenant, pubkey, &listed, text_for).await?;
+    let (newest, changes, _) = current_changes(state, tenant, pubkey, &listed, text_for).await?;
     let mut out_roots = Vec::with_capacity(listed.len());
     let mut kept = Vec::with_capacity(listed.len());
     let mut out_changes = Vec::new();
@@ -305,7 +305,14 @@ async fn current_changes(
     pubkey: nostr::PublicKey,
     listed: &[(Value, ListedRoot)],
     text_for: &HashSet<String>,
-) -> Result<(HashMap<FileAddress, NewestChanges>, HashMap<String, Value>), QueryError> {
+) -> Result<
+    (
+        HashMap<FileAddress, NewestChanges>,
+        HashMap<String, Value>,
+        HashSet<FileAddress>,
+    ),
+    QueryError,
+> {
     let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
     let mut newest = state
         .db
@@ -344,18 +351,18 @@ async fn current_changes(
             }
         }
     }
-    Ok((newest, changes))
+    Ok((newest, changes, with_text))
 }
 
 /// Answer a `"fields": "times"` read (SPEC §6.13): for each first record the
 /// filters pick, its address, Folder, first `a` (the file it sits under) and
 /// time, and for each of its current changes the change's id, time and the
-/// fields it sets with their values, the text's value left out. The relay's
-/// statement, not signed events: it is built from the same records and
-/// changes the list read would return (the text's only to a reader of the
-/// file's home), so a time is answered only where its event would be. A
-/// deleted file is answered too, its `deleted` change among the rest, since
-/// its events stay readable by id.
+/// names of the fields it sets, never their values. The relay's statement,
+/// not signed events: it is built from the same records and changes the list
+/// read would return, so a time is answered only where its event would be;
+/// the text is named, by its own change or one that sets more, only to a
+/// reader of the file's home. A deleted file is answered too, its `deleted`
+/// change among the rest, since its events stay readable by id.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-relay-may-answer-when-a-file-changed-without-the-change.md
 async fn times_answer(
     state: &Arc<AppState>,
@@ -364,9 +371,11 @@ async fn times_answer(
     listed: Vec<(Value, ListedRoot)>,
 ) -> QueryResult {
     let every: HashSet<String> = listed.iter().map(|(_, l)| l.file.d.clone()).collect();
-    let (newest, changes) = current_changes(state, tenant, pubkey, &listed, &every).await?;
+    let (newest, changes, with_text) =
+        current_changes(state, tenant, pubkey, &listed, &every).await?;
     let mut files = Vec::with_capacity(listed.len());
     for (event, listed) in &listed {
+        let text = with_text.contains(&listed.file);
         let mut ids: Vec<&String> = newest
             .get(&listed.file)
             .map(|n| n.ids.iter().collect())
@@ -376,7 +385,7 @@ async fn times_answer(
         let mut current: Vec<Value> = ids
             .into_iter()
             .filter_map(|id| changes.get(id))
-            .filter_map(change_times)
+            .filter_map(|change| change_times(change, text))
             .collect();
         current.sort_by_key(|c| std::cmp::Reverse(c["created_at"].as_i64().unwrap_or_default()));
         let tags = tags_of(event);
@@ -399,25 +408,23 @@ async fn times_answer(
 }
 
 /// One current change as the times read answers it: its id, its time, and
-/// the fields it sets with their values, the text's left out (`null`).
-fn change_times(change: &Value) -> Option<Value> {
+/// the names of the fields it sets, never a value. The text is named only
+/// when `text` says the reader can read the file's home; a change left
+/// naming nothing is not answered.
+fn change_times(change: &Value, text: bool) -> Option<Value> {
     let id = str_of(change, "id")?;
     let created_at = change.get("created_at")?.as_i64()?;
-    let tags = tags_of(change);
-    let parsed = fields::parse_change(id, created_at, &tags).ok()??;
-    let set: serde_json::Map<String, Value> = parsed
+    let parsed = fields::parse_change(id, created_at, &tags_of(change)).ok()??;
+    let names: Vec<&str> = parsed
         .fields
         .iter()
-        .map(|f| {
-            let value = if f.name == fields::TEXT_FIELD {
-                Value::Null
-            } else {
-                fields::value_of(&tags, &f.name).map_or(Value::Null, |v| json!(v))
-            };
-            (f.name.clone(), value)
-        })
+        .map(|f| f.name.as_str())
+        .filter(|name| text || *name != fields::TEXT_FIELD)
         .collect();
-    Some(json!({"id": id, "created_at": created_at, "fields": set}))
+    if names.is_empty() {
+        return None;
+    }
+    Some(json!({"id": id, "created_at": created_at, "fields": names}))
 }
 
 const SEARCH_KEY: &str = "search";
@@ -658,25 +665,30 @@ mod tests {
     }
 
     #[test]
-    fn a_change_is_answered_as_its_fields_without_the_text() {
+    fn a_change_is_answered_as_the_names_it_sets_the_text_only_to_its_home() {
         let several = json!({
             "id": "c1", "created_at": 9, "kind": 1851, "content": "",
             "tags": [["a", "30851:pk:d1"], ["O", "d1"], ["set", "status", "done"],
                      ["set", "description", "a long text"]],
         });
-        let times = change_times(&several).unwrap();
+        // A reader of the file's home: both names, no value.
+        let times = change_times(&several, true).unwrap();
         assert_eq!(times["id"], "c1");
         assert_eq!(times["created_at"], 9);
-        assert_eq!(times["fields"]["status"], "done");
-        assert!(times["fields"]["description"].is_null(), "{times}");
+        assert_eq!(times["fields"], json!(["status", "description"]));
+        assert!(!times.to_string().contains("done"), "{times}");
         assert!(!times.to_string().contains("long text"), "{times}");
+        // Anyone else: the change's time for its status, never that the text changed.
+        let times = change_times(&several, false).unwrap();
+        assert_eq!(times["fields"], json!(["status"]));
         let text = json!({
             "id": "c2", "created_at": 3, "kind": 1851, "content": "",
             "tags": [["a", "30851:pk:d1"], ["field", "description"], ["value", "words"]],
         });
-        let times = change_times(&text).unwrap();
-        assert!(times["fields"]["description"].is_null());
+        let times = change_times(&text, true).unwrap();
+        assert_eq!(times["fields"], json!(["description"]));
         assert!(!times.to_string().contains("words"), "{times}");
+        assert!(change_times(&text, false).is_none());
     }
 
     #[test]

@@ -4309,10 +4309,12 @@ async fn conflict_for_signer(
 }
 
 /// The files fence's refusals that read what is stored (SPEC §6.13), checked
-/// before the write: a first record republished at its address, and a
-/// `kind:5` naming a project's or a named first record's first record or one
-/// of its changes. A named first record is fenced whatever `BUZZ_FILES_FENCE`
-/// says (§6.1). A change's own rules are checked under its file's lock instead.
+/// before the write: a first record republished at its address, a new
+/// project's or issue's first record carrying its text from the issues switch
+/// (`text-is-a-change`), and a `kind:5` naming a file of a type kept in order
+/// or one of its changes (`delete-by-field`). A named first record is fenced
+/// whatever the switches say (§6.1). A change's own rules are checked under
+/// its file's lock instead.
 async fn files_fence_refusal(
     state: &AppState,
     community: buzz_core::CommunityId,
@@ -4325,6 +4327,7 @@ async fn files_fence_refusal(
     }
     let db_error = |e: buzz_db::DbError| IngestError::Internal(format!("error: {e}"));
     if buzz_core::fields::FILE_KINDS.contains(&kind) {
+        let tags = tag_lists(event);
         let file = buzz_core::fields::FileAddress {
             kind,
             pubkey: event.pubkey.to_hex(),
@@ -4337,46 +4340,101 @@ async fn files_fence_refusal(
             .map_err(db_error)?;
         // Fenced when either version is filed in a fenced Folder, so a
         // republish cannot step out of the fence by naming another one.
-        let new_folder = buzz_core::fields::Root::folder_of(&tag_lists(event));
-        return Ok(earlier
-            .filter(|folder| {
-                fence.covers_file(kind, folder.as_deref())
-                    || fence.covers_file(kind, new_folder.as_deref())
-            })
-            .map(|_| "invalid: a file's first record is written once".to_owned()));
+        let new_folder = buzz_core::fields::Root::folder_of(&tags);
+        if earlier.as_ref().is_some_and(|folder| {
+            fence.covers_file(kind, folder.as_deref())
+                || fence.covers_file(kind, new_folder.as_deref())
+        }) {
+            return Ok(Some(
+                "invalid: a file's first record is written once".to_owned(),
+            ));
+        }
+        // Its text is its first change (§6.1, §6.13).
+        let carries_text = !event.content.is_empty()
+            || tags.iter().any(|t| {
+                t.first()
+                    .is_some_and(|n| n == buzz_core::fields::TEXT_FIELD)
+            });
+        return Ok(
+            (carries_text && fence.refuses_text(kind, new_folder.as_deref()))
+                .then(|| buzz_core::fields::text_in_first_record_refusal(kind)),
+        );
     }
     if kind == KIND_DELETION {
-        let tags = tag_lists(event);
-        let named = |name: &'static str| {
-            tags.iter()
-                .filter(move |t| t.first().is_some_and(|n| n == name))
-                .filter_map(|t| t.get(1))
-        };
-        let ids: Vec<Vec<u8>> = named("e").filter_map(|id| hex::decode(id).ok()).collect();
-        let addresses: Vec<_> = named("a")
-            .filter_map(|a| buzz_core::fields::parse_file_address(a))
-            .collect();
-        if ids.is_empty() && addresses.is_empty() {
-            return Ok(None);
-        }
-        let folders = state
-            .db
-            .ordered_file_folders_named(community, &ids, &addresses)
-            .await
-            .map_err(db_error)?;
-        return Ok(folders
-            .iter()
-            .find(|(kind, folder)| fence.covers_file(*kind, folder.as_deref()))
-            .map(|(kind, _)| {
-                let noun = if *kind == KIND_LL_PROJECT {
-                    "project"
-                } else {
-                    "file"
-                };
-                format!("invalid: a {noun} is deleted by its deleted field, not kind 5")
-            }));
+        return kind5_fence_refusal(state, community, event).await;
     }
     Ok(None)
+}
+
+/// A `kind:5` naming a file kept in order, or one of its changes, is refused:
+/// the file's `deleted` field deletes it (SPEC §6.5, `delete-by-field`). Once
+/// a type is kept in order on every team, an `a` naming one is refused by its
+/// kind alone, before anything stored is read. Otherwise only a signer who
+/// may read the file's team is told why; anyone else is refused as for a
+/// target that is not there, never accepted: an `a` is checked only for its
+/// author (`validate_standard_deletion_event`), so an author removed from
+/// the team would otherwise delete the file for every reader.
+async fn kind5_fence_refusal(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    event: &Event,
+) -> Result<Option<String>, IngestError> {
+    let fence = &state.config.files_fence;
+    let tags = tag_lists(event);
+    let named = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+            .filter_map(|t| t.get(1))
+    };
+    let ids: Vec<Vec<u8>> = named("e").filter_map(|id| hex::decode(id).ok()).collect();
+    // Read each `a`'s kind as the deletion itself does (`030851` and
+    // `+30851` delete kind 30851), so no spelling steps past the fence.
+    let addresses: Vec<_> = named("a")
+        .filter_map(|a| {
+            let (kind, rest) = a.split_once(':')?;
+            let kind: u32 = kind.parse().ok()?;
+            buzz_core::fields::parse_file_address(&format!("{kind}:{rest}"))
+        })
+        .collect();
+    if let Some(file) = addresses
+        .iter()
+        .find(|a| fence.keeps_every_file_in_order(a.kind))
+    {
+        return Ok(Some(buzz_core::fields::delete_by_field_refusal(file.kind)));
+    }
+    if ids.is_empty() && addresses.is_empty() {
+        return Ok(None);
+    }
+    let folders = state
+        .db
+        .ordered_file_folders_named(community, &ids, &addresses)
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+    let Some((kind, folder)) = folders
+        .into_iter()
+        .find(|(kind, folder)| fence.keeps_in_order(*kind, folder.as_deref()))
+    else {
+        return Ok(None);
+    };
+    // A file with no team hides nothing; one whose team is not a UUID is
+    // readable by nobody.
+    let readable = match folder.as_deref().map(uuid::Uuid::parse_str) {
+        None => true,
+        Some(Ok(home)) => state
+            .get_accessible_channel_ids_cached(community, &event.pubkey.to_bytes())
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {e}")))?
+            .contains(&home),
+        Some(Err(_)) => false,
+    };
+    Ok(Some(if readable {
+        buzz_core::fields::delete_by_field_refusal(kind)
+    } else {
+        format!(
+            "invalid: {}",
+            crate::handlers::side_effects::DELETION_TARGET_DENIED
+        )
+    }))
 }
 
 #[cfg(test)]

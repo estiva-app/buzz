@@ -1076,7 +1076,7 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
     );
     f.state
         .file_search_ready
-        .store(true, std::sync::atomic::Ordering::Release);
+        .mark(buzz_core::kind::KIND_LL_PROJECT);
 
     let (status, body) = f.request("/query", search("zanzib")).await;
     assert!(status.is_success(), "{body}");
@@ -1145,18 +1145,29 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
     let (_, body) = f.request("/query", search("quokka")).await;
     assert_eq!(body["matches"].as_array().map(Vec::len), Some(1), "{body}");
 
+    // A type that is never indexed is refused; issues, indexed but not yet
+    // filled (only projects are marked here), are asked to wait.
     let (status, body) = f
         .request(
             "/query",
-            json!([{"fields": "newest", "kinds": [30851], "search": "zanzib"}]),
+            json!([{"fields": "newest", "kinds": [30852], "search": "zanzib"}]),
         )
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body.to_string()
-            .contains("search: osnova.issue is not indexed"),
-        "{body}"
-    );
+    assert!(body.to_string().contains("is not indexed"), "{body}");
+    for kinds in [json!([30851]), json!([30850, 30851])] {
+        let (status, body) = f
+            .request(
+                "/query",
+                json!([{"fields": "newest", "kinds": kinds, "search": "zanzib"}]),
+            )
+            .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{kinds}: {body}"
+        );
+    }
     let (_, body) = f.request("/query", search("zqxj")).await;
     assert_eq!(
         body,
@@ -1534,6 +1545,200 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
     let issue = sign(30851, vec![t(&["d", &d]), t(&["h", &h])], "", now);
     let (_, body) = f.try_publish(&issue).await;
     assert_ne!(body["accepted"], true, "one id, one file: {body}");
+}
+
+impl Fixture {
+    /// This fixture with the relay's switches set to `fences`.
+    fn under(mut self, fences: buzz_core::fields::Fences) -> Self {
+        let mut state = (*self.state).clone();
+        let mut config = (*state.config).clone();
+        config.files_fence = fences;
+        state.config = Arc::new(config);
+        self.state = Arc::new(state);
+        self
+    }
+}
+
+/// ISS-2, SPEC §6.13 "Each type has its own switch": with issues' switch on
+/// the fixture's teams and projects' on everywhere, a new issue or project
+/// carrying its text is refused `text-is-a-change`, an issue change with no
+/// `prev` `requires-prev` (a project's keeps its uncoded words), and a
+/// `kind:5` naming an issue `delete-by-field`, in the words older agents
+/// match. A non-reader's `kind:5` on an issue it wrote is refused as not
+/// found and deletes nothing. Controls: with issues' switch off all of it is
+/// accepted; with it on every team an `a` is refused by its kind alone.
+/// Mutations: drop `refuses_text` → RED (text lands); drop the reader check
+/// in `kind5_fence_refusal` → RED (the non-reader is told the code); return
+/// `None` for a non-reader → RED (the issue is deleted).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn issues_are_kept_in_order_behind_their_own_switch() {
+    use buzz_core::fields::{Fences, FilesFence};
+    let f = Fixture::new().await;
+    let fences = Fences {
+        files: FilesFence::All,
+        issues: FilesFence::parse(&format!("{},{}", f.home, f.private)),
+    };
+    let f = f.under(fences);
+    let now = nostr::Timestamp::now().as_secs();
+    let h = f.home.to_string();
+    let t = tag_of;
+    let issue = |key: &Keys, team: &str, extra: Vec<Vec<String>>, content: &str, at: u64| {
+        let d = Uuid::new_v4().to_string();
+        let mut tags = vec![t(&["d", &d]), t(&["title", "I"]), t(&["h", team])];
+        tags.extend(extra);
+        (d, signed(key, 30851, tags, content, at))
+    };
+    let refused =
+        |body: &Value, starts: &str| body["accepted"] != true && body.to_string().contains(starts);
+
+    // Text in a new first record: refused for an issue and a project alike.
+    let (_, with_content) = issue(&f.owner, &h, vec![], "first text", now - 20);
+    let (_, with_tag) = issue(&f.owner, &h, vec![t(&["description", "x"])], "", now - 20);
+    let project = signed(
+        &f.owner,
+        30850,
+        vec![
+            t(&["d", &Uuid::new_v4().to_string()]),
+            t(&["name", "P"]),
+            t(&["buzz-channel", &h]),
+            t(&["description", "x"]),
+        ],
+        "",
+        now - 20,
+    );
+    for event in [&with_content, &with_tag, &project] {
+        let (_, body) = f.try_publish(event).await;
+        assert!(refused(&body, "invalid: text-is-a-change: "), "{body}");
+    }
+
+    // An issue without text lands; a change with no prev is refused, coded.
+    let (d, root) = issue(&f.owner, &h, vec![], "", now - 19);
+    f.publish(&root).await;
+    let address = format!("30851:{}:{d}", f.owner.public_key().to_hex());
+    let change = |prev: Option<&Event>, at: u64| {
+        let mut tags = vec![
+            t(&["a", &address]),
+            t(&["O", &d]),
+            t(&["h", &h]),
+            t(&["field", "status"]),
+            t(&["value", "done"]),
+        ];
+        if let Some(prev) = prev {
+            tags.push(t(&["prev", &prev.id.to_hex()]));
+        }
+        signed(&f.owner, 1851, tags, "", at)
+    };
+    let (_, body) = f.try_publish(&change(None, now - 18)).await;
+    assert!(
+        refused(
+            &body,
+            "invalid: requires-prev: an issue change names the change it follows in prev; reload"
+        ),
+        "{body}"
+    );
+    f.publish(&change(Some(&root), now - 17)).await;
+
+    // kind:5 on it, by its address and by its first record.
+    for named in [t(&["a", &address]), t(&["e", &root.id.to_hex()])] {
+        let (_, body) = f
+            .try_publish(&signed(&f.owner, 5, vec![named], "", now - 16))
+            .await;
+        assert!(
+            refused(
+                &body,
+                "invalid: delete-by-field: an issue is deleted by its deleted field, not kind 5"
+            ),
+            "{body}"
+        );
+    }
+
+    // A non-reader of the private team, the issue's author, is refused as
+    // for a target that is not there, and the issue stays.
+    let (hidden_d, hidden) = issue(&f.peer, &f.private.to_string(), vec![], "", now - 15);
+    f.state
+        .db
+        .replace_parameterized_event_with_status(f.community, &hidden, &hidden_d, None)
+        .await
+        .unwrap();
+    // The deletion reads `030851` and `+30851` as kind 30851: each spelling
+    // is refused too.
+    for spelling in ["30851", "030851", "+30851"] {
+        let hidden_address = format!("{spelling}:{}:{hidden_d}", f.peer.public_key().to_hex());
+        let (_, body) = f
+            .try_publish(&signed(
+                &f.peer,
+                5,
+                vec![t(&["a", &hidden_address])],
+                "",
+                now - 14,
+            ))
+            .await;
+        assert!(
+            refused(&body, "deletion target not found or not deletable by you")
+                && !body.to_string().contains("delete-by-field"),
+            "{spelling}: {body}"
+        );
+    }
+    let (live,): (bool,) = sqlx::query_as("SELECT deleted_at IS NULL FROM events WHERE id = $1")
+        .bind(hidden.id.as_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(live, "a non-reader's kind:5 deleted the issue");
+
+    // Every issue switched: an `a` is refused by its kind alone, stored or not.
+    let everywhere = Fixture::new().await.under(Fences {
+        files: FilesFence::All,
+        issues: FilesFence::All,
+    });
+    let nowhere = format!(
+        "30851:{}:{}",
+        everywhere.peer.public_key().to_hex(),
+        Uuid::new_v4()
+    );
+    let (_, body) = everywhere
+        .try_publish(&signed(
+            &everywhere.peer,
+            5,
+            vec![t(&["a", &nowhere])],
+            "",
+            now - 13,
+        ))
+        .await;
+    assert!(
+        refused(&body, "invalid: delete-by-field: an issue"),
+        "{body}"
+    );
+
+    // Control: issues' switch off, projects' on: text, no prev and kind:5 land.
+    let off = Fixture::new().await.under(FilesFence::All.into());
+    let h = off.home.to_string();
+    let (d, root) = issue(&off.owner, &h, vec![], "first text", now - 12);
+    off.publish(&root).await;
+    let address = format!("30851:{}:{d}", off.owner.public_key().to_hex());
+    let no_prev = signed(
+        &off.owner,
+        1851,
+        vec![
+            t(&["a", &address]),
+            t(&["O", &d]),
+            t(&["h", &h]),
+            t(&["field", "status"]),
+            t(&["value", "done"]),
+        ],
+        "",
+        now - 11,
+    );
+    off.publish(&no_prev).await;
+    off.publish(&signed(
+        &off.owner,
+        5,
+        vec![t(&["a", &address])],
+        "",
+        now - 10,
+    ))
+    .await;
 }
 
 /// TEA-7, SPEC §3.4: the relay keeps everyone in the company on the Company

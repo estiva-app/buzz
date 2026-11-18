@@ -444,10 +444,11 @@ pub(crate) fn file_list_descriptor() -> Value {
     json!({"newest": true, "text": true, "times": true})
 }
 
-/// NIP-11 `file_search`: the types the list read finds by their words.
-pub(crate) fn file_search_descriptor() -> Value {
-    let types: Vec<&str> = file_search::INDEXED_TYPES.iter().map(|(_, t)| *t).collect();
-    json!({"types": types, "max_page_size": SEARCH_PAGE_MAX})
+/// NIP-11 `file_search`: the types the list read finds by their words, each
+/// once every file of it is indexed; `None` while none is.
+pub(crate) fn file_search_descriptor(ready: &file_search::Ready) -> Option<Value> {
+    let types = ready.types();
+    (!types.is_empty()).then(|| json!({"types": types, "max_page_size": SEARCH_PAGE_MAX}))
 }
 
 /// A list read with `search`: its one filter and the typed text. A search on
@@ -500,11 +501,22 @@ async fn search_answer(
 ) -> QueryResult {
     // Until the backfill has rewritten every row, a row may still hold words
     // a later save or removal took out (a relay that predates the index wrote
-    // in between): refuse rather than answer from it.
-    if !state
-        .file_search_ready
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
+    // in between): refuse rather than answer from it. Each type asked for
+    // (every indexed one, with none named) must be ready.
+    let kinds: Vec<u32> = filter
+        .get("kinds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|k| k.as_u64().and_then(|k| u32::try_from(k).ok()))
+        .collect();
+    let ready = |kind: &u32| state.file_search_ready.is_ready(*kind);
+    let all_ready = if kinds.is_empty() {
+        file_search::INDEXED_TYPES.iter().map(|(k, _)| k).all(ready)
+    } else {
+        kinds.iter().all(ready)
+    };
+    if !all_ready {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "search: the index is still being filled",
@@ -525,13 +537,6 @@ async fn search_answer(
         .get_accessible_channel_ids_cached(community, &pubkey.to_bytes())
         .await
         .map_err(|e| internal_error(&format!("search: channel access lookup: {e}")))?;
-    let kinds = filter
-        .get("kinds")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|k| k.as_u64().and_then(|k| u32::try_from(k).ok()))
-        .collect();
     let query = FileSearchQuery {
         kinds,
         homes,

@@ -8568,7 +8568,7 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
         // The backfill, the other writer, skips a community whose deletion
         // has started and writes nothing.
         assert_eq!(
-            db.backfill_file_search(request.community_id)
+            db.backfill_file_search(request.community_id, buzz_core::kind::KIND_LL_PROJECT)
                 .await
                 .expect("backfill skips a quiescing community"),
             crate::file_search::BackfillCount::default()

@@ -11,8 +11,8 @@
 
 use std::collections::HashMap;
 
-use buzz_core::fields::{self, Change, FileAddress, FilesFence, Root};
-use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_PROJECT, KIND_NAMED_FILE};
+use buzz_core::fields::{self, Change, Fences, FileAddress, Root};
+use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_NAMED_FILE};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -238,26 +238,26 @@ fn refusal(
     change: &Change,
     root: Option<&Root>,
     stored: &[Change],
-    fence: &FilesFence,
+    fence: &Fences,
 ) -> Option<String> {
     let kind = change.file.kind;
     let Some(stored_root) = root else {
         return fence
             .covers_file(kind, change.folder.as_deref())
-            .then(|| fields::fence_refusal(change, None))
+            .then(|| fields::fence_refusal(change, None, fence))
             .flatten();
     };
     let Some(root) = Some(stored_root).filter(|root| fields::folds_into(change, root)) else {
         let fenced = fence.covers_file(kind, change.folder.as_deref())
             || fence.covers_file(kind, stored_root.folder.as_deref());
         return fenced.then(|| {
-            fields::fence_refusal(change, None).unwrap_or_else(|| {
+            fields::fence_refusal(change, None, fence).unwrap_or_else(|| {
                 "invalid: the file's first record is not on this relay".to_owned()
             })
         });
     };
     if fence.covers_file(kind, root.folder.as_deref()) {
-        if let Some(refusal) = fields::fence_refusal(change, Some(root)) {
+        if let Some(refusal) = fields::fence_refusal(change, Some(root), fence) {
             return Some(refusal);
         }
     }
@@ -287,7 +287,7 @@ pub(crate) async fn insert_change_checked(
     change: &Change,
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
-    fence: &FilesFence,
+    fence: &Fences,
     kept: bool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
 ) -> Result<(StoredEvent, ChangeWriteStatus)> {
@@ -347,7 +347,7 @@ pub(crate) async fn insert_change_checked(
     if change
         .fields
         .iter()
-        .any(|f| buzz_core::file_search::changes_words(&f.name))
+        .any(|f| buzz_core::file_search::changes_words(change.file.kind, &f.name))
     {
         crate::store::file_search::reindex_file(&mut tx, &change.file).await?;
     }
@@ -391,7 +391,7 @@ impl Db {
         change: &Change,
         channel_id: Option<Uuid>,
         thread_meta: Option<ThreadMetadataParams<'_>>,
-        fence: &FilesFence,
+        fence: &Fences,
         kept: bool,
     ) -> Result<(StoredEvent, ChangeWriteStatus)> {
         insert_change_checked(
@@ -508,17 +508,18 @@ impl Db {
             .collect())
     }
 
-    /// The kind and Folder of each project or named first record a deletion
-    /// names: by `a` (its address), and by `e` (its first record, or a change
-    /// whose `a` names one). The fence refuses a `kind:5` naming one (§6.13);
-    /// a named first record is always fenced.
+    /// The kind and Folder of each project, issue or named first record a
+    /// deletion names: by `a` (its address), and by `e` (its first record, or
+    /// a change whose `a` names one). The fence refuses a `kind:5` naming one
+    /// of a type it keeps in order (§6.13); a named first record is always
+    /// fenced.
     pub async fn ordered_file_folders_named(
         &self,
         community: CommunityId,
         event_ids: &[Vec<u8>],
         addresses: &[FileAddress],
     ) -> Result<Vec<(u32, Option<String>)>> {
-        const ORDERED: [u32; 2] = [KIND_LL_PROJECT, KIND_NAMED_FILE];
+        const ORDERED: [u32; 3] = [KIND_LL_PROJECT, KIND_LL_ISSUE, KIND_NAMED_FILE];
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -541,6 +542,7 @@ impl Db {
                 .bind(
                     [
                         KIND_LL_PROJECT as i32,
+                        KIND_LL_ISSUE as i32,
                         KIND_NAMED_FILE as i32,
                         KIND_LL_CHANGE as i32,
                     ]

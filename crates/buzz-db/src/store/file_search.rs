@@ -144,7 +144,8 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
     // changes filed in the file's home count, and a removed one drops out.
     let changes = load_changes(tx.conn(), community, &[file.to_tag_value()], false).await?;
     let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file == *file));
-    let head_ids: Vec<Vec<u8>> = words::WORD_FIELDS
+    let [title, summary, key, _] = words::word_fields(file.kind);
+    let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind)
         .iter()
         .chain([&DELETED_FIELD])
         .filter_map(|field| heads.get(*field))
@@ -184,7 +185,10 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
     let value = |field| current(field).map_or("", |(value, _)| value);
     let text =
         current(TEXT_FIELD).map_or_else(Text::default, |(value, format)| Text { value, format });
-    let found = words::search_words(value("title"), value("summary"), value("key"), text);
+    // A first record's text is its `description` tag, else its content, and
+    // only while no `description` change exists (§6.1): an issue's is its
+    // content until its text is first changed.
+    let found = words::search_words(value(title), value(summary), value(key), text);
     let deleted = heads.contains_key(DELETED_FIELD) && value(DELETED_FIELD) == "true";
     let home: Option<Uuid> = root.folder.as_deref().and_then(|f| f.parse().ok());
 
@@ -399,26 +403,38 @@ impl Db {
         Ok(tx)
     }
 
-    /// Rewrite the row of every indexed file in `community` from what is
-    /// stored: each live first record of an indexed kind, and each row whose
-    /// first record is gone. Idempotent, in batches of [`BACKFILL_BATCH`]
-    /// files, each its own admitted transaction; a community whose deletion
-    /// has started is skipped. Writes after it are indexed by their own
-    /// transactions, so once `missing` is zero every file is indexed.
+    /// Rewrite the row of every indexed file of `kind` in `community` from
+    /// what is stored: each live first record of it, and each row whose first
+    /// record is gone. Idempotent, in batches of [`BACKFILL_BATCH`] files,
+    /// each its own admitted transaction; a community whose deletion has
+    /// started is skipped. Writes after it are indexed by their own
+    /// transactions, so once `missing` is zero every file of `kind` is
+    /// indexed. A kind that is not indexed counts nothing.
     #[datastore_span(name = "backfill_file_search", system = "postgresql")]
-    pub async fn backfill_file_search(&self, community: CommunityId) -> Result<BackfillCount> {
-        let kinds: Vec<i32> = INDEXED_TYPES.iter().map(|(k, _)| *k as i32).collect();
+    pub async fn backfill_file_search(
+        &self,
+        community: CommunityId,
+        kind: u32,
+    ) -> Result<BackfillCount> {
+        if !INDEXED_TYPES.iter().any(|(k, _)| *k == kind) {
+            return Ok(BackfillCount::default());
+        }
+        let kinds: Vec<i32> = vec![kind as i32];
         let count_rows = |pool: sqlx::PgPool| async move {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM file_search WHERE community_id = $1")
-                .bind(community.as_uuid())
-                .fetch_one(&pool)
-                .await
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM file_search WHERE community_id = $1 AND file_kind = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(kind as i32)
+            .fetch_one(&pool)
+            .await
         };
         let rows_before = count_rows(self.pool.clone()).await?;
         let addresses: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(
             "SELECT kind, pubkey, d_tag FROM events \
              WHERE community_id = $1 AND kind = ANY($2) AND deleted_at IS NULL AND d_tag IS NOT NULL \
-             UNION SELECT file_kind, file_pubkey, file_d FROM file_search WHERE community_id = $1 \
+             UNION SELECT file_kind, file_pubkey, file_d FROM file_search \
+             WHERE community_id = $1 AND file_kind = ANY($2) \
              ORDER BY 1, 2, 3",
         )
         .bind(community.as_uuid())

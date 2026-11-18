@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_NAMED_FILE};
+use crate::refusal::Code;
 
 /// First-record kinds whose fields a `kind:1851` changes: a Peek topic, a Leaf
 /// document, a project, an issue, and every other type's named first record.
@@ -21,28 +22,26 @@ pub const FILE_KINDS: [u32; 5] = [
     KIND_NAMED_FILE,
 ];
 
-/// The base types every change to which, but a `member:<P>`, names the change
-/// it follows once every Folder is fenced, by NIP-11 name (§6.13): what
-/// `files.requires_prev` advertises and what [`fence_refusal`] enforces, from
-/// this one list so the two never disagree.
-pub const IN_ORDER_TYPES: [(u32, &str); 1] = [(KIND_LL_PROJECT, "osnova.project")];
+/// The base types the relay can keep in order, each behind its own switch, by
+/// NIP-11 name (§6.13, "Each type has its own switch"): what
+/// `files.requires_prev` advertises once a type's switch is `all`, and what
+/// [`fence_refusal`] enforces, from this one list so the two never disagree.
+pub const IN_ORDER_TYPES: [(u32, &str); 2] = [
+    (KIND_LL_PROJECT, "osnova.project"),
+    (KIND_LL_ISSUE, "osnova.issue"),
+];
 
-/// The kinds every change to which, but a `member:<P>`, names the change it
-/// follows once fenced (§6.2): the [`IN_ORDER_TYPES`], and a named first
-/// record, which has no older changes to keep readable.
-fn requires_prev(kind: u32) -> bool {
-    kind == KIND_NAMED_FILE || IN_ORDER_TYPES.iter().any(|(k, _)| *k == kind)
-}
-
-/// What a relay with every Folder fenced says under NIP-11 `files` (§6.13):
-/// the types it keeps in order. `None` unless the fence is `all`: a fence on
-/// chosen Folders is for testing, and an app that read `files` would switch
-/// on every Folder.
-pub fn files_descriptor(fence: &FilesFence) -> Option<serde_json::Value> {
-    (*fence == FilesFence::All).then(|| {
-        let types: Vec<&str> = IN_ORDER_TYPES.iter().map(|(_, name)| *name).collect();
-        serde_json::json!({ "requires_prev": types })
-    })
+/// What NIP-11 `files` says (§6.13): the types kept in order on every team.
+/// A type whose switch is on for chosen teams only is left out: that is for
+/// testing, and an app that read `files` would switch on every team. `None`
+/// while no type is switched on everywhere.
+pub fn files_descriptor(fences: &Fences) -> Option<serde_json::Value> {
+    let types: Vec<&str> = IN_ORDER_TYPES
+        .iter()
+        .filter(|(kind, _)| fences.of_type(*kind) == Some(&FilesFence::All))
+        .map(|(_, name)| *name)
+        .collect();
+    (!types.is_empty()).then(|| serde_json::json!({ "requires_prev": types }))
 }
 
 /// The types that keep their own first-record kinds (§6.1); a `30852` never
@@ -550,39 +549,143 @@ impl FilesFence {
     }
 }
 
+/// The relay's switches (§6.13, "Each type has its own switch"): `files`
+/// (`BUZZ_FILES_FENCE`) is projects' switch, and fences every file's team (a
+/// change filed in its file's team, a first record written once); `issues`
+/// (`BUZZ_ISSUES_FENCE`) is issues' own, and starts the refusal of text in a
+/// new project's or issue's first record. A named first record is fenced
+/// whatever either says (§6.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fences {
+    /// `BUZZ_FILES_FENCE`.
+    pub files: FilesFence,
+    /// `BUZZ_ISSUES_FENCE`.
+    pub issues: FilesFence,
+}
+
+impl From<FilesFence> for Fences {
+    fn from(files: FilesFence) -> Self {
+        Self {
+            files,
+            issues: FilesFence::Off,
+        }
+    }
+}
+
+impl Fences {
+    /// The switch of a type in [`IN_ORDER_TYPES`].
+    pub fn of_type(&self, kind: u32) -> Option<&FilesFence> {
+        match kind {
+            KIND_LL_PROJECT => Some(&self.files),
+            KIND_LL_ISSUE => Some(&self.issues),
+            _ => None,
+        }
+    }
+
+    /// Whether any switch is on for any team.
+    pub fn is_on(&self) -> bool {
+        self.files.is_on() || self.issues.is_on()
+    }
+
+    /// Whether the team rules fence a file of `kind` filed in `folder`.
+    pub fn covers_file(&self, kind: u32, folder: Option<&str>) -> bool {
+        self.files.covers_file(kind, folder) || self.keeps_in_order(kind, folder)
+    }
+
+    /// Whether a file of `kind` filed in `folder` is kept in order: every
+    /// change but a `member:<P>` names the change it follows, and a `kind:5`
+    /// naming it is refused (§6.13). A named first record always is.
+    pub fn keeps_in_order(&self, kind: u32, folder: Option<&str>) -> bool {
+        kind == KIND_NAMED_FILE || self.of_type(kind).is_some_and(|f| f.covers(folder))
+    }
+
+    /// Whether every file of `kind` is kept in order, so a `kind:5` naming
+    /// one is refused by its kind alone, without reading what is stored.
+    pub fn keeps_every_file_in_order(&self, kind: u32) -> bool {
+        kind == KIND_NAMED_FILE || self.of_type(kind) == Some(&FilesFence::All)
+    }
+
+    /// Whether a new first record of `kind` filed in `folder` may not carry
+    /// its text (§6.13, `text-is-a-change`): a project's and an issue's from
+    /// the issues switch, together. A named first record is checked in
+    /// [`named_file_refusal`].
+    pub fn refuses_text(&self, kind: u32, folder: Option<&str>) -> bool {
+        matches!(kind, KIND_LL_PROJECT | KIND_LL_ISSUE) && self.issues.covers(folder)
+    }
+
+    /// Whether a refusal on `kind` carries its code. A project's waits for
+    /// the issues switch: apps that predate the code match a project's
+    /// `prev` refusal by its words from the start (§6.13, "A writer from
+    /// before the switch"), and learn the code before issues switch.
+    fn codes(&self, kind: u32) -> bool {
+        kind != KIND_LL_PROJECT || self.issues == FilesFence::All
+    }
+}
+
+/// A file of `kind`, with its article, as a refusal names it (§6.13).
+pub fn file_noun(kind: u32) -> &'static str {
+    match kind {
+        KIND_LL_PROJECT => "a project",
+        KIND_LL_ISSUE => "an issue",
+        _ => "a file",
+    }
+}
+
+/// The `kind:5` refusal of a file kept in order (§6.5, `delete-by-field`).
+/// Its words after the code are matched by agents that predate the code
+/// (`deleted by its deleted field`): keep them.
+pub fn delete_by_field_refusal(kind: u32) -> String {
+    Code::DeleteByField.refuse(format!(
+        "{} is deleted by its deleted field, not kind 5",
+        file_noun(kind)
+    ))
+}
+
+/// The refusal of a new first record that carries its text (§6.13,
+/// `text-is-a-change`).
+pub fn text_in_first_record_refusal(kind: u32) -> String {
+    Code::TextIsAChange.refuse(format!(
+        "{}'s first record carries no text; write its text as its first change",
+        file_noun(kind)
+    ))
+}
+
 /// The fence's refusals of a change to a fenced file (§6.13): one filed in
-/// another Folder, and on a project or a named first record one with no `prev`
-/// on a field other than `member:<P>`. `root` is `None` when the first record
-/// is not stored.
-pub fn fence_refusal(change: &Change, root: Option<&Root>) -> Option<String> {
-    let noun = if change.file.kind == KIND_LL_PROJECT {
-        "project"
-    } else {
-        "file"
-    };
+/// another Folder, and on a file kept in order one with no `prev` on a field
+/// other than `member:<P>`. `root` is `None` when the first record is not
+/// stored.
+pub fn fence_refusal(change: &Change, root: Option<&Root>, fences: &Fences) -> Option<String> {
+    let kind = change.file.kind;
+    let noun = file_noun(kind);
     let Some(root) = root else {
-        return requires_prev(change.file.kind)
+        let noun = noun.split_once(' ').map_or(noun, |(_, n)| n);
+        return fences
+            .keeps_in_order(kind, change.folder.as_deref())
             .then(|| invalid(&format!("the {noun}'s first record is not on this relay")));
     };
     if root.folder.is_some() && change.folder != root.folder {
         return Some(invalid("a change is filed in its file's team"));
     }
-    if requires_prev(change.file.kind)
+    if fences.keeps_in_order(kind, root.folder.as_deref())
         && change
             .fields
             .iter()
             .any(|f| f.prev.is_none() && !is_member_field(&f.name))
     {
         // A named first record was fenced from its start; only a project's
-        // writer can be one that read the relay before the switch.
-        let what_to_do = if change.file.kind == KIND_LL_PROJECT {
-            "; reload the page and save again (an agent: restart it)"
-        } else {
+        // or an issue's writer can be one that read the relay before its
+        // type's switch.
+        let what_to_do = if kind == KIND_NAMED_FILE {
             ""
+        } else {
+            "; reload the page and save again (an agent: restart it)"
         };
-        return Some(invalid(&format!(
-            "a {noun} change names the change it follows in prev{what_to_do}"
-        )));
+        let sentence = format!("{noun} change names the change it follows in prev{what_to_do}");
+        return Some(if fences.codes(kind) {
+            Code::RequiresPrev.refuse(sentence)
+        } else {
+            invalid(&sentence)
+        });
     }
     None
 }
@@ -630,10 +733,16 @@ pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String>
             "a named first record names its team in h, never buzz-channel",
         ));
     }
-    if !content.is_empty() {
-        return Some(invalid(
-            "a named first record's content is empty; its text is the description field",
-        ));
+    // Its text is its first change, never in the record (§6.1, `text-is-a-change`).
+    let sets_text = tags.iter().any(|t| {
+        t.first().is_some_and(|n| n == "set") && t.get(1).is_some_and(|f| f == TEXT_FIELD)
+    });
+    if !content.is_empty() || sets_text {
+        return Some(
+            Code::TextIsAChange.refuse(
+                "a named first record's content is empty; its text is the description field",
+            ),
+        );
     }
     None
 }
@@ -864,6 +973,27 @@ mod tests {
         );
     }
 
+    /// Projects' switch on every team, issues' off: the relay today.
+    fn projects_fenced() -> Fences {
+        FilesFence::All.into()
+    }
+
+    /// Both switches on every team.
+    fn both_fenced() -> Fences {
+        Fences {
+            files: FilesFence::All,
+            issues: FilesFence::All,
+        }
+    }
+
+    /// Projects on every team, issues on the test team `FOLDER` only.
+    fn issues_on_qa() -> Fences {
+        Fences {
+            files: FilesFence::All,
+            issues: FilesFence::parse(FOLDER),
+        }
+    }
+
     #[test]
     fn fence_parses_and_refuses() {
         assert_eq!(FilesFence::parse(""), FilesFence::Off);
@@ -873,20 +1003,21 @@ mod tests {
         assert!(!fence.covers(Some("c")) && !fence.covers(None));
 
         let r = root();
-        assert!(fence_refusal(&one(2, 200, "title", None), Some(&r))
+        let f = projects_fenced();
+        assert!(fence_refusal(&one(2, 200, "title", None), Some(&r), &f)
             .unwrap()
             .contains("prev"));
         assert_eq!(
-            fence_refusal(&one(2, 200, "member:ab", None), Some(&r)),
+            fence_refusal(&one(2, 200, "member:ab", None), Some(&r), &f),
             None
         );
         assert_eq!(
-            fence_refusal(&one(2, 200, "title", Some(id(1))), Some(&r)),
+            fence_refusal(&one(2, 200, "title", Some(id(1))), Some(&r), &f),
             None
         );
         let mut elsewhere = one(2, 200, "title", Some(id(1)));
         elsewhere.folder = Some("other".into());
-        assert!(fence_refusal(&elsewhere, Some(&r))
+        assert!(fence_refusal(&elsewhere, Some(&r), &f)
             .unwrap()
             .contains("its file's team"));
     }
@@ -895,16 +1026,10 @@ mod tests {
     /// without `prev`, type by type (§6.13): an advertised type whose change
     /// with no `prev` were taken would leave an app switched on a relay that
     /// does not keep it in order, and a refused type not advertised would
-    /// refuse every write of an app that never switched for it.
+    /// refuse every write of an app that never switched for it. Each type
+    /// joins at its own switch.
     #[test]
     fn the_switch_advertises_exactly_the_types_it_refuses_without_prev() {
-        let advertised = files_descriptor(&FilesFence::All).unwrap();
-        let advertised: Vec<&str> = advertised["requires_prev"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
         let base = [
             (KIND_LL_PROJECT, "osnova.project"),
             (KIND_LL_ISSUE, "osnova.issue"),
@@ -913,29 +1038,130 @@ mod tests {
         ];
         assert_eq!(base.map(|(_, name)| name), BASE_TYPES);
         let r = root();
-        for (kind, name) in base {
-            let mut change = one(2, 200, "title", None);
-            change.file.kind = kind;
-            let refused = fence_refusal(&change, Some(&r))
-                .is_some_and(|reason| reason.contains("names the change it follows in prev"));
-            assert_eq!(refused, advertised.contains(&name), "{name}");
+        for fences in [projects_fenced(), both_fenced()] {
+            let advertised = files_descriptor(&fences).unwrap();
+            let advertised: Vec<&str> = advertised["requires_prev"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            for (kind, name) in base {
+                let mut change = one(2, 200, "title", None);
+                change.file.kind = kind;
+                let refused = fence_refusal(&change, Some(&r), &fences)
+                    .is_some_and(|reason| reason.contains("names the change it follows in prev"));
+                assert_eq!(refused, advertised.contains(&name), "{name} {fences:?}");
+            }
         }
-        assert_eq!(files_descriptor(&FilesFence::Off), None);
-        assert_eq!(files_descriptor(&FilesFence::parse(FOLDER)), None);
+        assert_eq!(files_descriptor(&Fences::default()), None);
+        assert_eq!(files_descriptor(&FilesFence::parse(FOLDER).into()), None);
+        // Issues switched on chosen teams only are not advertised.
+        assert_eq!(
+            files_descriptor(&issues_on_qa()).unwrap()["requires_prev"],
+            serde_json::json!(["osnova.project"])
+        );
     }
 
-    /// A project change refused for no `prev` says what to do: the writer read
-    /// the relay before the switch (§6.13). Apps match the words before `;`.
+    /// A project or issue change refused for no `prev` says what to do: the
+    /// writer read the relay before the switch (§6.13). Apps that predate the
+    /// code match a project's words before `;` from its start, so a project's
+    /// refusal carries `requires-prev` only from the issues switch; an
+    /// issue's carries it from its own.
     #[test]
-    fn a_project_change_with_no_prev_is_told_to_reload_or_update() {
-        let reason = fence_refusal(&one(2, 200, "title", None), Some(&root())).unwrap();
-        assert!(
-            reason.starts_with("invalid: a project change names the change it follows in prev; "),
-            "{reason}"
+    fn a_change_with_no_prev_is_told_to_reload_or_update() {
+        let mut issue = one(2, 200, "title", None);
+        issue.file.kind = KIND_LL_ISSUE;
+        let project = one(2, 200, "title", None);
+        let uncoded = "invalid: a project change names the change it follows in prev; ";
+        for (change, fences, starts) in [
+            (&project, projects_fenced(), uncoded),
+            (&project, issues_on_qa(), uncoded),
+            (
+                &project,
+                both_fenced(),
+                "invalid: requires-prev: a project change names the change it follows in prev; ",
+            ),
+            (
+                &issue,
+                issues_on_qa(),
+                "invalid: requires-prev: an issue change names the change it follows in prev; ",
+            ),
+        ] {
+            let reason = fence_refusal(change, Some(&root()), &fences).unwrap();
+            assert!(reason.starts_with(starts), "{reason}");
+            assert!(
+                reason.ends_with("; reload the page and save again (an agent: restart it)"),
+                "{reason}"
+            );
+        }
+    }
+
+    /// An issue is kept in order only on a team its own switch covers;
+    /// projects' switch does not reach it.
+    #[test]
+    fn an_issue_is_kept_in_order_by_its_own_switch() {
+        let mut issue = one(2, 200, "title", None);
+        issue.file.kind = KIND_LL_ISSUE;
+        assert_eq!(
+            fence_refusal(&issue, Some(&root()), &projects_fenced()),
+            None
         );
-        assert!(
-            reason.ends_with("; reload the page and save again (an agent: restart it)"),
-            "{reason}"
+        assert_eq!(fence_refusal(&issue, None, &projects_fenced()), None);
+        assert!(fence_refusal(&issue, Some(&root()), &issues_on_qa()).is_some());
+        assert!(fence_refusal(&issue, None, &issues_on_qa())
+            .unwrap()
+            .contains("the issue's first record is not on this relay"));
+        let mut other = root();
+        other.folder = Some("folder-2".into());
+        let mut elsewhere = issue.clone();
+        elsewhere.folder = Some("folder-2".into());
+        assert_eq!(
+            fence_refusal(&elsewhere, Some(&other), &issues_on_qa()),
+            None
+        );
+        // The issues switch alone fences an issue's team.
+        let issues_only = Fences {
+            files: FilesFence::Off,
+            issues: FilesFence::parse(FOLDER),
+        };
+        assert!(issues_only.covers_file(KIND_LL_ISSUE, Some(FOLDER)));
+        assert!(!issues_only.covers_file(KIND_LL_PROJECT, Some(FOLDER)));
+        assert!(!issues_only.covers_file(KIND_LL_ISSUE, Some("folder-2")));
+    }
+
+    /// Text in a new first record is refused for projects and issues together,
+    /// from the issues switch; a `kind:5` naming one is refused by its kind
+    /// alone only once its type is switched on every team.
+    #[test]
+    fn the_issues_switch_starts_text_and_kind5_refusals() {
+        for kind in [KIND_LL_PROJECT, KIND_LL_ISSUE] {
+            assert!(!projects_fenced().refuses_text(kind, Some(FOLDER)));
+            assert!(issues_on_qa().refuses_text(kind, Some(FOLDER)));
+            assert!(!issues_on_qa().refuses_text(kind, Some("folder-2")));
+            assert!(both_fenced().refuses_text(kind, None));
+        }
+        assert!(!both_fenced().refuses_text(KIND_DOCUMENT, None));
+        assert!(projects_fenced().keeps_every_file_in_order(KIND_LL_PROJECT));
+        assert!(!issues_on_qa().keeps_every_file_in_order(KIND_LL_ISSUE));
+        assert!(both_fenced().keeps_every_file_in_order(KIND_LL_ISSUE));
+        assert!(Fences::default().keeps_every_file_in_order(KIND_NAMED_FILE));
+        assert!(text_in_first_record_refusal(KIND_LL_ISSUE)
+            .starts_with("invalid: text-is-a-change: an issue's first record"));
+    }
+
+    /// Agents that predate the code fall back to the `deleted` field on the
+    /// words `deleted by its deleted field` (estiva-agent `ship.ts`): the code
+    /// goes before them and they stay.
+    #[test]
+    fn a_kind5_refusal_keeps_the_words_older_agents_match() {
+        assert_eq!(
+            delete_by_field_refusal(KIND_LL_PROJECT),
+            "invalid: delete-by-field: a project is deleted by its deleted field, not kind 5"
+        );
+        assert_eq!(
+            delete_by_field_refusal(KIND_LL_ISSUE),
+            "invalid: delete-by-field: an issue is deleted by its deleted field, not kind 5"
         );
     }
 
@@ -943,27 +1169,31 @@ mod tests {
     /// but a `member:<P>` names its `prev`, and one to an absent one is refused.
     #[test]
     fn a_named_first_record_is_fenced_from_the_start() {
-        assert!(FilesFence::Off.covers_file(KIND_NAMED_FILE, None));
-        assert!(!FilesFence::Off.covers_file(KIND_LL_ISSUE, Some(FOLDER)));
+        let off = Fences::default();
+        assert!(off.covers_file(KIND_NAMED_FILE, None));
+        assert!(!off.covers_file(KIND_LL_ISSUE, Some(FOLDER)));
         let named = |field: &str, prev: Option<String>| {
             let mut change = one(2, 200, field, prev);
             change.file.kind = KIND_NAMED_FILE;
             change
         };
         let r = root();
-        assert!(fence_refusal(&named("title", None), Some(&r))
+        assert!(fence_refusal(&named("title", None), Some(&r), &off)
             .unwrap()
-            .contains("a file change names the change it follows in prev"));
-        assert_eq!(fence_refusal(&named("member:ab", None), Some(&r)), None);
-        assert_eq!(fence_refusal(&named("title", Some(id(1))), Some(&r)), None);
-        assert!(fence_refusal(&named("title", Some(id(1))), None)
+            .starts_with(
+                "invalid: requires-prev: a file change names the change it follows in prev"
+            ));
+        assert_eq!(
+            fence_refusal(&named("member:ab", None), Some(&r), &off),
+            None
+        );
+        assert_eq!(
+            fence_refusal(&named("title", Some(id(1))), Some(&r), &off),
+            None
+        );
+        assert!(fence_refusal(&named("title", Some(id(1))), None, &off)
             .unwrap()
             .contains("first record is not on this relay"));
-        // An issue is fenced only by the switch, and needs no prev.
-        let mut issue = one(2, 200, "title", None);
-        issue.file.kind = KIND_LL_ISSUE;
-        assert_eq!(fence_refusal(&issue, None), None);
-        assert_eq!(fence_refusal(&issue, Some(&r)), None);
     }
 
     #[test]
@@ -1041,8 +1271,29 @@ mod tests {
                 "",
                 "lowercase UUID",
             ),
-            (tags(ok), "text", "content is empty"),
+            (
+                tags(ok),
+                "text",
+                "text-is-a-change: a named first record's content",
+            ),
+            (
+                tags(&[
+                    &["d", d],
+                    &["k", "acme.invoice"],
+                    &["h", FOLDER],
+                    &["set", "description", "{}"],
+                ]),
+                "",
+                "text-is-a-change: ",
+            ),
         ];
+        let titled: &[&[&str]] = &[
+            &["d", d],
+            &["k", "acme.invoice"],
+            &["h", FOLDER],
+            &["set", "title", "x"],
+        ];
+        assert_eq!(named_file_refusal(&tags(titled), ""), None);
         for (t, content, want) in cases {
             let got = named_file_refusal(&t, content);
             assert!(

@@ -306,15 +306,20 @@ pub struct Config {
     /// Default: `false`. Set via `BUZZ_ALLOW_NIP_OA_AUTH=true`.
     pub allow_nip_oa_auth: bool,
 
-    /// Estiva: the Folders whose files follow SPEC §6.13's switch set before
-    /// the relay advertises `files`: a first record written once, a change
-    /// filed in its file's Folder, a project change naming its `prev`, and no
-    /// `kind:5` on a project. `all` is the switch, advertised as NIP-11
-    /// `files`; chosen Folders are for testing first, and never advertised.
+    /// Estiva: SPEC §6.13's switches, one per type. `files` holds the Folders
+    /// whose files follow the switch set: a first record written once, a
+    /// change filed in its file's Folder, a project change naming its `prev`,
+    /// and no `kind:5` on a project. `issues` holds those where an issue
+    /// change names its `prev`, no `kind:5` names an issue, and a new
+    /// project's or issue's first record carries no text. `all` is a type's
+    /// switch, advertised in NIP-11 `files`; chosen Folders are for testing
+    /// first, and never advertised.
     ///
-    /// Default: off. Set via `BUZZ_FILES_FENCE=off|all|<folder id>,…`.
+    /// Default: off. Set via `BUZZ_FILES_FENCE=off|all|<folder id>,…` and
+    /// `BUZZ_ISSUES_FENCE=off|all|<folder id>,…`.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
-    pub files_fence: buzz_core::fields::FilesFence,
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-new-files-text-is-its-first-change.md
+    pub files_fence: buzz_core::fields::Fences,
 
     /// Estiva: the Folder to mark as the deployment workspace's Company Folder
     /// (SPEC §3.4) when that workspace predates the mark. Read once at
@@ -926,9 +931,13 @@ impl Config {
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
 
-        let files_fence = buzz_core::fields::FilesFence::parse(
-            &std::env::var("BUZZ_FILES_FENCE").unwrap_or_default(),
-        );
+        let fence = |name: &str| {
+            buzz_core::fields::FilesFence::parse(&std::env::var(name).unwrap_or_default())
+        };
+        let files_fence = buzz_core::fields::Fences {
+            files: fence("BUZZ_FILES_FENCE"),
+            issues: fence("BUZZ_ISSUES_FENCE"),
+        };
 
         let company_folder = match std::env::var("BUZZ_COMPANY_FOLDER") {
             Ok(value) if !value.trim().is_empty() => Some(

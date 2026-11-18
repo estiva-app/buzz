@@ -1145,18 +1145,29 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
     let (_, body) = f.request("/query", search("quokka")).await;
     assert_eq!(body["matches"].as_array().map(Vec::len), Some(1), "{body}");
 
+    // A type that is never indexed is refused; issues, indexed but not yet
+    // filled (only projects are marked here), are asked to wait.
     let (status, body) = f
         .request(
             "/query",
-            json!([{"fields": "newest", "kinds": [30851], "search": "zanzib"}]),
+            json!([{"fields": "newest", "kinds": [30852], "search": "zanzib"}]),
         )
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body.to_string()
-            .contains("search: osnova.issue is not indexed"),
-        "{body}"
-    );
+    assert!(body.to_string().contains("is not indexed"), "{body}");
+    for kinds in [json!([30851]), json!([30850, 30851])] {
+        let (status, body) = f
+            .request(
+                "/query",
+                json!([{"fields": "newest", "kinds": kinds, "search": "zanzib"}]),
+            )
+            .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{kinds}: {body}"
+        );
+    }
     let (_, body) = f.request("/query", search("zqxj")).await;
     assert_eq!(
         body,
@@ -1650,21 +1661,25 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
         .replace_parameterized_event_with_status(f.community, &hidden, &hidden_d, None)
         .await
         .unwrap();
-    let hidden_address = format!("30851:{}:{hidden_d}", f.peer.public_key().to_hex());
-    let (_, body) = f
-        .try_publish(&signed(
-            &f.peer,
-            5,
-            vec![t(&["a", &hidden_address])],
-            "",
-            now - 14,
-        ))
-        .await;
-    assert!(
-        refused(&body, "deletion target not found or not deletable by you")
-            && !body.to_string().contains("delete-by-field"),
-        "{body}"
-    );
+    // The deletion reads `030851` and `+30851` as kind 30851: each spelling
+    // is refused too.
+    for spelling in ["30851", "030851", "+30851"] {
+        let hidden_address = format!("{spelling}:{}:{hidden_d}", f.peer.public_key().to_hex());
+        let (_, body) = f
+            .try_publish(&signed(
+                &f.peer,
+                5,
+                vec![t(&["a", &hidden_address])],
+                "",
+                now - 14,
+            ))
+            .await;
+        assert!(
+            refused(&body, "deletion target not found or not deletable by you")
+                && !body.to_string().contains("delete-by-field"),
+            "{spelling}: {body}"
+        );
+    }
     let (live,): (bool,) = sqlx::query_as("SELECT deleted_at IS NULL FROM events WHERE id = $1")
         .bind(hidden.id.as_bytes().as_slice())
         .fetch_one(&f.pool)

@@ -4387,8 +4387,14 @@ async fn kind5_fence_refusal(
             .filter_map(|t| t.get(1))
     };
     let ids: Vec<Vec<u8>> = named("e").filter_map(|id| hex::decode(id).ok()).collect();
+    // Read each `a`'s kind as the deletion itself does (`030851` and
+    // `+30851` delete kind 30851), so no spelling steps past the fence.
     let addresses: Vec<_> = named("a")
-        .filter_map(|a| buzz_core::fields::parse_file_address(a))
+        .filter_map(|a| {
+            let (kind, rest) = a.split_once(':')?;
+            let kind: u32 = kind.parse().ok()?;
+            buzz_core::fields::parse_file_address(&format!("{kind}:{rest}"))
+        })
         .collect();
     if let Some(file) = addresses
         .iter()

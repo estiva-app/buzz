@@ -1268,9 +1268,10 @@ pub struct AppState {
     pub audio_rooms: Arc<AudioRoomManager>,
     /// Set to `true` on SIGTERM — readiness probe returns 503.
     pub shutting_down: Arc<AtomicBool>,
-    /// Estiva: set once the startup backfill has indexed every file of each
-    /// searched type; NIP-11 advertises `file_search` only after (SPEC §6.13).
-    pub file_search_ready: Arc<AtomicBool>,
+    /// Estiva: each searched type, marked once the startup backfill has
+    /// indexed every file of it; NIP-11 `file_search` lists only those, and
+    /// search answers only those (SPEC §6.13).
+    pub file_search_ready: Arc<buzz_core::file_search::Ready>,
     /// Estiva: set once the startup backfill has found each file field's kept
     /// current change equal to a fold of the stored changes; until then lists
     /// and checks fold the changes (ALO-25).
@@ -1572,7 +1573,7 @@ impl AppState {
             git_pack_cache,
             audio_rooms: Arc::new(AudioRoomManager::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
-            file_search_ready: Arc::new(AtomicBool::new(false)),
+            file_search_ready: Arc::default(),
             field_heads_ready: Arc::new(AtomicBool::new(false)),
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),
             dependency_sampler_cancel: CancellationToken::new(),

@@ -6,21 +6,74 @@
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-finds-a-file-by-the-words-of-its-current-fields.md
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/search-looks-in-the-base-and-every-field-an-added-app-marks-as-words.md
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::Value;
 
 use crate::fields::{DELETED_FIELD, TEXT_FIELD};
-use crate::kind::KIND_LL_PROJECT;
+use crate::kind::{KIND_LL_ISSUE, KIND_LL_PROJECT};
 
 /// The SPEC §13.3 block document, the one labelled text format the relay reads.
 pub const BLOCKS_FORMAT: &str = "estiva-blocks-1";
 
 /// The types search finds by their words, each by its first-record kind. A
 /// type is listed in NIP-11 `file_search` once every file of it is indexed.
-pub const INDEXED_TYPES: [(u32, &str); 1] = [(KIND_LL_PROJECT, "osnova.project")];
+pub const INDEXED_TYPES: [(u32, &str); 2] = [
+    (KIND_LL_PROJECT, "osnova.project"),
+    (KIND_LL_ISSUE, "osnova.issue"),
+];
 
 /// The fields a project's words come from (TYPES.md): its title, summary, key
 /// and text. Status, lead and archived are not words.
 pub const WORD_FIELDS: [&str; 4] = ["title", "summary", "key", TEXT_FIELD];
+
+/// The fields an issue's words come from: its title, summary, ref (searched
+/// as its key) and text. Status, assignee and project are not words.
+pub const ISSUE_WORD_FIELDS: [&str; 4] = ["title", "summary", "ref", TEXT_FIELD];
+
+/// The fields a file of `kind`'s words come from, in the order title,
+/// summary, key, text.
+pub fn word_fields(kind: u32) -> [&'static str; 4] {
+    if kind == KIND_LL_ISSUE {
+        ISSUE_WORD_FIELDS
+    } else {
+        WORD_FIELDS
+    }
+}
+
+/// Which indexed types search answers (SPEC §6.13): each once the backfill
+/// has found every file of it indexed, so a type joining the index never
+/// takes search away from one already in it.
+#[derive(Debug, Default)]
+pub struct Ready([AtomicBool; INDEXED_TYPES.len()]);
+
+impl Ready {
+    fn slot(&self, kind: u32) -> Option<&AtomicBool> {
+        let i = INDEXED_TYPES.iter().position(|(k, _)| *k == kind)?;
+        self.0.get(i)
+    }
+
+    /// Mark files of `kind` searchable.
+    pub fn mark(&self, kind: u32) {
+        if let Some(slot) = self.slot(kind) {
+            slot.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether files of `kind` are searchable.
+    pub fn is_ready(&self, kind: u32) -> bool {
+        self.slot(kind).is_some_and(|s| s.load(Ordering::Acquire))
+    }
+
+    /// The searchable types, by NIP-11 name.
+    pub fn types(&self) -> Vec<&'static str> {
+        INDEXED_TYPES
+            .iter()
+            .filter(|(kind, _)| self.is_ready(*kind))
+            .map(|(_, name)| *name)
+            .collect()
+    }
+}
 
 /// Most UTF-8 bytes of a text that are indexed (SPEC §6.13 lets a relay read
 /// only the first 256 KiB). Postgres refuses a tsvector over 1 MiB, which
@@ -47,10 +100,10 @@ pub fn type_of_kind(kind: u32) -> String {
     }
 }
 
-/// Whether a change to `field` can change a file's words or whether it is
-/// found at all.
-pub fn changes_words(field: &str) -> bool {
-    field == DELETED_FIELD || WORD_FIELDS.contains(&field)
+/// Whether a change to `field` of a file of `kind` can change its words or
+/// whether it is found at all.
+pub fn changes_words(kind: u32, field: &str) -> bool {
+    field == DELETED_FIELD || word_fields(kind).contains(&field)
 }
 
 /// A file's current text and the format its writer named.
@@ -366,13 +419,35 @@ mod tests {
     #[test]
     fn only_word_fields_and_deleted_change_the_words() {
         for field in ["title", "summary", "key", "description", "deleted"] {
-            assert!(changes_words(field), "{field}");
+            assert!(changes_words(KIND_LL_PROJECT, field), "{field}");
         }
-        for field in ["status", "lead", "archived", "member:ab"] {
-            assert!(!changes_words(field), "{field}");
+        for field in ["status", "lead", "archived", "member:ab", "ref"] {
+            assert!(!changes_words(KIND_LL_PROJECT, field), "{field}");
+        }
+        for field in ["title", "summary", "ref", "description", "deleted"] {
+            assert!(changes_words(KIND_LL_ISSUE, field), "{field}");
+        }
+        for field in ["status", "assignee", "project", "key", "member:ab"] {
+            assert!(!changes_words(KIND_LL_ISSUE, field), "{field}");
         }
         assert!(is_indexed_kind(KIND_LL_PROJECT));
-        assert!(!is_indexed_kind(crate::kind::KIND_LL_ISSUE));
-        assert_eq!(type_of_kind(crate::kind::KIND_LL_ISSUE), "osnova.issue");
+        assert!(is_indexed_kind(KIND_LL_ISSUE));
+        assert!(!is_indexed_kind(crate::kind::KIND_DOCUMENT));
+        assert_eq!(type_of_kind(KIND_LL_ISSUE), "osnova.issue");
+    }
+
+    /// A type is searchable on its own: issues joining never take projects
+    /// away while they are being indexed.
+    #[test]
+    fn each_type_is_searchable_on_its_own() {
+        let ready = Ready::default();
+        assert!(ready.types().is_empty());
+        ready.mark(KIND_LL_PROJECT);
+        assert_eq!(ready.types(), ["osnova.project"]);
+        assert!(!ready.is_ready(KIND_LL_ISSUE));
+        ready.mark(KIND_LL_ISSUE);
+        ready.mark(crate::kind::KIND_DOCUMENT);
+        assert_eq!(ready.types(), ["osnova.project", "osnova.issue"]);
+        assert!(!ready.is_ready(crate::kind::KIND_DOCUMENT));
     }
 }

@@ -138,7 +138,7 @@ impl Fixture {
                 &change,
                 None,
                 None,
-                &FilesFence::Off,
+                &FilesFence::Off.into(),
                 false,
             )
             .await
@@ -170,6 +170,44 @@ impl Fixture {
     }
 
     async fn search_as(&self, homes: Vec<Uuid>, typed: &str) -> Vec<FileHit> {
+        self.search_kind(30850, homes, typed).await
+    }
+
+    /// An issue in the home: `title`, `content` as its first record's text,
+    /// and `extra` tags (a summary, a ref).
+    async fn issue(&self, d: &str, title: &str, content: &str, extra: &[[&str; 2]]) -> FileAddress {
+        let mut tags = vec![
+            vec!["d".to_owned(), d.to_owned()],
+            vec!["title".to_owned(), title.to_owned()],
+            vec!["h".to_owned(), self.home.to_string()],
+        ];
+        tags.extend(
+            extra
+                .iter()
+                .map(|[n, v]| vec![(*n).to_owned(), (*v).to_owned()]),
+        );
+        let root = self.sign(30851, T0, content, tags);
+        self.db
+            .replace_parameterized_event_with_status(self.community, &root, d, None)
+            .await
+            .expect("store first record");
+        FileAddress {
+            kind: 30851,
+            pubkey: self.qa1.public_key().to_hex(),
+            d: d.to_owned(),
+        }
+    }
+
+    /// The issues a reader of `homes` finds, by id.
+    async fn found_issues(&self, homes: Vec<Uuid>, typed: &str) -> Vec<String> {
+        self.search_kind(30851, homes, typed)
+            .await
+            .into_iter()
+            .map(|h| h.file.d)
+            .collect()
+    }
+
+    async fn search_kind(&self, kind: u32, homes: Vec<Uuid>, typed: &str) -> Vec<FileHit> {
         let Some(words) = WordStartSql::new(typed) else {
             return Vec::new();
         };
@@ -177,7 +215,7 @@ impl Fixture {
             .search_files(
                 self.community,
                 &FileSearchQuery {
-                    kinds: vec![30850],
+                    kinds: vec![kind],
                     homes,
                     authors: None,
                     ids: None,
@@ -404,7 +442,7 @@ async fn the_backfill_indexes_every_project_and_is_idempotent() {
         .unwrap();
     assert!(f.found("novemb").await.is_empty());
 
-    let count = f.db.backfill_file_search(f.community).await.unwrap();
+    let count = f.db.backfill_file_search(f.community, 30850).await.unwrap();
     assert_eq!(
         (
             count.rows_before,
@@ -415,9 +453,58 @@ async fn the_backfill_indexes_every_project_and_is_idempotent() {
         (0, 2, 2, 0)
     );
     assert_eq!(f.found("novemb").await, vec!["b1"]);
-    let again = f.db.backfill_file_search(f.community).await.unwrap();
+    let again = f.db.backfill_file_search(f.community, 30850).await.unwrap();
     assert_eq!(
         (again.rows_before, again.rows_after, again.missing),
         (2, 2, 0)
     );
+}
+
+/// ISS-2: an issue is found by a word of its current title, summary, ref or
+/// text; its first record's content is its text only until its text is first
+/// changed; a reader of another team finds nothing; and the issue backfill
+/// fills issues alone, counting them on their own.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_issue_is_found_by_the_words_of_its_current_fields() {
+    let f = Fixture::new().await;
+    let i = f
+        .issue(
+            "i1",
+            "Sprocket rollout",
+            "the zanzibar plan",
+            &[["summary", "about gizmos"], ["ref", "QZX-7"]],
+        )
+        .await;
+    for typed in ["sprock", "gizmo", "QZX-7", "zanzib"] {
+        assert_eq!(
+            f.found_issues(vec![f.home], typed).await,
+            vec!["i1"],
+            "{typed}"
+        );
+    }
+    assert!(
+        f.found("sprock").await.is_empty(),
+        "a project search finds no issue"
+    );
+    f.text(&i, 1, "the oxford plan").await;
+    assert!(f.found_issues(vec![f.home], "zanzib").await.is_empty());
+    assert_eq!(f.found_issues(vec![f.home], "oxfor").await, vec!["i1"]);
+    f.set(&i, 2, "ref", "QZY-8").await;
+    assert!(f.found_issues(vec![f.home], "QZX-7").await.is_empty());
+    assert_eq!(f.found_issues(vec![f.home], "QZY-8").await, vec!["i1"]);
+    assert!(f
+        .found_issues(vec![Uuid::new_v4()], "sprock")
+        .await
+        .is_empty());
+
+    sqlx::query("DELETE FROM file_search WHERE community_id = $1")
+        .bind(f.community.as_uuid())
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    f.project("p1", "Mike plan", &[]).await;
+    let count = f.db.backfill_file_search(f.community, 30851).await.unwrap();
+    assert_eq!((count.files, count.rows_after, count.missing), (1, 1, 0));
+    assert_eq!(f.found_issues(vec![f.home], "oxfor").await, vec!["i1"]);
 }

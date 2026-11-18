@@ -3,7 +3,7 @@
 use super::fields::ChangeWriteStatus;
 use super::replaceable::ParameterizedReplaceStatus;
 use crate::Db;
-use buzz_core::fields::{self, FilesFence};
+use buzz_core::fields::{self, Fences, FilesFence};
 use buzz_core::CommunityId;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
@@ -62,14 +62,23 @@ impl Fixture {
 
     /// A project's first record by QA-1, placed in the QA Folder.
     async fn project(&self, d: &str) -> Event {
+        self.first_record(30850, d, "buzz-channel").await
+    }
+
+    /// An issue filed in `FOLDER`, by `h` as Ship files one.
+    async fn issue(&self, d: &str) -> Event {
+        self.first_record(30851, d, "h").await
+    }
+
+    async fn first_record(&self, kind: u16, d: &str, team_tag: &str) -> Event {
         let root = Self::sign(
             &self.qa1,
-            30850,
+            kind,
             T0,
             vec![
                 vec!["d".into(), d.into()],
                 vec!["title".into(), "P".into()],
-                vec!["buzz-channel".into(), FOLDER.into()],
+                vec![team_tag.into(), FOLDER.into()],
             ],
         );
         let result = self
@@ -89,7 +98,7 @@ impl Fixture {
         h: &str,
         sets: &[(&str, &str, Option<&Event>)],
     ) -> Event {
-        let a = format!("30850:{}:{d}", root.pubkey.to_hex());
+        let a = format!("{}:{}:{d}", root.kind.as_u16(), root.pubkey.to_hex());
         let mut tags = vec![vec!["a".into(), a], vec!["O".into(), d.into()]];
         if let [(field, value, prev)] = sets {
             tags.push(vec!["field".into(), (*field).into()]);
@@ -111,7 +120,12 @@ impl Fixture {
         Self::sign(key, 1851, at, tags)
     }
 
+    /// Write with projects' switch `fence` and issues' off.
     async fn write(&self, event: &Event, fence: &FilesFence) -> ChangeWriteStatus {
+        self.write_under(event, &fence.clone().into()).await
+    }
+
+    async fn write_under(&self, event: &Event, fence: &Fences) -> ChangeWriteStatus {
         let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
         let change =
             fields::parse_change(&event.id.to_hex(), event.created_at.as_secs() as i64, &tags)
@@ -673,6 +687,46 @@ async fn the_fence_applies_only_to_fenced_folders() {
             .await
             .unwrap();
     assert_eq!(named, vec![(30850, Some(FOLDER.to_owned()))]);
+}
+
+/// Issues have their own switch (SPEC §6.13): projects' fence on every team
+/// does not keep an issue in order, and issues' fence on one team does, there
+/// only, with the `requires-prev` code; a `kind:5` naming one is found.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_issue_is_kept_in_order_by_its_own_switch() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let root = f.issue(&d).await;
+    let projects_only: Fences = FilesFence::All.into();
+    let issues_here = Fences {
+        files: FilesFence::All,
+        issues: FilesFence::parse(FOLDER),
+    };
+    let issues_elsewhere = Fences {
+        files: FilesFence::All,
+        issues: FilesFence::parse("some-other-folder"),
+    };
+    let no_prev = |at| Fixture::change(&f.qa1, &root, &d, at, FOLDER, &[("status", "done", None)]);
+    let refused = f.write_under(&no_prev(T0 + 1), &issues_here).await;
+    assert!(
+        invalid(&refused, "requires-prev: an issue change names"),
+        "{refused:?}"
+    );
+    assert_eq!(
+        f.write_under(&no_prev(T0 + 2), &issues_elsewhere).await,
+        ChangeWriteStatus::Inserted
+    );
+    let after = no_prev(T0 + 3);
+    assert_eq!(
+        f.write_under(&after, &projects_only).await,
+        ChangeWriteStatus::Inserted
+    );
+    let named =
+        f.db.ordered_file_folders_named(f.community, &[after.id.as_bytes().to_vec()], &[])
+            .await
+            .unwrap();
+    assert_eq!(named, vec![(30851, Some(FOLDER.to_owned()))]);
 }
 
 #[tokio::test]

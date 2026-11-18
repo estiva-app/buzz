@@ -418,12 +418,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         admin_api.as_deref(),
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
-    if state
-        .file_search_ready
-        .load(std::sync::atomic::Ordering::Acquire)
-    {
-        info.file_search = Some(crate::api::bridge::file_search_descriptor());
-    }
+    info.file_search = crate::api::bridge::file_search_descriptor(&state.file_search_ready);
     info.files = buzz_core::fields::files_descriptor(&state.config.files_fence);
     if let Ok(tenant) = crate::tenant::bind_community(&state.db, raw_host).await {
         if state.config.buzz_v1_enabled {
@@ -579,7 +574,6 @@ mod tests {
     /// every file (SPEC §6.13); before, an app searches by title.
     #[tokio::test]
     async fn file_search_is_advertised_only_after_the_backfill() {
-        use std::sync::atomic::Ordering;
         let state =
             crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
         let doc = |state| async move {
@@ -594,10 +588,17 @@ mod tests {
             serde_json::json!({"newest": true, "text": true, "times": true})
         );
         assert!(doc(&state).await.get("files").is_none());
-        state.file_search_ready.store(true, Ordering::Release);
+        state
+            .file_search_ready
+            .mark(buzz_core::kind::KIND_LL_PROJECT);
         assert_eq!(
             doc(&state).await["file_search"],
             serde_json::json!({"types": ["osnova.project"], "max_page_size": 20})
+        );
+        state.file_search_ready.mark(buzz_core::kind::KIND_LL_ISSUE);
+        assert_eq!(
+            doc(&state).await["file_search"],
+            serde_json::json!({"types": ["osnova.project", "osnova.issue"], "max_page_size": 20})
         );
     }
 
@@ -690,14 +691,23 @@ mod tests {
     /// a `prev` the relay does not check while it reads every change anyway.
     #[tokio::test]
     async fn files_is_advertised_only_when_every_folder_is_fenced() {
-        use buzz_core::fields::FilesFence;
+        use buzz_core::fields::{Fences, FilesFence};
         let base =
             crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
+        let qa = || FilesFence::parse("a78e60b1-0000-4000-8000-000000000000");
         let mut docs = Vec::new();
         for fence in [
-            FilesFence::Off,
-            FilesFence::parse("a78e60b1-0000-4000-8000-000000000000"),
-            FilesFence::All,
+            Fences::default(),
+            qa().into(),
+            FilesFence::All.into(),
+            Fences {
+                files: FilesFence::All,
+                issues: qa(),
+            },
+            Fences {
+                files: FilesFence::All,
+                issues: FilesFence::All,
+            },
         ] {
             let mut state = (*base).clone();
             let mut config = (*state.config).clone();
@@ -714,6 +724,12 @@ mod tests {
             serde_json::json!({"requires_prev": ["osnova.project"]})
         );
         assert_eq!(docs[2]["file_list"], docs[0]["file_list"]);
+        // Issues on a test team only: projects alone are advertised.
+        assert_eq!(docs[3]["files"], docs[2]["files"]);
+        assert_eq!(
+            docs[4]["files"],
+            serde_json::json!({"requires_prev": ["osnova.project", "osnova.issue"]})
+        );
     }
 
     #[test]

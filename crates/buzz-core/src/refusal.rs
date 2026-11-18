@@ -38,6 +38,14 @@ pub enum Code {
     /// A `member:<P>` or `follow:<P>` change does not carry `["p", P]`, with
     /// `P` a lowercase hex key.
     PersonNotNamed,
+    /// A change with no `prev` to a file of a type kept in order (§6.13).
+    RequiresPrev,
+    /// A new first record carries its text, once the relay refuses that
+    /// (§6.13, "Each type has its own switch"); or a `30852` with any (§6.1).
+    TextIsAChange,
+    /// A `kind:5` names a file of a type kept in order, or one of its
+    /// changes; the file's `deleted` field deletes it (§6.5).
+    DeleteByField,
 }
 
 impl Code {
@@ -55,6 +63,9 @@ impl Code {
             Self::NotInCompany => "not-in-company",
             Self::ServiceKey => "service-key",
             Self::PersonNotNamed => "person-not-named",
+            Self::RequiresPrev => "requires-prev",
+            Self::TextIsAChange => "text-is-a-change",
+            Self::DeleteByField => "delete-by-field",
         }
     }
 
@@ -87,6 +98,9 @@ impl Code {
             Self::NotInCompany,
             Self::ServiceKey,
             Self::PersonNotNamed,
+            Self::RequiresPrev,
+            Self::TextIsAChange,
+            Self::DeleteByField,
         ]
         .into_iter()
         .find(|code| {

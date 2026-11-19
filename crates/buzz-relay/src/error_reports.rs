@@ -497,40 +497,79 @@ fn spawn_sender(dsn: Dsn) -> Option<SyncSender<Job>> {
     Some(queue)
 }
 
+/// The sender's own runtime and HTTP client, on a thread that has no Tokio
+/// runtime of its own. Everything the client does — building it, sending,
+/// reading and dropping the answer, which hands the connection back to its
+/// pool and may start a task — happens inside that runtime. On 2026-11-19 an
+/// answer dropped outside it panicked the sender ("there is no reactor
+/// running") and no report ever left.
+struct Sender {
+    runtime: tokio::runtime::Runtime,
+    client: reqwest::Client,
+    url: String,
+    auth: String,
+}
+
+impl Sender {
+    fn start(url: String, auth: String) -> Option<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let client = {
+            let _inside = runtime.enter();
+            reqwest::Client::builder()
+                .timeout(SEND_TIMEOUT)
+                .build()
+                .ok()?
+        };
+        Some(Self {
+            runtime,
+            client,
+            url,
+            auth,
+        })
+    }
+
+    /// The answer's status, or `None` when nothing came back.
+    fn send(&self, body: String) -> Option<u16> {
+        let _inside = self.runtime.enter();
+        self.runtime.block_on(async {
+            let response = self
+                .client
+                .post(&self.url)
+                .header("content-type", "application/x-sentry-envelope")
+                .header("x-sentry-auth", &self.auth)
+                .body(body)
+                .send()
+                .await
+                .ok()?;
+            let status = response.status().as_u16();
+            // Read to the end, so the connection goes back to the pool here.
+            let _ = response.bytes().await;
+            Some(status)
+        })
+    }
+}
+
 fn send_all(dsn: Dsn, jobs: Receiver<Job>) {
     ON_SENDER.with(|on| on.set(true));
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let client = reqwest::Client::builder().timeout(SEND_TIMEOUT).build();
-    let (Ok(runtime), Ok(client)) = (runtime, client) else {
-        tracing::warn!("error reports are off: their sender could not start");
-        return;
-    };
     let auth = format!(
         "Sentry sentry_version=7, sentry_key={}, sentry_client=buzz-relay/1",
         dsn.public_key
     );
+    let Some(sender) = Sender::start(dsn.envelope_url.clone(), auth) else {
+        tracing::warn!("error reports are off: their sender could not start");
+        return;
+    };
+    let _inside = sender.runtime.enter();
     while let Ok(job) = jobs.recv() {
         let header = json!({ "event_id": job.event_id, "dsn": dsn.dsn });
         let body = format!("{header}\n{}\n{}", json!({ "type": "event" }), job.event);
-        let result = runtime.block_on(
-            client
-                .post(&dsn.envelope_url)
-                .header("content-type", "application/x-sentry-envelope")
-                .header("x-sentry-auth", &auth)
-                .body(body)
-                .send(),
-        );
-        match result {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => {
-                tracing::warn!(
-                    status = response.status().as_u16(),
-                    "sentry refused a relay report"
-                );
-            }
-            Err(_) => tracing::warn!("relay report not sent"),
+        match sender.send(body) {
+            Some(status) if (200..300).contains(&status) => {}
+            Some(status) => tracing::warn!(status, "sentry refused a relay report"),
+            None => tracing::warn!("relay report not sent"),
         }
         if let Some(sent) = job.sent {
             let _ = sent.try_send(());
@@ -704,6 +743,59 @@ mod tests {
                 "code.filepath,code.lineno"
             ])
         );
+    }
+
+    /// A local server that answers every request 200 and counts them.
+    fn local_server() -> (String, Arc<Mutex<usize>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://{}/api/1/envelope/",
+            listener.local_addr().expect("addr")
+        );
+        let seen = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = stream.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if let Ok(mut c) = counted.lock() {
+                            *c += 1;
+                        }
+                        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}");
+                    }
+                });
+            }
+        });
+        (url, seen)
+    }
+
+    /// The sender's thread has no Tokio runtime, like a plain test thread:
+    /// three reports in a row, over one pooled connection, must all leave.
+    #[test]
+    fn the_sender_sends_report_after_report_from_a_thread_without_a_runtime() {
+        let (url, seen) = local_server();
+        let sent = std::thread::spawn(move || {
+            let sender = Sender::start(url, "Sentry sentry_key=k".to_string())?;
+            Some(
+                (0..3)
+                    .map(|_| sender.send("{}".to_string()))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .join();
+        assert_eq!(
+            sent.ok().flatten(),
+            Some(vec![Some(200), Some(200), Some(200)]),
+            "the sender thread must not panic, and every report must get an answer"
+        );
+        assert!(seen.lock().map(|c| *c).unwrap_or(0) >= 3);
     }
 
     fn flood_once() {

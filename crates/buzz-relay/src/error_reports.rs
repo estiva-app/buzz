@@ -97,12 +97,25 @@ pub struct Report {
 }
 
 impl Report {
-    /// The ceiling's key and Sentry's grouping: one place in the code.
+    /// The ceiling's key: one place in the code.
     fn place(&self) -> String {
         match self.line {
             Some(line) => format!("{}:{}:{line}", self.how.as_str(), self.file),
             None => format!("{}:{}", self.how.as_str(), self.kind),
         }
+    }
+
+    /// Sentry's grouping: the place without its line, so an edit above it or
+    /// an upstream catch-up that moves the line is not a new error after a
+    /// deploy. Two lines in one file stay apart by their field names or value.
+    fn group(&self) -> Vec<String> {
+        vec![
+            self.how.as_str().to_string(),
+            self.kind.clone(),
+            self.file.clone(),
+            self.value.clone(),
+            self.fields.join(","),
+        ]
     }
 
     /// The Sentry event, the same shape as Estiva ID's server sends.
@@ -128,7 +141,7 @@ impl Report {
         }
         json!({
             "event_id": event_id,
-            "fingerprint": [self.place()],
+            "fingerprint": self.group(),
             "timestamp": timestamp,
             "platform": "native",
             "level": if self.how == How::ErrorLog { "error" } else { "fatal" },
@@ -149,11 +162,11 @@ impl Report {
 /// the line is an answer given on purpose (a 503 while starting or busy).
 pub fn log_report(event: &Event<'_>) -> Option<Report> {
     let meta = event.metadata();
-    let mut status = StatusOnly(None);
+    let mut allowed = Allowed::default();
+    event.record(&mut allowed);
     let mut value = "an error was logged".to_string();
     if meta.target().starts_with("tower_http::") {
-        event.record(&mut status);
-        match status.0 {
+        match allowed.status {
             Some(503) => return None,
             Some(code) => value = format!("HTTP {code}"),
             None => value = "an HTTP request failed".to_string(),
@@ -167,15 +180,23 @@ pub fn log_report(event: &Event<'_>) -> Option<Report> {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
         })
         .unwrap_or("<other>");
+    // A helper that logs for its caller (`api::internal_error`) names the
+    // caller's place in `code.filepath` / `code.lineno`, from `#[track_caller]`.
+    let (file, line) = match (allowed.caller_file, allowed.caller_line) {
+        (Some(file), Some(line)) => (clean_path(&file), Some(line)),
+        _ => (
+            meta.file()
+                .map(clean_path)
+                .unwrap_or_else(|| "<other>".to_string()),
+            meta.line(),
+        ),
+    };
     Some(Report {
         how: How::ErrorLog,
         kind: kind.to_string(),
         value,
-        file: meta
-            .file()
-            .map(clean_path)
-            .unwrap_or_else(|| "<other>".to_string()),
-        line: meta.line(),
+        file,
+        line,
         column: None,
         fields: meta
             .fields()
@@ -254,16 +275,43 @@ pub fn clean_path(path: &str) -> String {
     }
 }
 
-/// Reads only tower-http's `classification` field, and only its status code.
-struct StatusOnly(Option<u16>);
+/// Reads only the fields on the list: tower-http's `classification`, and only
+/// its status code; `code.filepath` and `code.lineno`, a place in our code
+/// (its path is cleaned like a callsite's). Every other value is never read.
+#[derive(Default)]
+struct Allowed {
+    status: Option<u16>,
+    caller_file: Option<String>,
+    caller_line: Option<u32>,
+}
 
-impl Visit for StatusOnly {
+impl Visit for Allowed {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "code.filepath" && value.len() <= MAX_PATH * 2 {
+            self.caller_file = Some(value.to_string());
+        } else {
+            self.record_debug(field, &value);
+        }
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "code.lineno" {
+            self.caller_line = u32::try_from(value).ok();
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "code.lineno" {
+            self.caller_line = u32::try_from(value).ok();
+        }
+    }
+
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if field.name() != "classification" {
             return;
         }
         let text = format!("{value:?}");
-        self.0 = text
+        self.status = text
             .split("Status code: ")
             .nth(1)
             .and_then(|rest| rest.get(..3))
@@ -451,13 +499,12 @@ fn spawn_sender(dsn: Dsn) -> Option<SyncSender<Job>> {
 
 fn send_all(dsn: Dsn, jobs: Receiver<Job>) {
     ON_SENDER.with(|on| on.set(true));
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()
-    else {
-        return;
-    };
-    let Ok(client) = reqwest::Client::builder().timeout(SEND_TIMEOUT).build() else {
+        .build();
+    let client = reqwest::Client::builder().timeout(SEND_TIMEOUT).build();
+    let (Ok(runtime), Ok(client)) = (runtime, client) else {
+        tracing::warn!("error reports are off: their sender could not start");
         return;
     };
     let auth = format!(
@@ -634,6 +681,31 @@ mod tests {
         assert!(sent[0].get("user").is_none() && sent[0].get("request").is_none());
     }
 
+    #[test]
+    fn an_internal_error_names_the_handler_that_failed_and_groups_without_its_line() {
+        let sent = collect(|| {
+            let _ = crate::api::internal_error("member list: planted-content");
+        });
+        assert_eq!(sent.len(), 1);
+        let frame = &sent[0]["exception"]["values"][0]["stacktrace"]["frames"][0];
+        assert_eq!(
+            frame["filename"], "crates/buzz-relay/src/error_reports.rs",
+            "the caller's place, not api/mod.rs"
+        );
+        assert!(frame["lineno"].as_u64().is_some());
+        assert!(!sent[0].to_string().contains("planted"));
+        assert_eq!(
+            sent[0]["fingerprint"],
+            json!([
+                "error-log",
+                "buzz_relay::api",
+                "crates/buzz-relay/src/error_reports.rs",
+                "an error was logged",
+                "code.filepath,code.lineno"
+            ])
+        );
+    }
+
     fn flood_once() {
         tracing::error!(n = 1, "the same error");
     }
@@ -756,6 +828,7 @@ mod tests {
             event["exception"]["values"][0]["value"],
             "the relay stopped with an error"
         );
-        assert_eq!(event["fingerprint"][0], "exit-error:exit");
+        assert_eq!(event["fingerprint"][0], "exit-error");
+        assert_eq!(event["fingerprint"][1], "exit");
     }
 }

@@ -39,8 +39,16 @@ pub(crate) fn no_community() -> axum::response::Response {
     .into_response()
 }
 
+#[track_caller]
 pub(crate) fn internal_error(msg: &str) -> (StatusCode, Json<serde_json::Value>) {
-    tracing::error!("Internal error: {msg}");
+    // Estiva (PROD-7): the caller's place, so an error report names the
+    // handler that failed rather than this helper.
+    let at = std::panic::Location::caller();
+    tracing::error!(
+        code.filepath = at.file(),
+        code.lineno = at.line(),
+        "Internal error: {msg}"
+    );
     api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
 

@@ -34,6 +34,8 @@ pub mod conformance;
 pub mod connection;
 /// Relay error types.
 pub mod error;
+/// Reports the relay's own faults to Sentry, from a fixed list of fields.
+pub mod error_reports;
 
 /// Estiva: the startup backfill of each file field's kept current change.
 pub mod field_heads_backfill;

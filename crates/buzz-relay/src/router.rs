@@ -421,6 +421,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Mesh demo echo probe — testbed-only; 404 unless BUZZ_MESH=on and
         // BUZZ_MESH_DEMO_ECHO=on (see api::mesh_demo).
         .route("/_mesh/demo/echo", post(api::mesh_demo::demo_echo))
+        // Estiva: a fault made on purpose for the error-report check; 404
+        // unless BUZZ_ERROR_TEST_PUBKEYS lists who may (api::error_on_purpose).
+        .route(
+            api::error_on_purpose::PATH,
+            post(api::error_on_purpose::error_on_purpose),
+        )
         // Huddle audio WebSocket route
         .route(
             "/huddle/{channel_id}/audio",

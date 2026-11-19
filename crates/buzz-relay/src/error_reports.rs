@@ -760,10 +760,27 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut stream = stream;
                     let mut buf = [0u8; 4096];
+                    let mut pending = Vec::new();
                     while let Ok(n) = stream.read(&mut buf) {
                         if n == 0 {
                             break;
                         }
+                        pending.extend_from_slice(&buf[..n]);
+                        // One answer per whole request: headers, then
+                        // content-length bytes of body.
+                        let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&pending[..end]).to_ascii_lowercase();
+                        let body_len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if pending.len() < end + 4 + body_len {
+                            continue;
+                        }
+                        pending.drain(..end + 4 + body_len);
                         if let Ok(mut c) = counted.lock() {
                             *c += 1;
                         }
@@ -794,7 +811,7 @@ mod tests {
             Some(vec![Some(200), Some(200), Some(200)]),
             "the sender thread must not panic, and every report must get an answer"
         );
-        assert!(seen.lock().map(|c| *c).unwrap_or(0) >= 3);
+        assert_eq!(seen.lock().map(|c| *c).unwrap_or(0), 3);
     }
 
     fn flood_once() {

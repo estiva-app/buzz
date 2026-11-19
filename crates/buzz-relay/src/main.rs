@@ -375,7 +375,11 @@ fn main() -> anyhow::Result<()> {
             .build()
     })
     .map_err(|error| anyhow::anyhow!("failed to build Tokio runtime: {error}"))?;
-    runtime.block_on(run_relay_main(boot))
+    let result = runtime.block_on(run_relay_main(boot));
+    if result.is_err() {
+        buzz_relay::error_reports::report_exit();
+    }
+    result
 }
 
 async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
@@ -437,6 +441,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             ))
         }))
         .with(trace_context_lookup_layer)
+        // Estiva: error lines and panics go to Sentry, built from a fixed list.
+        .with(buzz_relay::error_reports::init().map(|reporter| {
+            buzz_relay::error_reports::ReportLayer::new(reporter)
+                .with_filter(tracing_subscriber::filter::LevelFilter::ERROR)
+        }))
         .init();
 
     // Log any exporter-build failure now that the subscriber is installed.

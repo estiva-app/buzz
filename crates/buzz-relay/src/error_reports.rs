@@ -562,7 +562,6 @@ fn send_all(dsn: Dsn, jobs: Receiver<Job>) {
         tracing::warn!("error reports are off: their sender could not start");
         return;
     };
-    let _inside = sender.runtime.enter();
     while let Ok(job) = jobs.recv() {
         let header = json!({ "event_id": job.event_id, "dsn": dsn.dsn });
         let body = format!("{header}\n{}\n{}", json!({ "type": "event" }), job.event);

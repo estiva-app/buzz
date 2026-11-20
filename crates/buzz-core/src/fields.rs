@@ -22,13 +22,15 @@ pub const FILE_KINDS: [u32; 5] = [
     KIND_NAMED_FILE,
 ];
 
-/// The base types the relay can keep in order, each behind its own switch, by
-/// NIP-11 name (§6.13, "Each type has its own switch"): what
+/// The base types the relay can keep in order, each behind a switch, by
+/// NIP-11 name (§6.13, "Before the close"): what
 /// `files.requires_prev` advertises once a type's switch is `all`, and what
 /// [`fence_refusal`] enforces, from this one list so the two never disagree.
-pub const IN_ORDER_TYPES: [(u32, &str); 2] = [
+pub const IN_ORDER_TYPES: [(u32, &str); 4] = [
     (KIND_LL_PROJECT, "osnova.project"),
     (KIND_LL_ISSUE, "osnova.issue"),
+    (KIND_DOCUMENT, "osnova.document"),
+    (KIND_FILE, "osnova.topic"),
 ];
 
 /// What NIP-11 `files` says (§6.13): the types kept in order on every team.
@@ -553,14 +555,18 @@ impl FilesFence {
 /// (`BUZZ_FILES_FENCE`) is projects' switch, and fences every file's team (a
 /// change filed in its file's team, a first record written once); `issues`
 /// (`BUZZ_ISSUES_FENCE`) is issues' own, and starts the refusal of text in a
-/// new project's or issue's first record. A named first record is fenced
-/// whatever either says (§6.1).
+/// new project's or issue's first record; `pages` (`BUZZ_PAGES_FENCE`) is
+/// documents' and topics', one switch since the two switch together (§6.13,
+/// "Before the close"). A named first record is fenced whatever they say
+/// (§6.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Fences {
     /// `BUZZ_FILES_FENCE`.
     pub files: FilesFence,
     /// `BUZZ_ISSUES_FENCE`.
     pub issues: FilesFence,
+    /// `BUZZ_PAGES_FENCE`: documents and topics.
+    pub pages: FilesFence,
 }
 
 impl From<FilesFence> for Fences {
@@ -568,6 +574,7 @@ impl From<FilesFence> for Fences {
         Self {
             files,
             issues: FilesFence::Off,
+            pages: FilesFence::Off,
         }
     }
 }
@@ -578,13 +585,14 @@ impl Fences {
         match kind {
             KIND_LL_PROJECT => Some(&self.files),
             KIND_LL_ISSUE => Some(&self.issues),
+            KIND_DOCUMENT | KIND_FILE => Some(&self.pages),
             _ => None,
         }
     }
 
     /// Whether any switch is on for any team.
     pub fn is_on(&self) -> bool {
-        self.files.is_on() || self.issues.is_on()
+        self.files.is_on() || self.issues.is_on() || self.pages.is_on()
     }
 
     /// Whether the team rules fence a file of `kind` filed in `folder`.
@@ -610,7 +618,19 @@ impl Fences {
     /// the issues switch, together. A named first record is checked in
     /// [`named_file_refusal`].
     pub fn refuses_text(&self, kind: u32, folder: Option<&str>) -> bool {
-        matches!(kind, KIND_LL_PROJECT | KIND_LL_ISSUE) && self.issues.covers(folder)
+        match kind {
+            KIND_LL_PROJECT | KIND_LL_ISSUE => self.issues.covers(folder),
+            KIND_DOCUMENT | KIND_FILE => self.pages.covers(folder),
+            _ => false,
+        }
+    }
+
+    /// Whether a file of `kind` filed in `folder` can no longer be removed
+    /// for good (§9.2 R6, R7): no removal names its first record or a
+    /// field's current change, and neither carries a NIP-40 `expiration`.
+    /// The promise starts at each type's switch.
+    pub fn keeps_for_good(&self, kind: u32, folder: Option<&str>) -> bool {
+        FILE_KINDS.contains(&kind) && self.keeps_in_order(kind, folder)
     }
 
     /// Whether a refusal on `kind` carries its code. A project's waits for
@@ -627,6 +647,8 @@ pub fn file_noun(kind: u32) -> &'static str {
     match kind {
         KIND_LL_PROJECT => "a project",
         KIND_LL_ISSUE => "an issue",
+        KIND_DOCUMENT => "a document",
+        KIND_FILE => "a topic",
         _ => "a file",
     }
 }
@@ -637,6 +659,16 @@ pub fn file_noun(kind: u32) -> &'static str {
 pub fn delete_by_field_refusal(kind: u32) -> String {
     Code::DeleteByField.refuse(format!(
         "{} is deleted by its deleted field, not kind 5",
+        file_noun(kind)
+    ))
+}
+
+/// The refusal of a file's first record or change that carries a NIP-40
+/// `expiration` tag (§9.2 R7): it would remove the file, or a field's line,
+/// for good.
+pub fn expiration_refusal(kind: u32) -> String {
+    invalid(&format!(
+        "{} is kept for good: its first record and its changes carry no expiration",
         file_noun(kind)
     ))
 }
@@ -983,6 +1015,7 @@ mod tests {
         Fences {
             files: FilesFence::All,
             issues: FilesFence::All,
+            pages: FilesFence::Off,
         }
     }
 
@@ -991,6 +1024,7 @@ mod tests {
         Fences {
             files: FilesFence::All,
             issues: FilesFence::parse(FOLDER),
+            pages: FilesFence::Off,
         }
     }
 
@@ -1124,6 +1158,7 @@ mod tests {
         let issues_only = Fences {
             files: FilesFence::Off,
             issues: FilesFence::parse(FOLDER),
+            pages: FilesFence::Off,
         };
         assert!(issues_only.covers_file(KIND_LL_ISSUE, Some(FOLDER)));
         assert!(!issues_only.covers_file(KIND_LL_PROJECT, Some(FOLDER)));

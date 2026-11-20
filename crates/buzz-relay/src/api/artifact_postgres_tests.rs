@@ -1183,6 +1183,8 @@ fn tag_of(parts: &[&str]) -> Vec<String> {
 fn signed(key: &Keys, kind: u16, tags: Vec<Vec<String>>, content: &str, at: u64) -> Event {
     EventBuilder::new(Kind::Custom(kind), content)
         .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+        // A person joins and sets their own level: the `p` names the signer.
+        .allow_self_tagging()
         .custom_created_at(nostr::Timestamp::from(at))
         .sign_with_keys(key)
         .unwrap()
@@ -1578,6 +1580,7 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
     let fences = Fences {
         files: FilesFence::All,
         issues: FilesFence::parse(&format!("{},{}", f.home, f.private)),
+        pages: FilesFence::Off,
     };
     let f = f.under(fences);
     let now = nostr::Timestamp::now().as_secs();
@@ -1691,6 +1694,7 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
     let everywhere = Fixture::new().await.under(Fences {
         files: FilesFence::All,
         issues: FilesFence::All,
+        pages: FilesFence::Off,
     });
     let nowhere = format!(
         "30851:{}:{}",
@@ -2081,4 +2085,533 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// 2af0fed3, SPEC §9.2 R2–R7: with the pages switch on the fixture's teams, a
+/// document and a topic are kept in order as an issue is (a change with no
+/// `prev` refused naming the type, a stale one a conflict, joining and a
+/// person's level excepted), a `kind:5` naming one is refused
+/// `delete-by-field`, a new one carrying text `text-is-a-change`, one carrying
+/// a NIP-40 `expiration` refused, and an owner's `kind:9005` naming its first
+/// record or a field's current change refused, while a replaced change and a
+/// message are still removed. Control: with the switch off all of it lands.
+/// Mutations: drop the `KIND_DOCUMENT | KIND_FILE` arm of `Fences::of_type` →
+/// RED (the no-`prev` change lands); drop `file_removal_refusal` from the
+/// `9005` validator and from `handle_delete_event_side_effect` → RED (the
+/// first record is removed); drop the `expires` check → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
+    use buzz_core::fields::{Fences, FilesFence};
+    let now = nostr::Timestamp::now().as_secs();
+    let t = tag_of;
+    let refused =
+        |body: &Value, starts: &str| body["accepted"] != true && body.to_string().contains(starts);
+    let first = |key: &Keys, kind: u16, team: &str, extra: Vec<Vec<String>>, content: &str| {
+        let d = Uuid::new_v4().to_string();
+        let mut tags = vec![t(&["d", &d]), t(&["title", "T"]), t(&["h", team])];
+        tags.extend(extra);
+        let root = signed(key, kind, tags, content, now - 60);
+        let address = format!("{kind}:{}:{d}", key.public_key().to_hex());
+        (d, address, root)
+    };
+    let change = |key: &Keys,
+                  (d, address, team): (&str, &str, &str),
+                  (field, value): (&str, &str),
+                  prev: Option<&Event>,
+                  extra: Vec<Vec<String>>,
+                  at: u64| {
+        let mut tags = vec![
+            t(&["a", address]),
+            t(&["O", d]),
+            t(&["h", team]),
+            t(&["field", field]),
+            t(&["value", value]),
+        ];
+        if let Some(prev) = prev {
+            tags.push(t(&["prev", &prev.id.to_hex()]));
+        }
+        tags.extend(extra);
+        signed(key, 1851, tags, "", at)
+    };
+    let removal = |key: &Keys, team: &str, target: &Event, at: u64| {
+        signed(
+            key,
+            9005,
+            vec![t(&["h", team]), t(&["e", &target.id.to_hex()])],
+            "",
+            at,
+        )
+    };
+    let live = |pool: sqlx::PgPool, event: Event| async move {
+        let (live,): (bool,) =
+            sqlx::query_as("SELECT deleted_at IS NULL FROM events WHERE id = $1")
+                .bind(event.id.as_bytes().as_slice())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        live
+    };
+    let expiry = || t(&["expiration", &(now + 3600).to_string()]);
+
+    let f = Fixture::new().await;
+    let fences = Fences {
+        files: FilesFence::All,
+        issues: FilesFence::All,
+        pages: FilesFence::parse(&f.home.to_string()),
+    };
+    let f = f.under(fences);
+    let h = f.home.to_string();
+    let me = f.owner.public_key().to_hex();
+
+    for (kind, noun) in [(30842u16, "a document"), (30840u16, "a topic")] {
+        // Text in a new first record, and an expiry date on one.
+        let (_, _, with_text) = first(&f.owner, kind, &h, vec![], "first text");
+        let (_, body) = f.try_publish(&with_text).await;
+        assert!(
+            refused(&body, "invalid: text-is-a-change: "),
+            "{noun}: {body}"
+        );
+        let (_, _, expiring) = first(&f.owner, kind, &h, vec![expiry()], "");
+        let (_, body) = f.try_publish(&expiring).await;
+        assert!(
+            refused(&body, &format!("invalid: {noun} is kept for good")),
+            "{noun}: {body}"
+        );
+
+        // In order: no prev refused by name, a stale prev a conflict.
+        let (d, address, root) = first(&f.owner, kind, &h, vec![], "");
+        f.publish(&root).await;
+        let file = (d.as_str(), address.as_str(), h.as_str());
+        let (_, body) = f
+            .try_publish(&change(
+                &f.owner,
+                file,
+                ("title", "b"),
+                None,
+                vec![],
+                now - 50,
+            ))
+            .await;
+        assert!(
+            refused(
+                &body,
+                &format!("invalid: requires-prev: {noun} change names the change it follows in prev; reload")
+            ),
+            "{noun}: {body}"
+        );
+        let renamed = change(
+            &f.owner,
+            file,
+            ("title", "b"),
+            Some(&root),
+            vec![],
+            now - 49,
+        );
+        f.publish(&renamed).await;
+        let (_, body) = f
+            .try_publish(&change(
+                &f.owner,
+                file,
+                ("title", "c"),
+                Some(&root),
+                vec![],
+                now - 48,
+            ))
+            .await;
+        assert!(refused(&body, "conflict: title"), "{noun}: {body}");
+        let again = change(
+            &f.owner,
+            file,
+            ("title", "c"),
+            Some(&renamed),
+            vec![],
+            now - 47,
+        );
+        f.publish(&again).await;
+        let (_, body) = f
+            .try_publish(&change(
+                &f.owner,
+                file,
+                ("title", "d"),
+                Some(&again),
+                vec![expiry()],
+                now - 46,
+            ))
+            .await;
+        assert!(
+            refused(&body, &format!("invalid: {noun} is kept for good")),
+            "{noun}: {body}"
+        );
+
+        // Joining and a person's level name no prev and land.
+        let person = vec![t(&["p", &me])];
+        f.publish(&change(
+            &f.owner,
+            file,
+            (&format!("member:{me}"), "true"),
+            None,
+            person.clone(),
+            now - 45,
+        ))
+        .await;
+        f.publish(&change(
+            &f.owner,
+            file,
+            (&format!("follow:{me}"), "all"),
+            None,
+            person,
+            now - 44,
+        ))
+        .await;
+
+        // kind:5 by its address and by its first record.
+        for named in [t(&["a", &address]), t(&["e", &root.id.to_hex()])] {
+            let (_, body) = f
+                .try_publish(&signed(&f.owner, 5, vec![named], "", now - 43))
+                .await;
+            assert!(
+                refused(
+                    &body,
+                    &format!("invalid: delete-by-field: {noun} is deleted by its deleted field, not kind 5")
+                ),
+                "{noun}: {body}"
+            );
+        }
+
+        // An owner's removal: the first record and the current title stay,
+        // the replaced title goes.
+        let (_, body) = f.try_publish(&removal(&f.owner, &h, &root, now - 42)).await;
+        assert!(
+            refused(&body, &format!("{noun} is never removed for good")),
+            "{noun}: {body}"
+        );
+        let (_, body) = f
+            .try_publish(&removal(&f.owner, &h, &again, now - 41))
+            .await;
+        assert!(
+            refused(
+                &body,
+                &format!("the current value of {noun}'s field is never removed")
+            ),
+            "{noun}: {body}"
+        );
+        assert!(
+            live(f.pool.clone(), root.clone()).await,
+            "{noun}: its first record was removed"
+        );
+        assert!(
+            live(f.pool.clone(), again.clone()).await,
+            "{noun}: its title was removed"
+        );
+        f.publish(&removal(&f.owner, &h, &renamed, now - 40)).await;
+        assert!(
+            !live(f.pool.clone(), renamed.clone()).await,
+            "{noun}: a replaced change stays"
+        );
+
+        // Its deleted field still deletes it and brings it back.
+        let gone = change(
+            &f.owner,
+            file,
+            ("deleted", "true"),
+            Some(&root),
+            vec![],
+            now - 39,
+        );
+        f.publish(&gone).await;
+        f.publish(&change(
+            &f.owner,
+            file,
+            ("deleted", ""),
+            Some(&gone),
+            vec![],
+            now - 38,
+        ))
+        .await;
+    }
+
+    // A project and an issue are kept for good on every team from the deploy.
+    // A project filed by `buzz-channel` alone sits in no channel, so a
+    // removal never reached it: it is refused as a target that is not there.
+    for (kind, noun, home, why) in [
+        (
+            30850u16,
+            "a project",
+            "buzz-channel",
+            "deletion target not found",
+        ),
+        (
+            30850u16,
+            "a project",
+            "h",
+            "a project is never removed for good",
+        ),
+        (
+            30851u16,
+            "an issue",
+            "h",
+            "an issue is never removed for good",
+        ),
+    ] {
+        let d = Uuid::new_v4().to_string();
+        let name = if kind == 30850 { "name" } else { "title" };
+        let root = signed(
+            &f.owner,
+            kind,
+            vec![t(&["d", &d]), t(&[name, "T"]), t(&[home, &h])],
+            "",
+            now - 30,
+        );
+        f.publish(&root).await;
+        let (_, body) = f.try_publish(&removal(&f.owner, &h, &root, now - 29)).await;
+        assert!(refused(&body, why), "{noun} by {home}: {body}");
+        assert!(
+            live(f.pool.clone(), root).await,
+            "{noun}: its first record was removed"
+        );
+    }
+
+    // A message is still removed by its team's owner.
+    let message = signed(&f.owner, 9, vec![t(&["h", &h])], "hello", now - 20);
+    f.publish(&message).await;
+    f.publish(&removal(&f.owner, &h, &message, now - 19)).await;
+    assert!(
+        !live(f.pool.clone(), message).await,
+        "a message's removal did not land"
+    );
+
+    // Control: the pages switch off, on a relay that keeps projects and
+    // issues in order. A page and a topic behave as before.
+    let off = Fixture::new().await.under(Fences {
+        files: FilesFence::All,
+        issues: FilesFence::All,
+        pages: FilesFence::Off,
+    });
+    let h = off.home.to_string();
+    for kind in [30842u16, 30840u16] {
+        let (d, address, root) = first(&off.owner, kind, &h, vec![expiry()], "first text");
+        off.publish(&root).await;
+        let file = (d.as_str(), address.as_str(), h.as_str());
+        off.publish(&change(
+            &off.owner,
+            file,
+            ("title", "b"),
+            None,
+            vec![],
+            now - 10,
+        ))
+        .await;
+        off.publish(&removal(&off.owner, &h, &root, now - 9)).await;
+        assert!(
+            !live(off.pool.clone(), root).await,
+            "{kind}: control removal did not land"
+        );
+        let (_, address, root) = first(&off.owner, kind, &h, vec![], "");
+        off.publish(&root).await;
+        off.publish(&signed(
+            &off.owner,
+            5,
+            vec![t(&["a", &address])],
+            "",
+            now - 8,
+        ))
+        .await;
+    }
+}
+
+/// 2af0fed3, SPEC §3.3, §9.2 R8: a team that ever held a file is archived,
+/// never deleted, and the refusal says so. A file deleted by its `deleted`
+/// field counts, and so does one removed for good by a `kind:5` before its
+/// type was kept in order: "ever held". Control: a team that never held a
+/// file is deleted.
+/// Mutation: drop the `count_first_records_ever_filed_in` check → RED (the
+/// team whose only file was removed is deleted).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_team_that_ever_held_a_file_is_archived_not_deleted() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs();
+    let t = tag_of;
+    let delete_team = |team: &str, at: u64| signed(&f.owner, 9008, vec![t(&["h", team])], "", at);
+    let page = |team: &str, at: u64| {
+        let d = Uuid::new_v4().to_string();
+        let root = signed(
+            &f.owner,
+            30842,
+            vec![t(&["d", &d]), t(&["title", "P"]), t(&["h", team])],
+            "",
+            at,
+        );
+        (
+            format!("30842:{}:{d}", f.owner.public_key().to_hex()),
+            d,
+            root,
+        )
+    };
+
+    // Its only file deleted by its `deleted` field.
+    let marked = f.folder().await.to_string();
+    let (address, d, root) = page(&marked, now - 30);
+    f.publish(&root).await;
+    f.publish(&signed(
+        &f.owner,
+        1851,
+        vec![
+            t(&["a", &address]),
+            t(&["O", &d]),
+            t(&["h", &marked]),
+            t(&["field", "deleted"]),
+            t(&["value", "true"]),
+            t(&["prev", &root.id.to_hex()]),
+        ],
+        "",
+        now - 29,
+    ))
+    .await;
+    let (_, body) = f.try_publish(&delete_team(&marked, now - 28)).await;
+    assert!(
+        body["accepted"] != true
+            && body.to_string().contains("deleted ones included")
+            && body.to_string().contains("archive it instead"),
+        "{body}"
+    );
+
+    // Its only file removed for good by a kind:5, the old way.
+    let removed = f.folder().await.to_string();
+    let (address, _, root) = page(&removed, now - 20);
+    f.publish(&root).await;
+    f.publish(&signed(
+        &f.owner,
+        5,
+        vec![t(&["a", &address])],
+        "",
+        now - 19,
+    ))
+    .await;
+    let (_, body) = f.try_publish(&delete_team(&removed, now - 18)).await;
+    assert!(
+        body["accepted"] != true
+            && body
+                .to_string()
+                .contains("team held 1 file(s), since removed")
+            && body.to_string().contains("archive it instead"),
+        "{body}"
+    );
+
+    // Control: a team that never held a file is deleted.
+    let empty = f.folder().await.to_string();
+    f.publish(&delete_team(&empty, now - 10)).await;
+}
+
+/// 2af0fed3, SPEC §6.13: search finds a document by a word of its title,
+/// summary and current text, and a topic by its title and summary only: what
+/// an old topic's first record carries in `content` is not its words. A
+/// search naming no kinds answers from the types that are ready, so a type
+/// still being indexed never takes search away from the others.
+/// Mutation: give a topic `TEXT_FIELD` as its text slot → RED (the topic is
+/// found by its content); require every indexed type ready for a search with
+/// no kinds → RED (503 while topics are being indexed).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs();
+    let t = tag_of;
+    let h = f.home.to_string();
+    let me = f.owner.public_key().to_hex();
+    let d = Uuid::new_v4().to_string();
+    let page = signed(
+        &f.owner,
+        30842,
+        vec![
+            t(&["d", &d]),
+            t(&["title", "Wombatquux handbook"]),
+            t(&["summary", "about numbatzorp"]),
+            t(&["h", &h]),
+        ],
+        "",
+        now - 30,
+    );
+    f.publish(&page).await;
+    let a = format!("30842:{me}:{d}");
+    let text = |words: &str, prev: &Event, at: u64| {
+        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "id": "p1",
+            "content": [{"type": "text", "text": words}]}]})
+        .to_string();
+        signed(
+            &f.owner,
+            1851,
+            vec![
+                t(&["a", &a]),
+                t(&["O", &d]),
+                t(&["field", buzz_core::fields::TEXT_FIELD]),
+                t(&["value", &doc]),
+                t(&["h", &h]),
+                t(&["content-format", "estiva-blocks-1"]),
+                t(&["prev", &prev.id.to_hex()]),
+            ],
+            "",
+            at,
+        )
+    };
+    let old = text("the quollfizz rollout", &page, now - 29);
+    f.publish(&old).await;
+    f.publish(&text("the bilbyjinx rollout", &old, now - 28))
+        .await;
+    let topic_d = Uuid::new_v4().to_string();
+    let topic = signed(
+        &f.owner,
+        30840,
+        vec![
+            t(&["d", &topic_d]),
+            t(&["title", "Dingoplex planning"]),
+            t(&["h", &h]),
+        ],
+        "an old topic's potoroovex content",
+        now - 27,
+    );
+    f.publish(&topic).await;
+
+    let found = |body: &Value| -> Vec<String> {
+        body["matches"]
+            .as_array()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|m| m["a"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let search =
+        |kinds: Value, typed: &str| json!([{"fields": "newest", "kinds": kinds, "search": typed}]);
+
+    // Documents ready, topics still being indexed.
+    f.state
+        .file_search_ready
+        .mark(buzz_core::kind::KIND_DOCUMENT);
+    for typed in ["wombatq", "numbatz", "bilbyj"] {
+        let (status, body) = f.request("/query", search(json!([30842]), typed)).await;
+        assert!(status.is_success(), "{typed}: {body}");
+        assert_eq!(found(&body), vec![a.clone()], "{typed}: {body}");
+    }
+    let (status, body) = f.request("/query", search(json!([30842]), "quollf")).await;
+    assert!(status.is_success() && found(&body).is_empty(), "{body}");
+    let (status, body) = f.request("/query", search(json!([30840]), "dingop")).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+
+    // Topics ready: found by its title, never by its old content.
+    f.state.file_search_ready.mark(buzz_core::kind::KIND_FILE);
+    let topic_a = format!("30840:{me}:{topic_d}");
+    let (status, body) = f.request("/query", search(json!([30840]), "dingop")).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(found(&body), vec![topic_a], "{body}");
+    let (status, body) = f
+        .request("/query", search(json!([30840]), "potoroov"))
+        .await;
+    assert!(status.is_success() && found(&body).is_empty(), "{body}");
 }

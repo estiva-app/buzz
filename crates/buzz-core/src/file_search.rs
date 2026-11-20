@@ -11,16 +11,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
 
 use crate::fields::{DELETED_FIELD, TEXT_FIELD};
-use crate::kind::{KIND_LL_ISSUE, KIND_LL_PROJECT};
+use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT};
 
 /// The SPEC §13.3 block document, the one labelled text format the relay reads.
 pub const BLOCKS_FORMAT: &str = "estiva-blocks-1";
 
 /// The types search finds by their words, each by its first-record kind. A
 /// type is listed in NIP-11 `file_search` once every file of it is indexed.
-pub const INDEXED_TYPES: [(u32, &str); 2] = [
+pub const INDEXED_TYPES: [(u32, &str); 4] = [
     (KIND_LL_PROJECT, "osnova.project"),
     (KIND_LL_ISSUE, "osnova.issue"),
+    (KIND_DOCUMENT, "osnova.document"),
+    (KIND_FILE, "osnova.topic"),
 ];
 
 /// The fields a project's words come from (TYPES.md): its title, summary, key
@@ -31,13 +33,26 @@ pub const WORD_FIELDS: [&str; 4] = ["title", "summary", "key", TEXT_FIELD];
 /// as its key) and text. Status, assignee and project are not words.
 pub const ISSUE_WORD_FIELDS: [&str; 4] = ["title", "summary", "ref", TEXT_FIELD];
 
+/// The slot of a word field a type does not have: no field is named this.
+pub const NO_FIELD: &str = "";
+
+/// The fields a document's words come from: its title, summary and text. It
+/// has no key.
+pub const DOCUMENT_WORD_FIELDS: [&str; 4] = ["title", "summary", NO_FIELD, TEXT_FIELD];
+
+/// The fields a topic's words come from: its title and summary. A topic has
+/// no text of its own: what an old first record carries in `content` is not
+/// its words, and its conversation is found as messages are.
+pub const TOPIC_WORD_FIELDS: [&str; 4] = ["title", "summary", NO_FIELD, NO_FIELD];
+
 /// The fields a file of `kind`'s words come from, in the order title,
-/// summary, key, text.
+/// summary, key, text; [`NO_FIELD`] where the type has none.
 pub fn word_fields(kind: u32) -> [&'static str; 4] {
-    if kind == KIND_LL_ISSUE {
-        ISSUE_WORD_FIELDS
-    } else {
-        WORD_FIELDS
+    match kind {
+        KIND_LL_ISSUE => ISSUE_WORD_FIELDS,
+        KIND_DOCUMENT => DOCUMENT_WORD_FIELDS,
+        KIND_FILE => TOPIC_WORD_FIELDS,
+        _ => WORD_FIELDS,
     }
 }
 
@@ -103,7 +118,7 @@ pub fn type_of_kind(kind: u32) -> String {
 /// Whether a change to `field` of a file of `kind` can change its words or
 /// whether it is found at all.
 pub fn changes_words(kind: u32, field: &str) -> bool {
-    field == DELETED_FIELD || word_fields(kind).contains(&field)
+    field == DELETED_FIELD || (field != NO_FIELD && word_fields(kind).contains(&field))
 }
 
 /// A file's current text and the format its writer named.
@@ -432,7 +447,10 @@ mod tests {
         }
         assert!(is_indexed_kind(KIND_LL_PROJECT));
         assert!(is_indexed_kind(KIND_LL_ISSUE));
-        assert!(!is_indexed_kind(crate::kind::KIND_DOCUMENT));
+        assert!(
+            is_indexed_kind(crate::kind::KIND_DOCUMENT)
+                && !is_indexed_kind(crate::kind::KIND_NAMED_FILE)
+        );
         assert_eq!(type_of_kind(KIND_LL_ISSUE), "osnova.issue");
     }
 
@@ -446,8 +464,37 @@ mod tests {
         assert_eq!(ready.types(), ["osnova.project"]);
         assert!(!ready.is_ready(KIND_LL_ISSUE));
         ready.mark(KIND_LL_ISSUE);
-        ready.mark(crate::kind::KIND_DOCUMENT);
+        ready.mark(crate::kind::KIND_NAMED_FILE);
         assert_eq!(ready.types(), ["osnova.project", "osnova.issue"]);
-        assert!(!ready.is_ready(crate::kind::KIND_DOCUMENT));
+        assert!(!ready.is_ready(crate::kind::KIND_NAMED_FILE));
+        assert!(!ready.is_ready(KIND_DOCUMENT));
+        ready.mark(KIND_DOCUMENT);
+        ready.mark(KIND_FILE);
+        assert_eq!(
+            ready.types(),
+            [
+                "osnova.project",
+                "osnova.issue",
+                "osnova.document",
+                "osnova.topic"
+            ]
+        );
+    }
+
+    /// A document has no key and a topic no text: a change to a field a type
+    /// does not have never touches its words, and no field is named by the
+    /// empty slot.
+    #[test]
+    fn a_topic_has_no_text_and_a_document_no_key() {
+        assert_eq!(
+            word_fields(KIND_DOCUMENT),
+            ["title", "summary", "", "description"]
+        );
+        assert_eq!(word_fields(KIND_FILE), ["title", "summary", "", ""]);
+        assert!(changes_words(KIND_DOCUMENT, TEXT_FIELD));
+        assert!(!changes_words(KIND_FILE, TEXT_FIELD));
+        assert!(!changes_words(KIND_DOCUMENT, "key"));
+        assert!(!changes_words(KIND_FILE, NO_FIELD));
+        assert!(changes_words(KIND_FILE, "summary"));
     }
 }

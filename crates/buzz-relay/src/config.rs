@@ -316,7 +316,8 @@ pub struct Config {
     /// first, and never advertised.
     ///
     /// Default: off. Set via `BUZZ_FILES_FENCE=off|all|<folder id>,…` and
-    /// `BUZZ_ISSUES_FENCE=off|all|<folder id>,…`.
+    /// `BUZZ_ISSUES_FENCE=off|all|<folder id>,…`; documents and topics share
+    /// `BUZZ_PAGES_FENCE`, in the same form.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-new-files-text-is-its-first-change.md
     pub files_fence: buzz_core::fields::Fences,
@@ -937,6 +938,7 @@ impl Config {
         let files_fence = buzz_core::fields::Fences {
             files: fence("BUZZ_FILES_FENCE"),
             issues: fence("BUZZ_ISSUES_FENCE"),
+            pages: fence("BUZZ_PAGES_FENCE"),
         };
 
         let company_folder = match std::env::var("BUZZ_COMPANY_FOLDER") {

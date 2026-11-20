@@ -737,6 +737,22 @@ async fn a_topic_leaves_a_team_only_by_moving() {
         .await,
     );
     accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &topic]]).await);
+    // A topic deleted by its `deleted` field stays on the list, so a restore
+    // finds it in its place (SPEC §9.2 R9, C71): only one removed for good
+    // before topics were kept in order, as above, comes off.
+    let (_, marked) = new_topic(&state, &tenant, &owner, &h).await;
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &marked]]).await);
+    let delete: [&[&str]; 4] = [
+        &["a", &marked],
+        &["field", "deleted"],
+        &["value", "true"],
+        &["h", &h],
+    ];
+    accepted(&send(&state, &tenant, &owner, 1851, &delete).await);
+    coded(
+        &command(&state, &tenant, &owner, &h, "remove", &[&["a", &marked]]).await,
+        "invalid: leaves-by-moving: a topic leaves a team only by moving: move it to another team instead",
+    );
     // A topic its author archived comes off (pending Miky).
     let (_, archived) = new_topic(&state, &tenant, &owner, &h).await;
     accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &archived]]).await);
@@ -755,7 +771,10 @@ async fn a_topic_leaves_a_team_only_by_moving() {
     accepted(&command(&state, &tenant, &owner, &other.to_string(), "move", &tags).await);
     assert_eq!(
         lists().await,
-        (Vec::new(), vec![vec!["o".to_string(), moving]])
+        (
+            vec![vec!["a".to_string(), marked]],
+            vec![vec!["o".to_string(), moving]]
+        )
     );
 }
 

@@ -502,8 +502,10 @@ async fn search_answer(
     // Until the backfill has rewritten every row, a row may still hold words
     // a later save or removal took out (a relay that predates the index wrote
     // in between): refuse rather than answer from it. Each type asked for
-    // (every indexed one, with none named) must be ready.
-    let kinds: Vec<u32> = filter
+    // must be ready. With none named, the search is of the types that are:
+    // a type joining the index never takes search away from the ones in it
+    // (§6.13), so a search naming no kinds waits only while none is ready.
+    let mut kinds: Vec<u32> = filter
         .get("kinds")
         .and_then(Value::as_array)
         .into_iter()
@@ -512,7 +514,12 @@ async fn search_answer(
         .collect();
     let ready = |kind: &u32| state.file_search_ready.is_ready(*kind);
     let all_ready = if kinds.is_empty() {
-        file_search::INDEXED_TYPES.iter().map(|(k, _)| k).all(ready)
+        kinds = file_search::INDEXED_TYPES
+            .iter()
+            .map(|(k, _)| *k)
+            .filter(ready)
+            .collect();
+        !kinds.is_empty()
     } else {
         kinds.iter().all(ready)
     };
@@ -563,6 +570,9 @@ async fn search_answer(
         f.remove(FIELDS_KEY);
         f.remove(SEARCH_KEY);
         f.insert("#d".to_owned(), json!(ids));
+        // The types searched, also when the filter named none: an event of
+        // another kind with a hit's `d` never takes its place in the read.
+        f.insert("kinds".to_owned(), json!(query.kinds));
         f.insert("limit".to_owned(), json!(hits.len()));
     }
     let mut roots: HashMap<FileAddress, (Value, ListedRoot)> =

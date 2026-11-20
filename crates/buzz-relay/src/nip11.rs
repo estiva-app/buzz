@@ -703,10 +703,12 @@ mod tests {
             Fences {
                 files: FilesFence::All,
                 issues: qa(),
+                pages: FilesFence::Off,
             },
             Fences {
                 files: FilesFence::All,
                 issues: FilesFence::All,
+                pages: FilesFence::Off,
             },
         ] {
             let mut state = (*base).clone();

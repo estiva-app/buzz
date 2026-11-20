@@ -4326,8 +4326,32 @@ async fn files_fence_refusal(
         return Ok(None);
     }
     let db_error = |e: buzz_db::DbError| IngestError::Internal(format!("error: {e}"));
+    // A NIP-40 `expiration` would remove a file's first record or a change
+    // for good (§9.2 R7). A change is filed in its file's team (checked under
+    // the file's lock), so its own `h` says which team's switch applies.
+    let expires = |tags: &[Vec<String>]| {
+        tags.iter()
+            .any(|t| t.first().is_some_and(|n| n == "expiration"))
+    };
+    if kind == buzz_core::kind::KIND_LL_CHANGE {
+        let tags = tag_lists(event);
+        let file = tags
+            .iter()
+            .find(|t| t.first().is_some_and(|n| n == "a"))
+            .and_then(|t| t.get(1))
+            .and_then(|a| buzz_core::fields::parse_file_address(a));
+        let folder = buzz_core::fields::Root::folder_of(&tags);
+        return Ok(file
+            .filter(|f| expires(&tags) && fence.keeps_for_good(f.kind, folder.as_deref()))
+            .map(|f| buzz_core::fields::expiration_refusal(f.kind)));
+    }
     if buzz_core::fields::FILE_KINDS.contains(&kind) {
         let tags = tag_lists(event);
+        if expires(&tags)
+            && fence.keeps_for_good(kind, buzz_core::fields::Root::folder_of(&tags).as_deref())
+        {
+            return Ok(Some(buzz_core::fields::expiration_refusal(kind)));
+        }
         let file = buzz_core::fields::FileAddress {
             kind,
             pubkey: event.pubkey.to_hex(),

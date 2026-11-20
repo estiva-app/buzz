@@ -702,10 +702,12 @@ async fn an_issue_is_kept_in_order_by_its_own_switch() {
     let issues_here = Fences {
         files: FilesFence::All,
         issues: FilesFence::parse(FOLDER),
+        pages: FilesFence::Off,
     };
     let issues_elsewhere = Fences {
         files: FilesFence::All,
         issues: FilesFence::parse("some-other-folder"),
+        pages: FilesFence::Off,
     };
     let no_prev = |at| Fixture::change(&f.qa1, &root, &d, at, FOLDER, &[("status", "done", None)]);
     let refused = f.write_under(&no_prev(T0 + 1), &issues_here).await;

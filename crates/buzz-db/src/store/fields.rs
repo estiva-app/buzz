@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use buzz_core::fields::{self, Change, Fences, FileAddress, Root};
-use buzz_core::kind::{KIND_LL_CHANGE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_NAMED_FILE};
+use buzz_core::kind::{KIND_LL_CHANGE, KIND_NAMED_FILE};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -508,7 +508,7 @@ impl Db {
             .collect())
     }
 
-    /// The kind and Folder of each project, issue or named first record a
+    /// The kind and Folder of each file (a first record of any file kind) a
     /// deletion names: by `a` (its address), and by `e` (its first record, or
     /// a change whose `a` names one). The fence refuses a `kind:5` naming one
     /// of a type it keeps in order (§6.13); a named first record is always
@@ -519,7 +519,9 @@ impl Db {
         event_ids: &[Vec<u8>],
         addresses: &[FileAddress],
     ) -> Result<Vec<(u32, Option<String>)>> {
-        const ORDERED: [u32; 3] = [KIND_LL_PROJECT, KIND_LL_ISSUE, KIND_NAMED_FILE];
+        // Every file kind: each base type has a switch, and the caller asks
+        // the switches which of these it keeps in order.
+        const ORDERED: [u32; 5] = fields::FILE_KINDS;
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::EventWrite,
@@ -540,13 +542,11 @@ impl Db {
                 .bind(community.as_uuid())
                 .bind(event_ids)
                 .bind(
-                    [
-                        KIND_LL_PROJECT as i32,
-                        KIND_LL_ISSUE as i32,
-                        KIND_NAMED_FILE as i32,
-                        KIND_LL_CHANGE as i32,
-                    ]
-                    .as_slice(),
+                    ORDERED
+                        .iter()
+                        .chain([KIND_LL_CHANGE].iter())
+                        .map(|k| *k as i32)
+                        .collect::<Vec<i32>>(),
                 )
                 .fetch_all(&mut *conn)
                 .await?;
@@ -588,5 +588,115 @@ impl Db {
             }
         }
         Ok(folders)
+    }
+
+    /// The id of the current change of `field` on the file at `address`
+    /// (SPEC §6.2), or `None` when the field was never set.
+    pub async fn current_change_of(
+        &self,
+        community: CommunityId,
+        address: &str,
+        field: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT change_id FROM file_field_heads \
+             WHERE community_id = $1 AND file = $2 AND field = $3 \
+             ORDER BY order_ms DESC, change_id ASC LIMIT 1",
+        )
+        .bind(community.as_uuid())
+        .bind(address)
+        .bind(field)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
+    /// How many first records of `kinds` were ever filed in `channel`, the
+    /// removed ones included (SPEC §3.3, "once the team ever held a file").
+    pub async fn count_first_records_ever_filed_in(
+        &self,
+        community: CommunityId,
+        channel: uuid::Uuid,
+        kinds: &[u32],
+    ) -> Result<i64> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        Ok(sqlx::query_scalar(
+            "SELECT count(*) FROM events \
+             WHERE community_id = $1 AND channel_id = $2 AND kind = ANY($3)",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(kinds.iter().map(|k| *k as i32).collect::<Vec<i32>>())
+        .fetch_one(&mut *conn)
+        .await?)
+    }
+
+    /// The kind and Folder of the file a removal of the event `event_id`
+    /// would take something from for good (SPEC §9.2 R6): the event is a
+    /// file's first record, or the current change of one of its fields.
+    /// `None` for anything else: a message, a comment, a change a later one
+    /// replaced, an event that is not stored. The `bool` is whether the event
+    /// is the first record.
+    pub async fn file_a_removal_names(
+        &self,
+        community: CommunityId,
+        event_id: &[u8],
+    ) -> Result<Option<(u32, Option<String>, bool)>> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let row: Option<(i32, serde_json::Value, serde_json::Value)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT kind, {ROOT_TAGS}, {LIGHT_TAGS} FROM events \
+                 WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL"
+            )))
+            .bind(community.as_uuid())
+            .bind(event_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        let Some((kind, root_tags, light)) = row else {
+            return Ok(None);
+        };
+        let kind = kind as u32;
+        if fields::FILE_KINDS.contains(&kind) {
+            return Ok(Some((kind, Root::folder_of(&tags_of(root_tags)), true)));
+        }
+        if kind != KIND_LL_CHANGE {
+            return Ok(None);
+        }
+        let light = tags_of(light);
+        let Some((address, file)) = light
+            .iter()
+            .find(|t| t.first().is_some_and(|n| n == "a"))
+            .and_then(|t| t.get(1))
+            .and_then(|a| Some((a, fields::parse_file_address(a)?)))
+        else {
+            return Ok(None);
+        };
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM file_field_heads \
+             WHERE community_id = $1 AND file = $2 AND change_id = $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(address)
+        .bind(event_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !current {
+            return Ok(None);
+        }
+        Ok(load_root(&mut conn, community, &file)
+            .await?
+            .map(|root| (file.kind, root.folder, false)))
     }
 }

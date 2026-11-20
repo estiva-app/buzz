@@ -834,6 +834,13 @@ async fn run_atomic_mutation(
             let target = ctx
                 .target_event_id
                 .ok_or_else(|| anyhow::anyhow!("delete requires target_event_id"))?;
+            // A report's resolution and an operator's action remove no file
+            // either (SPEC §9.2 R6): the action fails with the reason.
+            if let Some(reason) =
+                super::side_effects::file_removal_refusal(state, ctx.community_id, target).await?
+            {
+                return Err(anyhow::anyhow!(reason));
+            }
             let meta = state
                 .db
                 .get_thread_metadata_by_event(ctx.community_id, target)

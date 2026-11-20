@@ -1107,6 +1107,12 @@ pub async fn validate_admin_event(
                 return Err(denied());
             }
             let target_kind = target_event.event.kind.as_u16();
+            // The actor may delete here, so may read the team: it is told why.
+            if let Some(reason) =
+                file_removal_refusal(state, tenant.community(), &target_id).await?
+            {
+                return Err(anyhow::anyhow!(reason));
+            }
             let actor_is_admin = target_kind == 45010
                 && (actor_is_channel_owner_or_admin(
                     &state.db.get_members(tenant.community(), channel_id).await?,
@@ -1196,16 +1202,28 @@ pub async fn validate_admin_event(
                 .await?;
             let contained = contained + homed;
             let files = contained as usize + placed;
+            // A team that ever held a file is archived, never deleted (SPEC
+            // §3.3, §9.2 R8): a deleted file can be brought back only while
+            // its team is there, and nothing empties a team for good.
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-type-is-kept-in-order-and-a-delete-only-marks-the-file.md
             if files > 0 {
-                // A deleted file can be neither seen nor moved, so say how
-                // it goes for good: an admin's redaction (D3).
-                let deleted = if homed > 0 {
-                    "; a deleted file counts until an admin removes it for good"
-                } else {
-                    ""
-                };
                 return Err(anyhow::anyhow!(
-                    "team holds {files} file(s) ({contained} filed in it, {placed} placed by its state); a delete would hide them all — remove them first{deleted}"
+                    "team holds {files} file(s) ({contained} filed in it, {placed} placed by its state), deleted ones included; a team that held a file is archived, not deleted — archive it instead"
+                ));
+            }
+            // A first record removed before its type was kept in order is in
+            // no read, and was still filed here: "ever held".
+            let ever = state
+                .db
+                .count_first_records_ever_filed_in(
+                    tenant.community(),
+                    channel_id,
+                    &FOLDER_FILE_KINDS,
+                )
+                .await?;
+            if ever > 0 {
+                return Err(anyhow::anyhow!(
+                    "team held {ever} file(s), since removed; a team that held a file is archived, not deleted — archive it instead"
                 ));
             }
             Ok(())
@@ -2223,6 +2241,28 @@ async fn archived_by(
     Ok(newest.is_some_and(|change| archived_value(&change.event).as_deref() == Some("true")))
 }
 
+/// Whether the current change of the `archived` field of the file at
+/// `address` sets it to `true` (§6.2): for a file kept in order, where one
+/// line of changes holds whoever wrote them.
+async fn archived_now(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+) -> anyhow::Result<bool> {
+    let Some(id) = state
+        .db
+        .current_change_of(tenant.community(), address, "archived")
+        .await?
+    else {
+        return Ok(false);
+    };
+    Ok(state
+        .db
+        .get_event_by_id_for_event_write(tenant.community(), &id)
+        .await?
+        .is_some_and(|change| archived_value(&change.event).as_deref() == Some("true")))
+}
+
 /// The value a change gives `archived`, in either form.
 fn archived_value(event: &Event) -> Option<String> {
     let tags: Vec<&[String]> = event.tags.iter().map(|t| t.as_slice()).collect();
@@ -2244,7 +2284,13 @@ fn archived_value(event: &Event) -> Option<String> {
 
 /// Whether `gone` takes off the team's list a live topic that stays: not
 /// archived by its author, and listed by no other team (SPEC §3.3 "A topic
-/// leaves a team only by moving"). A deleted topic is not live.
+/// leaves a team only by moving"). A topic deleted by its `deleted` field is
+/// live here: it stays on its team's list, so a restore finds it in its place
+/// (§9.2 R9). One removed by a `kind:5` before topics were kept in order is in
+/// no read, can never be restored, and its entry may be taken off. On a team
+/// where topics are kept in order, archived is the `archived` field's current
+/// change, whoever wrote it; elsewhere its author's newest (§6.5).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-type-is-kept-in-order-and-a-delete-only-marks-the-file.md
 async fn removes_a_staying_topic(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -2254,7 +2300,17 @@ async fn removes_a_staying_topic(
 ) -> anyhow::Result<bool> {
     for (topic, address) in live_topics(tenant, state, gone, holders).await? {
         let author = topic.event.pubkey.to_bytes().to_vec();
-        if archived_by(tenant, state, address.clone(), vec![author], None).await? {
+        let folder = extract_tag_value(&topic.event, "h");
+        let archived = if state
+            .config
+            .files_fence
+            .keeps_in_order(buzz_core::kind::KIND_FILE, folder.as_deref())
+        {
+            archived_now(tenant, state, &address).await?
+        } else {
+            archived_by(tenant, state, address.clone(), vec![author], None).await?
+        };
+        if archived {
             continue;
         }
         // The forms it leaves in, and its own address: another team lists it
@@ -3888,6 +3944,11 @@ async fn handle_delete_event_side_effect(
             }
             _ => {} // Same channel — OK
         }
+        // Asked again where the removal is applied, so no caller of this
+        // function steps past it (R6).
+        if let Some(reason) = file_removal_refusal(state, tenant.community(), &target_id).await? {
+            return Err(anyhow::anyhow!(reason));
+        }
     }
 
     // Look up thread metadata so we can pass parent/root IDs to the
@@ -4767,6 +4828,41 @@ pub(crate) const ARTIFACT_REDACTION_ADMIN_ONLY: &str =
 /// save's author redact it too, and redacting the current save retires the
 /// file: nobody could restore it and a Folder delete would stop counting it.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
+/// Why removing the event `target_id` is refused whoever asks (SPEC §9.2 R6,
+/// §6.5): it is a file's first record, or the current change of one of its
+/// fields, and its type is kept in order on its team. Every way a removal is
+/// applied asks this: a `kind:9005`, a report's resolution, an operator's
+/// action. `None` for anything else, a message and a replaced change included.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-type-is-kept-in-order-and-a-delete-only-marks-the-file.md
+pub(crate) async fn file_removal_refusal(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    target_id: &[u8],
+) -> anyhow::Result<Option<String>> {
+    let fences = &state.config.files_fence;
+    let named = state
+        .db
+        .file_a_removal_names(community, target_id)
+        .await
+        .map_err(|e| anyhow::anyhow!("db error looking up the removal's file: {e}"))?;
+    Ok(named
+        .filter(|(kind, folder, _)| fences.keeps_for_good(*kind, folder.as_deref()))
+        .map(|(kind, _, first_record)| {
+            let noun = buzz_core::fields::file_noun(kind);
+            if first_record {
+                format!(
+                    "invalid: {noun}'s first record is never removed; \
+                     {noun} is deleted by its deleted field"
+                )
+            } else {
+                format!(
+                    "invalid: the current change of {noun}'s field is never removed; \
+                     set the field again first"
+                )
+            }
+        }))
+}
+
 fn artifact_redaction_refusal(target_kind: u16, actor_is_admin: bool) -> Option<&'static str> {
     match target_kind {
         45011 => Some("artifact removal markers cannot be deleted"),

@@ -144,7 +144,7 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
     // changes filed in the file's home count, and a removed one drops out.
     let changes = load_changes(tx.conn(), community, &[file.to_tag_value()], false).await?;
     let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file == *file));
-    let [title, summary, key, _] = words::word_fields(file.kind);
+    let [title, summary, key, text_field] = words::word_fields(file.kind);
     let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind)
         .iter()
         .chain([&DELETED_FIELD])
@@ -165,7 +165,11 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
         .map(|(id, tags)| (hex::encode(id), tags_of(tags)))
         .collect();
     // A field's current value: its current change's, else the first record's.
+    // A slot the type has no field for holds no words (a topic's text).
     let current = |field: &str| -> Option<(&str, Option<&str>)> {
+        if field == words::NO_FIELD {
+            return None;
+        }
         match heads.get(field) {
             Some(head) => {
                 let tags = head_tags.get(&head.id)?;
@@ -184,7 +188,7 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
     };
     let value = |field| current(field).map_or("", |(value, _)| value);
     let text =
-        current(TEXT_FIELD).map_or_else(Text::default, |(value, format)| Text { value, format });
+        current(text_field).map_or_else(Text::default, |(value, format)| Text { value, format });
     // A first record's text is its `description` tag, else its content, and
     // only while no `description` change exists (§6.1): an issue's is its
     // content until its text is first changed.

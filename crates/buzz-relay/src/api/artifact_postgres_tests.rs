@@ -1578,6 +1578,7 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
     let fences = Fences {
         files: FilesFence::All,
         issues: FilesFence::parse(&format!("{},{}", f.home, f.private)),
+        pages: FilesFence::Off,
     };
     let f = f.under(fences);
     let now = nostr::Timestamp::now().as_secs();
@@ -1691,6 +1692,7 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
     let everywhere = Fixture::new().await.under(Fences {
         files: FilesFence::All,
         issues: FilesFence::All,
+        pages: FilesFence::Off,
     });
     let nowhere = format!(
         "30851:{}:{}",

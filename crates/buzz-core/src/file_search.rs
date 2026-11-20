@@ -447,7 +447,10 @@ mod tests {
         }
         assert!(is_indexed_kind(KIND_LL_PROJECT));
         assert!(is_indexed_kind(KIND_LL_ISSUE));
-        assert!(is_indexed_kind(crate::kind::KIND_DOCUMENT) && !is_indexed_kind(crate::kind::KIND_NAMED_FILE));
+        assert!(
+            is_indexed_kind(crate::kind::KIND_DOCUMENT)
+                && !is_indexed_kind(crate::kind::KIND_NAMED_FILE)
+        );
         assert_eq!(type_of_kind(KIND_LL_ISSUE), "osnova.issue");
     }
 

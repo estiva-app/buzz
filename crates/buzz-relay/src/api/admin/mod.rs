@@ -11686,6 +11686,69 @@ mod postgres_tests {
         assert_eq!(live, 0);
     }
 
+    /// 2af0fed3, SPEC §9.2 R6: an operator's direct delete never removes the
+    /// first record of a file kept in order, whichever way the removal
+    /// arrives; with the type's switch off it removes it as before.
+    /// Mutation: drop `file_removal_refusal` from `run_atomic_mutation` → RED
+    /// (the page's first record is gone).
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn direct_delete_never_removes_a_file_kept_in_order() {
+        for (pages, removed) in [
+            (buzz_core::fields::FilesFence::All, false),
+            (buzz_core::fields::FilesFence::Off, true),
+        ] {
+            let (pool, community, host, state) = direct_fixture().await;
+            let mut fenced = (*state).clone();
+            let mut config = (*fenced.config).clone();
+            config.files_fence.pages = pages;
+            fenced.config = Arc::new(config);
+            let state = Arc::new(fenced);
+            let team = Uuid::new_v4().to_string();
+            let page = nostr::EventBuilder::new(nostr::Kind::Custom(30842), "")
+                .tags([
+                    nostr::Tag::parse(["d", &Uuid::new_v4().to_string()]).unwrap(),
+                    nostr::Tag::parse(["h", &team]).unwrap(),
+                ])
+                .sign_with_keys(&nostr::Keys::generate())
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at) \
+                 VALUES ($1, $2, $3, to_timestamp($4), 30842, $5, '', $6, now())",
+            )
+            .bind(community.as_uuid())
+            .bind(page.id.as_bytes().as_slice())
+            .bind(page.pubkey.to_bytes().as_slice())
+            .bind(page.created_at.as_secs() as f64)
+            .bind(serde_json::to_value(&page.tags).unwrap())
+            .bind(page.sig.serialize().as_slice())
+            .execute(&pool)
+            .await
+            .expect("insert page");
+            let path = format!("/events/{}/delete?communityHost={host}", page.id.to_hex());
+            let (status, body) = direct_post(
+                &state,
+                &path,
+                serde_json::json!({ "requestId": Uuid::new_v4() }),
+            )
+            .await;
+            let live: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM events WHERE community_id = $1 AND deleted_at IS NULL",
+            )
+            .bind(community.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if removed {
+                assert_eq!((status, live), (StatusCode::OK, 0), "{body}");
+            } else {
+                assert_ne!(status, StatusCode::OK, "{body}");
+                assert_eq!(live, 1, "{body}");
+                assert!(body.to_string().contains("never removed"), "{body}");
+            }
+        }
+    }
+
     /// F1: attempt B passes the stored-action lookup, attempt A (same request)
     /// accepts and deletes, then B validates against a gone event. B must
     /// replay A (200), and a B carrying a different intent must get 409 —

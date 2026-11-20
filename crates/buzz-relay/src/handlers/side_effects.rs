@@ -2241,28 +2241,6 @@ async fn archived_by(
     Ok(newest.is_some_and(|change| archived_value(&change.event).as_deref() == Some("true")))
 }
 
-/// Whether the current change of the `archived` field of the file at
-/// `address` sets it to `true` (§6.2): for a file kept in order, where one
-/// line of changes holds whoever wrote them.
-async fn archived_now(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    address: &str,
-) -> anyhow::Result<bool> {
-    let Some(id) = state
-        .db
-        .current_change_of(tenant.community(), address, "archived")
-        .await?
-    else {
-        return Ok(false);
-    };
-    Ok(state
-        .db
-        .get_event_by_id_for_event_write(tenant.community(), &id)
-        .await?
-        .is_some_and(|change| archived_value(&change.event).as_deref() == Some("true")))
-}
-
 /// The value a change gives `archived`, in either form.
 fn archived_value(event: &Event) -> Option<String> {
     let tags: Vec<&[String]> = event.tags.iter().map(|t| t.as_slice()).collect();
@@ -2287,9 +2265,7 @@ fn archived_value(event: &Event) -> Option<String> {
 /// leaves a team only by moving"). A topic deleted by its `deleted` field is
 /// live here: it stays on its team's list, so a restore finds it in its place
 /// (§9.2 R9). One removed by a `kind:5` before topics were kept in order is in
-/// no read, can never be restored, and its entry may be taken off. On a team
-/// where topics are kept in order, archived is the `archived` field's current
-/// change, whoever wrote it; elsewhere its author's newest (§6.5).
+/// no read, can never be restored, and its entry may be taken off.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-type-is-kept-in-order-and-a-delete-only-marks-the-file.md
 async fn removes_a_staying_topic(
     tenant: &TenantContext,
@@ -2300,17 +2276,7 @@ async fn removes_a_staying_topic(
 ) -> anyhow::Result<bool> {
     for (topic, address) in live_topics(tenant, state, gone, holders).await? {
         let author = topic.event.pubkey.to_bytes().to_vec();
-        let folder = extract_tag_value(&topic.event, "h");
-        let archived = if state
-            .config
-            .files_fence
-            .keeps_in_order(buzz_core::kind::KIND_FILE, folder.as_deref())
-        {
-            archived_now(tenant, state, &address).await?
-        } else {
-            archived_by(tenant, state, address.clone(), vec![author], None).await?
-        };
-        if archived {
+        if archived_by(tenant, state, address.clone(), vec![author], None).await? {
             continue;
         }
         // The forms it leaves in, and its own address: another team lists it

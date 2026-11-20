@@ -590,31 +590,6 @@ impl Db {
         Ok(folders)
     }
 
-    /// The id of the current change of `field` on the file at `address`
-    /// (SPEC §6.2), or `None` when the field was never set.
-    pub async fn current_change_of(
-        &self,
-        community: CommunityId,
-        address: &str,
-        field: &str,
-    ) -> Result<Option<Vec<u8>>> {
-        let mut conn = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::EventWrite,
-        )
-        .await?;
-        Ok(sqlx::query_scalar(
-            "SELECT change_id FROM file_field_heads \
-             WHERE community_id = $1 AND file = $2 AND field = $3 \
-             ORDER BY order_ms DESC, change_id ASC LIMIT 1",
-        )
-        .bind(community.as_uuid())
-        .bind(address)
-        .bind(field)
-        .fetch_optional(&mut *conn)
-        .await?)
-    }
-
     /// How many first records of `kinds` were ever filed in `channel`, the
     /// removed ones included (SPEC §3.3, "once the team ever held a file").
     pub async fn count_first_records_ever_filed_in(

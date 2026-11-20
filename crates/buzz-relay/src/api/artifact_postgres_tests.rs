@@ -2419,3 +2419,199 @@ async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
         .await;
     }
 }
+
+/// 2af0fed3, SPEC §3.3, §9.2 R8: a team that ever held a file is archived,
+/// never deleted, and the refusal says so. A file deleted by its `deleted`
+/// field counts, and so does one removed for good by a `kind:5` before its
+/// type was kept in order: "ever held". Control: a team that never held a
+/// file is deleted.
+/// Mutation: drop the `count_first_records_ever_filed_in` check → RED (the
+/// team whose only file was removed is deleted).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_team_that_ever_held_a_file_is_archived_not_deleted() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs();
+    let t = tag_of;
+    let delete_team = |team: &str, at: u64| signed(&f.owner, 9008, vec![t(&["h", team])], "", at);
+    let page = |team: &str, at: u64| {
+        let d = Uuid::new_v4().to_string();
+        let root = signed(
+            &f.owner,
+            30842,
+            vec![t(&["d", &d]), t(&["title", "P"]), t(&["h", team])],
+            "",
+            at,
+        );
+        (
+            format!("30842:{}:{d}", f.owner.public_key().to_hex()),
+            d,
+            root,
+        )
+    };
+
+    // Its only file deleted by its `deleted` field.
+    let marked = f.folder().await.to_string();
+    let (address, d, root) = page(&marked, now - 30);
+    f.publish(&root).await;
+    f.publish(&signed(
+        &f.owner,
+        1851,
+        vec![
+            t(&["a", &address]),
+            t(&["O", &d]),
+            t(&["h", &marked]),
+            t(&["field", "deleted"]),
+            t(&["value", "true"]),
+            t(&["prev", &root.id.to_hex()]),
+        ],
+        "",
+        now - 29,
+    ))
+    .await;
+    let (_, body) = f.try_publish(&delete_team(&marked, now - 28)).await;
+    assert!(
+        body["accepted"] != true
+            && body.to_string().contains("deleted ones included")
+            && body.to_string().contains("archive it instead"),
+        "{body}"
+    );
+
+    // Its only file removed for good by a kind:5, the old way.
+    let removed = f.folder().await.to_string();
+    let (address, _, root) = page(&removed, now - 20);
+    f.publish(&root).await;
+    f.publish(&signed(
+        &f.owner,
+        5,
+        vec![t(&["a", &address])],
+        "",
+        now - 19,
+    ))
+    .await;
+    let (_, body) = f.try_publish(&delete_team(&removed, now - 18)).await;
+    assert!(
+        body["accepted"] != true
+            && body
+                .to_string()
+                .contains("team held 1 file(s), since removed")
+            && body.to_string().contains("archive it instead"),
+        "{body}"
+    );
+
+    // Control: a team that never held a file is deleted.
+    let empty = f.folder().await.to_string();
+    f.publish(&delete_team(&empty, now - 10)).await;
+}
+
+/// 2af0fed3, SPEC §6.13: search finds a document by a word of its title,
+/// summary and current text, and a topic by its title and summary only: what
+/// an old topic's first record carries in `content` is not its words. A
+/// search naming no kinds answers from the types that are ready, so a type
+/// still being indexed never takes search away from the others.
+/// Mutation: give a topic `TEXT_FIELD` as its text slot → RED (the topic is
+/// found by its content); require every indexed type ready for a search with
+/// no kinds → RED (503 while topics are being indexed).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs();
+    let t = tag_of;
+    let h = f.home.to_string();
+    let me = f.owner.public_key().to_hex();
+    let d = Uuid::new_v4().to_string();
+    let page = signed(
+        &f.owner,
+        30842,
+        vec![
+            t(&["d", &d]),
+            t(&["title", "Wombatquux handbook"]),
+            t(&["summary", "about numbatzorp"]),
+            t(&["h", &h]),
+        ],
+        "",
+        now - 30,
+    );
+    f.publish(&page).await;
+    let a = format!("30842:{me}:{d}");
+    let text = |words: &str, prev: &Event, at: u64| {
+        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "id": "p1",
+            "content": [{"type": "text", "text": words}]}]})
+        .to_string();
+        signed(
+            &f.owner,
+            1851,
+            vec![
+                t(&["a", &a]),
+                t(&["O", &d]),
+                t(&["field", buzz_core::fields::TEXT_FIELD]),
+                t(&["value", &doc]),
+                t(&["h", &h]),
+                t(&["content-format", "estiva-blocks-1"]),
+                t(&["prev", &prev.id.to_hex()]),
+            ],
+            "",
+            at,
+        )
+    };
+    let old = text("the quollfizz rollout", &page, now - 29);
+    f.publish(&old).await;
+    f.publish(&text("the bilbyjinx rollout", &old, now - 28))
+        .await;
+    let topic_d = Uuid::new_v4().to_string();
+    let topic = signed(
+        &f.owner,
+        30840,
+        vec![
+            t(&["d", &topic_d]),
+            t(&["title", "Dingoplex planning"]),
+            t(&["h", &h]),
+        ],
+        "an old topic's potoroovex content",
+        now - 27,
+    );
+    f.publish(&topic).await;
+
+    let found = |body: &Value| -> Vec<String> {
+        body["matches"]
+            .as_array()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|m| m["a"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let search =
+        |kinds: Value, typed: &str| json!([{"fields": "newest", "kinds": kinds, "search": typed}]);
+
+    // Documents ready, topics still being indexed.
+    f.state
+        .file_search_ready
+        .mark(buzz_core::kind::KIND_DOCUMENT);
+    for typed in ["wombatq", "numbatz", "bilbyj"] {
+        let (status, body) = f.request("/query", search(json!([30842]), typed)).await;
+        assert!(status.is_success(), "{typed}: {body}");
+        assert_eq!(found(&body), vec![a.clone()], "{typed}: {body}");
+    }
+    let (status, body) = f.request("/query", search(json!([30842]), "quollf")).await;
+    assert!(status.is_success() && found(&body).is_empty(), "{body}");
+    let (status, body) = f.request("/query", search(json!([30840]), "dingop")).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+
+    // Topics ready: found by its title, never by its old content.
+    f.state.file_search_ready.mark(buzz_core::kind::KIND_FILE);
+    let topic_a = format!("30840:{me}:{topic_d}");
+    let (status, body) = f.request("/query", search(json!([30840]), "dingop")).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(found(&body), vec![topic_a], "{body}");
+    let (status, body) = f
+        .request("/query", search(json!([30840]), "potoroov"))
+        .await;
+    assert!(status.is_success() && found(&body).is_empty(), "{body}");
+}

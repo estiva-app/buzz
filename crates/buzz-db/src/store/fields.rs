@@ -658,20 +658,22 @@ impl Db {
         else {
             return Ok(None);
         };
+        let Some(root) = load_root(&mut conn, community, &file).await? else {
+            return Ok(None);
+        };
+        // Current in the file's own team only: a stray change filed in
+        // another team is folded by no reader, and saying it is kept would
+        // tell that team's admin the file exists.
         let current: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM file_field_heads \
-             WHERE community_id = $1 AND file = $2 AND change_id = $3)",
+             WHERE community_id = $1 AND file = $2 AND change_id = $3 AND folder = $4)",
         )
         .bind(community.as_uuid())
         .bind(address)
         .bind(event_id)
+        .bind(root.folder.as_deref().unwrap_or(""))
         .fetch_one(&mut *conn)
         .await?;
-        if !current {
-            return Ok(None);
-        }
-        Ok(load_root(&mut conn, community, &file)
-            .await?
-            .map(|root| (file.kind, root.folder, false)))
+        Ok(current.then_some((file.kind, root.folder, false)))
     }
 }

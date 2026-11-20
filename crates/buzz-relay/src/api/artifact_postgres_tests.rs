@@ -2283,7 +2283,7 @@ async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
         // the replaced title goes.
         let (_, body) = f.try_publish(&removal(&f.owner, &h, &root, now - 42)).await;
         assert!(
-            refused(&body, &format!("{noun}'s first record is never removed")),
+            refused(&body, &format!("{noun} is never removed for good")),
             "{noun}: {body}"
         );
         let (_, body) = f
@@ -2292,7 +2292,7 @@ async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
         assert!(
             refused(
                 &body,
-                &format!("the current change of {noun}'s field is never removed")
+                &format!("the current value of {noun}'s field is never removed")
             ),
             "{noun}: {body}"
         );
@@ -2345,13 +2345,13 @@ async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
             30850u16,
             "a project",
             "h",
-            "a project's first record is never removed",
+            "a project is never removed for good",
         ),
         (
             30851u16,
             "an issue",
             "h",
-            "an issue's first record is never removed",
+            "an issue is never removed for good",
         ),
     ] {
         let d = Uuid::new_v4().to_string();

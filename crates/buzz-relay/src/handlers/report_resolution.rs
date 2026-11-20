@@ -278,6 +278,21 @@ pub async fn resolve_report_with_enforcement(
         )));
     }
 
+    // Pre-claim guard: a delete never removes a file's first record or a
+    // field's current change (SPEC §9.2 R6). Refused here so the report stays
+    // `open`; `run_atomic_mutation` asks again for a recovered action.
+    if action == "delete" {
+        if let Some(target) = target_event_id_opt.as_deref() {
+            if let Some(reason) =
+                super::side_effects::file_removal_refusal(state, community_id, target)
+                    .await
+                    .map_err(|e| ResolutionError::Internal(e.to_string()))?
+            {
+                return Err(ResolutionError::InvalidAction(reason));
+            }
+        }
+    }
+
     let audit_action = enforcement_audit_action(action);
 
     // Claim: one transaction — audit row + action record + report CAS open→processing.

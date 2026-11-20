@@ -11742,9 +11742,18 @@ mod postgres_tests {
             if removed {
                 assert_eq!((status, live), (StatusCode::OK, 0), "{body}");
             } else {
-                assert_ne!(status, StatusCode::OK, "{body}");
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
                 assert_eq!(live, 1, "{body}");
                 assert!(body.to_string().contains("never removed"), "{body}");
+                // Refused before any action is recorded: nothing left failed.
+                let actions: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM relay_admin_actions WHERE report_community_id = $1",
+                )
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(actions, 0, "{body}");
             }
         }
     }

@@ -192,6 +192,23 @@ async fn direct_action(
                         code: "event_not_in_community",
                         message: "no such event in this community".into(),
                     })?;
+                // No file's first record or current change is removed (SPEC
+                // §9.2 R6): refused before the action is recorded, so nothing
+                // is left failed to cancel.
+                if let Some(reason) = crate::handlers::side_effects::file_removal_refusal(
+                    &state,
+                    tenant.community(),
+                    &target,
+                )
+                .await
+                .map_err(|_| ApiError::internal())?
+                {
+                    return Err(ApiError {
+                        status: StatusCode::CONFLICT,
+                        code: "file_is_kept",
+                        message: reason,
+                    });
+                }
                 channel = event.channel_id;
                 Ok((Some(event.event.pubkey.to_bytes().to_vec()), channel, until))
             }

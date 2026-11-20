@@ -570,6 +570,9 @@ async fn search_answer(
         f.remove(FIELDS_KEY);
         f.remove(SEARCH_KEY);
         f.insert("#d".to_owned(), json!(ids));
+        // The types searched, also when the filter named none: an event of
+        // another kind with a hit's `d` never takes its place in the read.
+        f.insert("kinds".to_owned(), json!(query.kinds));
         f.insert("limit".to_owned(), json!(hits.len()));
     }
     let mut roots: HashMap<FileAddress, (Value, ListedRoot)> =

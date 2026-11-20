@@ -4788,12 +4788,6 @@ fn author_delete_can_use_self_delete_path(author: &[u8], actor: &[u8], event: &E
 pub(crate) const ARTIFACT_REDACTION_ADMIN_ONLY: &str =
     "only an admin removes a file's save for good; to hide the file, save it as deleted";
 
-/// Why a kind 9005 may not remove an event of `target_kind`, if it may not:
-/// an artifact removal marker never, and an artifact save only by the home's
-/// owner or admin or a community steward (`actor_is_admin`). Upstream lets the
-/// save's author redact it too, and redacting the current save retires the
-/// file: nobody could restore it and a Folder delete would stop counting it.
-// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
 /// Why removing the event `target_id` is refused whoever asks (SPEC §9.2 R6,
 /// §6.5): it is a file's first record, or the current change of one of its
 /// fields, and its type is kept in order on its team. Every way a removal is
@@ -4817,18 +4811,24 @@ pub(crate) async fn file_removal_refusal(
             let noun = buzz_core::fields::file_noun(kind);
             if first_record {
                 format!(
-                    "invalid: {noun}'s first record is never removed; \
-                     {noun} is deleted by its deleted field"
+                    "invalid: {noun} is never removed for good; \
+                     delete it instead, so it can be restored"
                 )
             } else {
                 format!(
-                    "invalid: the current change of {noun}'s field is never removed; \
-                     set the field again first"
+                    "invalid: the current value of {noun}'s field is never removed; \
+                     change the field again first"
                 )
             }
         }))
 }
 
+/// Why a kind 9005 may not remove an event of `target_kind`, if it may not:
+/// an artifact removal marker never, and an artifact save only by the home's
+/// owner or admin or a community steward (`actor_is_admin`). Upstream lets the
+/// save's author redact it too, and redacting the current save retires the
+/// file: nobody could restore it and a Folder delete would stop counting it.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-file-is-an-artifact-the-relay-keeps-in-order.md
 fn artifact_redaction_refusal(target_kind: u16, actor_is_admin: bool) -> Option<&'static str> {
     match target_kind {
         45011 => Some("artifact removal markers cannot be deleted"),

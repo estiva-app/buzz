@@ -4224,12 +4224,11 @@ fn parse_file_change(event: &Event) -> Result<Option<buzz_core::fields::Change>,
     if event_kind_u32(event) != KIND_LL_CHANGE {
         return Ok(None);
     }
-    buzz_core::fields::parse_change(
-        &event.id.to_hex(),
-        event.created_at.as_secs() as i64,
-        &tag_lists(event),
-    )
-    .map_err(IngestError::Rejected)
+    let tags = tag_lists(event);
+    // The type it says is its file's (§6.2), asked of a new change only.
+    buzz_core::fields::check_said_type(&tags).map_err(IngestError::Rejected)?;
+    buzz_core::fields::parse_change(&event.id.to_hex(), event.created_at.as_secs() as i64, &tags)
+        .map_err(IngestError::Rejected)
 }
 
 /// The Company Folder is never archived (SPEC §3.4): a `kind:1851` on its

@@ -238,9 +238,43 @@ fn invalid(reason: &str) -> String {
 
 /// The type a change says for its file: its first `K` (§6.2). `None` for a
 /// change that says none, which is accepted: one written before the rule, or
-/// by a tab or an agent loaded before it.
+/// by a tab or an agent loaded before it. [`check_said_type`] has refused a
+/// change that says two, so the first is the only one.
 pub fn said_type(tags: &[Vec<String>]) -> Option<&str> {
     first_value(tags, "K")
+}
+
+/// Refuse a new change that says the wrong type for its file (§6.2): every
+/// `K` it carries is checked, since a `#K` read matches any of them, so a
+/// second one would put an issue's change in another type's read. A base
+/// kind's type is the kind's own name; a named file's is its first record's
+/// `k`, checked where that is read, and here only that it says one type.
+///
+/// Asked when a change arrives, never when a stored one is read: a reader
+/// does not drop a change for its `K`.
+pub fn check_said_type(tags: &[Vec<String>]) -> Result<(), String> {
+    let Some(file) = first_value(tags, "a").and_then(parse_file_address) else {
+        return Ok(());
+    };
+    let mut said = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "K"))
+        .map(|t| t.get(1).map_or("", String::as_str));
+    let Some(first) = said_type(tags) else {
+        return Ok(());
+    };
+    match base_type_of(file.kind) {
+        Some(base) => match said.find(|k| *k != base) {
+            Some(wrong) => Err(type_mismatch(wrong, base)),
+            None => Ok(()),
+        },
+        None => match said.find(|k| *k != first) {
+            Some(other) => Err(Code::TypeMismatch.refuse(format!(
+                "the change says its file is {first} and {other}, and a file has one type"
+            ))),
+            None => Ok(()),
+        },
+    }
 }
 
 /// The type of a base kind, by name (§6.1). `None` for a named file, whose
@@ -283,13 +317,6 @@ pub fn parse_change(
     let o = first_value(tags, "O");
     if o.is_some_and(|o| o != file.d) {
         return Err(invalid("a and O name different files"));
-    }
-    // The type it says for its file (§6.2): a base kind's is the kind's own.
-    // A named file's is its first record's `k`, checked where that is read.
-    if let (Some(said), Some(base)) = (said_type(tags), base_type_of(file.kind)) {
-        if said != base {
-            return Err(type_mismatch(said, base));
-        }
     }
     let field_tags: Vec<&Vec<String>> = named("field").collect();
     let set_tags: Vec<&Vec<String>> = named("set").collect();
@@ -919,15 +946,49 @@ mod tests {
         let says = |k: &str| tags(&[&["a", &a], &["O", D], &["K", k], &["field", "title"]]);
         let kind: u32 = a.split(':').next().unwrap().parse().unwrap();
         let own = base_type_of(kind).expect("the test's file is a base kind");
-        assert!(parse_change(&id(9), 1, &says(own)).unwrap().is_some());
+        assert_eq!(check_said_type(&says(own)), Ok(()));
         let several = tags(&[&["a", &a], &["O", D], &["K", own], &["set", "title", "x"]]);
-        assert!(parse_change(&id(9), 1, &several).unwrap().is_some());
+        assert_eq!(check_said_type(&several), Ok(()));
         let wrong = BASE_TYPES.iter().find(|t| **t != own).unwrap();
-        let err = parse_change(&id(9), 1, &says(wrong)).unwrap_err();
+        let err = check_said_type(&says(wrong)).unwrap_err();
         assert!(err.starts_with("invalid: type-mismatch: "), "{err}");
         assert_eq!(Code::of(&err), Some(Code::TypeMismatch));
+        // A second `K` is checked too: a `#K` read matches any of them.
+        let two = tags(&[
+            &["a", &a],
+            &["O", D],
+            &["K", own],
+            &["K", wrong],
+            &["field", "title"],
+        ]);
+        assert_eq!(
+            Code::of(&check_said_type(&two).unwrap_err()),
+            Some(Code::TypeMismatch)
+        );
         let none = tags(&[&["a", &a], &["O", D], &["field", "title"]]);
-        assert!(parse_change(&id(9), 1, &none).unwrap().is_some());
+        assert_eq!(check_said_type(&none), Ok(()));
+        // A named file's type is not known here; saying two is refused.
+        let named = format!("30852:{PK}:{D}");
+        let one = tags(&[
+            &["a", &named],
+            &["O", D],
+            &["K", "acme.invoice"],
+            &["field", "title"],
+        ]);
+        assert_eq!(check_said_type(&one), Ok(()));
+        let both = tags(&[
+            &["a", &named],
+            &["O", D],
+            &["K", "acme.invoice"],
+            &["K", "osnova.issue"],
+            &["field", "title"],
+        ]);
+        assert_eq!(
+            Code::of(&check_said_type(&both).unwrap_err()),
+            Some(Code::TypeMismatch)
+        );
+        // A stored change is read whatever its `K` says: a reader drops none for it.
+        assert!(parse_change(&id(9), 1, &says(wrong)).unwrap().is_some());
         // Not a file kind: not ours.
         let other = tags(&[&["a", &format!("30023:{PK}:x")], &["field", "title"]]);
         assert_eq!(parse_change(&id(9), 1, &other).unwrap(), None);

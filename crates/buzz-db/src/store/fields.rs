@@ -74,6 +74,34 @@ fn parse_rows(rows: Vec<LightRow>) -> Vec<Change> {
         .collect()
 }
 
+/// The type a named file's live first record says in its `k` (§6.1).
+async fn named_type(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    file: &FileAddress,
+) -> Result<Option<String>> {
+    let Ok(pubkey) = hex::decode(&file.pubkey) else {
+        return Ok(None);
+    };
+    let row: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT tags FROM events \
+         WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+         AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(community.as_uuid())
+    .bind(file.kind as i32)
+    .bind(pubkey)
+    .bind(&file.d)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(|(tags,)| {
+        tags_of(tags)
+            .into_iter()
+            .find(|t| t.first().is_some_and(|n| n == "k"))
+            .and_then(|t| t.get(1).cloned())
+    }))
+}
+
 /// The live first record at `file`'s address (the newest version, NIP-01).
 async fn load_root(
     conn: &mut sqlx::PgConnection,
@@ -331,6 +359,26 @@ pub(crate) async fn insert_change_checked(
     if let Some(reason) = refusal(change, root.as_ref(), &changes, fence) {
         tx.rollback().await?;
         return Ok(unchanged(ChangeWriteStatus::Refused(reason)));
+    }
+    // A named file's type is its first record's `k` (§6.1): a change that
+    // says another is refused (§6.2). Only for a change that folds, so one
+    // from another Folder learns nothing about the file.
+    if change.file.kind == KIND_NAMED_FILE
+        && root
+            .as_ref()
+            .is_some_and(|root| fields::folds_into(change, root))
+    {
+        let event_tags: Vec<Vec<String>> =
+            event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        if let Some(said) = fields::said_type(&event_tags) {
+            let is = named_type(tx.conn(), community, &change.file).await?;
+            if let Some(is) = is.filter(|is| is != said) {
+                tx.rollback().await?;
+                return Ok(unchanged(ChangeWriteStatus::Refused(
+                    fields::type_mismatch(said, &is),
+                )));
+            }
+        }
     }
 
     let (stored, inserted) =

@@ -46,6 +46,8 @@ pub enum Code {
     /// A `kind:5` names a file of a type kept in order, or one of its
     /// changes; the file's `deleted` field deletes it (§6.5).
     DeleteByField,
+    /// A change's `K` is not the type of the file its `a` names (§6.2).
+    TypeMismatch,
 }
 
 impl Code {
@@ -66,6 +68,7 @@ impl Code {
             Self::RequiresPrev => "requires-prev",
             Self::TextIsAChange => "text-is-a-change",
             Self::DeleteByField => "delete-by-field",
+            Self::TypeMismatch => "type-mismatch",
         }
     }
 
@@ -101,6 +104,7 @@ impl Code {
             Self::RequiresPrev,
             Self::TextIsAChange,
             Self::DeleteByField,
+            Self::TypeMismatch,
         ]
         .into_iter()
         .find(|code| {

@@ -236,6 +236,30 @@ fn invalid(reason: &str) -> String {
     format!("invalid: {reason}")
 }
 
+/// The type a change says for its file: its first `K` (§6.2). `None` for a
+/// change that says none, which is accepted: one written before the rule, or
+/// by a tab or an agent loaded before it.
+pub fn said_type(tags: &[Vec<String>]) -> Option<&str> {
+    first_value(tags, "K")
+}
+
+/// The type of a base kind, by name (§6.1). `None` for a named file, whose
+/// type is its first record's `k`.
+pub fn base_type_of(kind: u32) -> Option<&'static str> {
+    IN_ORDER_TYPES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, name)| *name)
+}
+
+/// The refusal of a change whose `K` is not its file's type (§6.2).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-refuses-a-change-that-says-the-wrong-type.md
+pub fn type_mismatch(said: &str, is: &str) -> String {
+    Code::TypeMismatch.refuse(format!(
+        "the change says its file is {said}, and the file is {is}"
+    ))
+}
+
 /// Parse a `kind:1851` change from its tags. `Ok(None)` when its first `a` does
 /// not name a file of [`FILE_KINDS`], which this module does not keep. `Err`
 /// carries an `invalid:` refusal for a change shaped against §6.2: both forms,
@@ -259,6 +283,13 @@ pub fn parse_change(
     let o = first_value(tags, "O");
     if o.is_some_and(|o| o != file.d) {
         return Err(invalid("a and O name different files"));
+    }
+    // The type it says for its file (§6.2): a base kind's is the kind's own.
+    // A named file's is its first record's `k`, checked where that is read.
+    if let (Some(said), Some(base)) = (said_type(tags), base_type_of(file.kind)) {
+        if said != base {
+            return Err(type_mismatch(said, base));
+        }
     }
     let field_tags: Vec<&Vec<String>> = named("field").collect();
     let set_tags: Vec<&Vec<String>> = named("set").collect();
@@ -882,6 +913,21 @@ mod tests {
                 "{err} / {expect}"
             );
         }
+        // The type it says is its file's (§6.2): the kind's own name is taken,
+        // in either form; another type's is refused with the code; none is
+        // taken, as a writer loaded before the rule sends it.
+        let says = |k: &str| tags(&[&["a", &a], &["O", D], &["K", k], &["field", "title"]]);
+        let kind: u32 = a.split(':').next().unwrap().parse().unwrap();
+        let own = base_type_of(kind).expect("the test's file is a base kind");
+        assert!(parse_change(&id(9), 1, &says(own)).unwrap().is_some());
+        let several = tags(&[&["a", &a], &["O", D], &["K", own], &["set", "title", "x"]]);
+        assert!(parse_change(&id(9), 1, &several).unwrap().is_some());
+        let wrong = BASE_TYPES.iter().find(|t| **t != own).unwrap();
+        let err = parse_change(&id(9), 1, &says(wrong)).unwrap_err();
+        assert!(err.starts_with("invalid: type-mismatch: "), "{err}");
+        assert_eq!(Code::of(&err), Some(Code::TypeMismatch));
+        let none = tags(&[&["a", &a], &["O", D], &["field", "title"]]);
+        assert!(parse_change(&id(9), 1, &none).unwrap().is_some());
         // Not a file kind: not ours.
         let other = tags(&[&["a", &format!("30023:{PK}:x")], &["field", "title"]]);
         assert_eq!(parse_change(&id(9), 1, &other).unwrap(), None);

@@ -124,6 +124,9 @@ zeroize = "1.8"
 # Concurrent data structures
 dashmap = "6"
 moka    = { version = "0.12", features = ["sync"] }
+
+# NIP-77 set reconciliation (the reference implementation, by its author)
+negentropy = "0.5.2"
 arc-swap = "1"
 lru     = "0.16"
 

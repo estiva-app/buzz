@@ -23,7 +23,7 @@ use crate::protocol::RelayMessage;
 use crate::state::AppState;
 use crate::subscription::SubscriptionScope;
 
-use super::read_scope::{refusal, FilterRead, ReadRefusal, ReadScope};
+use super::read_scope::{refusal, FilterRead, ReadScope};
 
 const MAX_SUBSCRIPTIONS: usize = 1024;
 
@@ -213,20 +213,7 @@ pub async fn handle_req(
     // the fan_out() invariant in subscription.rs.
     if channel_id.is_none() {
         if let Some(refused) = refusal(&filters, &hex::encode(&pubkey_bytes)) {
-            conn.send(RelayMessage::closed(
-                &sub_id,
-                match refused {
-                    ReadRefusal::PGated => {
-                        "restricted: p-gated events require #p matching your pubkey"
-                    }
-                    ReadRefusal::Engram => {
-                        "restricted: agent-engram reads require authors=[self] or #p=[self]"
-                    }
-                    ReadRefusal::AuthorOnly => {
-                        "restricted: author-only kinds require authors=[self]"
-                    }
-                },
-            ));
+            conn.send(RelayMessage::closed(&sub_id, refused.socket_reason()));
             return;
         }
     }
@@ -1499,7 +1486,7 @@ pub(crate) fn db_read_closed_reason(e: &buzz_db::DbError) -> &'static str {
     }
 }
 
-fn extract_channel_id_from_filters(filters: &[Filter]) -> Option<uuid::Uuid> {
+pub(crate) fn extract_channel_id_from_filters(filters: &[Filter]) -> Option<uuid::Uuid> {
     let mut found_id: Option<uuid::Uuid> = None;
     for f in filters {
         let mut filter_has_channel = false;

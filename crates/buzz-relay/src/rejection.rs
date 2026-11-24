@@ -19,6 +19,9 @@ pub(crate) enum RejectionTarget<'a> {
     Subscription(&'a str),
     /// An EVENT names the event it submitted.
     Event(nostr::EventId),
+    /// A NIP-77 frame names its reconciliation, whose ids are not REQ's: a
+    /// `CLOSED` on it would close the client's REQ of the same id.
+    Reconciliation(&'a str),
     /// No per-request correlation exists — connection-scoped notice.
     Connection,
 }
@@ -30,6 +33,10 @@ pub(crate) fn rejection_target_for(msg: &ClientMessage) -> RejectionTarget<'_> {
             RejectionTarget::Subscription(sub_id.as_str())
         }
         ClientMessage::Event(event) => RejectionTarget::Event(event.id),
+        ClientMessage::NegOpen { sub_id, .. }
+        | ClientMessage::NegMsg { sub_id, .. }
+        | ClientMessage::NegInvalid { sub_id, .. }
+        | ClientMessage::NegClose(sub_id) => RejectionTarget::Reconciliation(sub_id.as_str()),
         _ => RejectionTarget::Connection,
     }
 }
@@ -40,6 +47,7 @@ pub(crate) fn request_rejection_message(target: RejectionTarget<'_>, reason: &st
     match target {
         RejectionTarget::Subscription(sub_id) => RelayMessage::closed(sub_id, reason),
         RejectionTarget::Event(event_id) => RelayMessage::ok(&event_id.to_hex(), false, reason),
+        RejectionTarget::Reconciliation(sub_id) => RelayMessage::neg_err(sub_id, reason),
         RejectionTarget::Connection => RelayMessage::notice(reason),
     }
 }
@@ -52,7 +60,14 @@ pub(crate) async fn enforce_ws_admission(
     state: &AppState,
 ) -> bool {
     let is_event = matches!(msg, ClientMessage::Event(_));
-    if !is_event && !matches!(msg, ClientMessage::Req { .. } | ClientMessage::Count { .. }) {
+    // A reconciliation counts once, at its opening, like the question it
+    // replaces; its rounds and its close are free (Miky, 2026-11-23).
+    if !is_event
+        && !matches!(
+            msg,
+            ClientMessage::Req { .. } | ClientMessage::Count { .. } | ClientMessage::NegOpen { .. }
+        )
+    {
         return true;
     }
 

@@ -38,6 +38,10 @@ pub mod moderation_authz;
 pub mod moderation_commands;
 /// Relay-signed moderation notice DMs.
 pub mod moderation_notices;
+/// NIP-77 set reconciliation: a copy learns what it is missing and what is gone.
+pub(crate) mod neg;
+#[cfg(test)]
+mod neg_postgres_tests;
 /// Product-feedback validation + deployment sidecar persistence.
 pub mod product_feedback;
 #[allow(dead_code, missing_docs)]

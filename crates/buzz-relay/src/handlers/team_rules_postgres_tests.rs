@@ -662,7 +662,16 @@ async fn new_topic_with_root(
 ) -> (String, String, String) {
     let d = Uuid::new_v4().to_string();
     let tags: [&[&str]; 3] = [&["d", &d], &["h", h], &["title", "topic"]];
-    let made = send(state, tenant, keys, 30840, &tags).await;
+    // A second old, so a change made now sorts after it by time, never by
+    // which id happens to be larger (§6.2).
+    let root = EventBuilder::new(Kind::Custom(30840), "")
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .custom_created_at(nostr::Timestamp::from(
+            nostr::Timestamp::now().as_secs() - 1,
+        ))
+        .sign_with_keys(keys)
+        .expect("sign");
+    let made = ingest_event(state, tenant, root, http_auth(keys)).await;
     accepted(&made);
     let address = format!("30840:{}:{d}", keys.public_key().to_hex());
     (d, address, made.expect("made").event_id)

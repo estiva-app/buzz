@@ -1,16 +1,12 @@
 //! NIP-45 COUNT handler — aggregate queries with channel access enforcement.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use nostr::Filter;
 use tracing::warn;
 
 use crate::connection::{AuthState, ConnectionState};
-use crate::handlers::req::{
-    event_visible_to_reader, filter_can_match_result_gated_kinds,
-    filter_can_match_shared_gated_kinds, result_gated_count_safe_for_pushdown,
-};
+use crate::handlers::read_scope::{refusal, CountError, CountRoute, ReadRefusal, ReadScope};
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
 
@@ -38,90 +34,48 @@ pub async fn handle_count(
         }
     };
 
-    // P-gated kinds (gift wraps, member notifications, observer frames) require
-    // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
-    let authed_pubkey_hex = hex::encode(&pubkey_bytes);
-    if !super::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
+    // P-gated, agent-engram and author-only kinds — the same gates as every read.
+    if let Some(refused) = refusal(&filters, &hex::encode(&pubkey_bytes)) {
         conn.send(RelayMessage::closed(
             &sub_id,
-            "restricted: p-gated kinds require #p tag matching your pubkey",
-        ));
-        return;
-    }
-    if !super::req::engram_filters_authorized(&filters, &authed_pubkey_hex) {
-        conn.send(RelayMessage::closed(
-            &sub_id,
-            "restricted: agent-engram reads require authors=[self] or #p=[self]",
-        ));
-        return;
-    }
-    if !super::req::author_only_filters_authorized(&filters, &authed_pubkey_hex) {
-        conn.send(RelayMessage::closed(
-            &sub_id,
-            "restricted: author-only kinds require authors=[self]",
+            match refused {
+                ReadRefusal::PGated => {
+                    "restricted: p-gated kinds require #p tag matching your pubkey"
+                }
+                ReadRefusal::Engram => {
+                    "restricted: agent-engram reads require authors=[self] or #p=[self]"
+                }
+                ReadRefusal::AuthorOnly => "restricted: author-only kinds require authors=[self]",
+            },
         ));
         return;
     }
 
-    let requested_channel_sets =
-        match super::req::extract_channel_ids_from_filters_limited(&filters) {
-            Ok(_) => filters
-                .iter()
-                .map(|filter| {
-                    super::req::extract_channel_ids_from_filters(std::slice::from_ref(filter))
-                })
-                .collect::<Vec<_>>(),
-            Err(()) => {
-                conn.send(RelayMessage::closed(
-                    &sub_id,
-                    "restricted: too many explicit channels",
-                ));
-                return;
-            }
-        };
-
-    // Get channels this user can access — same enforcement as WS REQ handler.
-    let mut accessible_channels = match state
-        .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            warn!(sub_id = %sub_id, "Failed to get accessible channels: {e}");
-            conn.send(RelayMessage::closed(
-                &sub_id,
-                super::req::db_error_closed_reason(&e),
-            ));
-            return;
-        }
-    };
-    // Narrow to the token's channel scope, mirroring the WS REQ handler. Without
-    // this, a scoped token would COUNT events in channels outside its scope via
-    // the no-channel-filter SQL pushdown below (which counts every accessible
-    // channel). The per-filter targeted-channel repair is bounded by the same
-    // scope through `confirm_requested_channel_access`'s `token_channel_ids` argument.
-    if let Some(allowed) = token_channel_ids.as_deref() {
-        accessible_channels.retain(|channel_id| allowed.contains(channel_id));
+    if super::req::extract_channel_ids_from_filters_limited(&filters).is_err() {
+        conn.send(RelayMessage::closed(
+            &sub_id,
+            "restricted: too many explicit channels",
+        ));
+        return;
     }
-    // Named-only channels (system, and types added later) are outside
-    // `accessible_channels`; a filter that names one counts it in its own
-    // scope only, as in the WS REQ handler.
-    let mut named_only = match super::system_channels::readable_named_only_channels_for_filters(
+
+    // Who can read what, as for a REQ: a scoped sign-in's narrowing, named-only
+    // channels, and an uncached confirmation of every channel a filter names.
+    let scope = match ReadScope::resolve(
         &state,
         conn.tenant.community(),
         &pubkey_bytes,
+        token_channel_ids,
         &filters,
-        &accessible_channels,
-        token_channel_ids.as_deref(),
     )
     .await
     {
-        Ok(ids) => ids,
+        Ok(scope) => scope,
         Err(e) => {
-            warn!(sub_id = %sub_id, "Failed to get readable named-only channels: {e}");
+            warn!(sub_id = %sub_id, step = ?e.step, "Failed to resolve read scope: {}", e.error);
             conn.send(RelayMessage::closed(
                 &sub_id,
-                super::req::db_error_closed_reason(&e),
+                super::req::db_error_closed_reason(&e.error),
             ));
             return;
         }
@@ -149,240 +103,32 @@ pub async fn handle_count(
         }
     };
 
-    // For each filter, count matching events with channel access enforcement.
+    // Each filter counts what a REQ with it would hand over; a filter naming
+    // only channels the reader may not read counts nothing.
+    let route = CountRoute {
+        exact: "count_req",
+        fallback: "count_req_fallback",
+    };
     let mut total: u64 = 0;
-    for (filter, requested_channels) in filters.iter().zip(requested_channel_sets) {
-        // Determine if this filter can match author-only kinds — if so, the
-        // fast-path count_events() cannot be used because it doesn't do
-        // per-event author filtering.
-        let needs_author_only_filtering = super::req::filter_can_match_author_only_kinds(filter);
-        // Determine if this filter can match a shared-gated kind (30175, 30178)
-        // — if so, the fast path must be bypassed because it has no per-event
-        // shared-tag check. A fast count over those kinds would include foreign
-        // unshared events, leaking the existence of private agent activity.
-        let needs_shared_gate_filtering = filter_can_match_shared_gated_kinds(filter);
-        // Determine if this filter can match result-gated kinds (`RESULT_GATED_KINDS`)
-        // that require a per-event owner check. When the fast SQL path would
-        // count matching rows without calling reader_authorized_for_event, a
-        // non-owner learns the existence of events they are not allowed to see.
-        // The only safe pushdown is when #p is pinned to the authenticated
-        // reader's own pubkey.
-        let needs_result_gated_filtering = filter_can_match_result_gated_kinds(filter)
-            && !result_gated_count_safe_for_pushdown(filter, &authed_pubkey_hex);
-
-        if let Some(requested_channels) = requested_channels {
-            let repaired_from = accessible_channels.len();
-            if let Err(e) = super::req::confirm_requested_channel_access(
-                &state,
-                conn.tenant.community(),
-                &pubkey_bytes,
-                &requested_channels,
-                token_channel_ids.as_deref(),
-                &mut accessible_channels,
-                named_only.ids(),
-            )
-            .await
-            {
-                warn!(sub_id = %sub_id, "Channel membership confirmation failed: {e}");
+    for filter in &filters {
+        let Some(read) = scope.read(filter, conn.tenant.community()) else {
+            continue;
+        };
+        match scope.count(&state, filter, &read, route).await {
+            Ok(n) => total += n,
+            Err(CountError::TooBroad) => {
                 conn.send(RelayMessage::closed(
                     &sub_id,
-                    super::req::db_error_closed_reason(&e),
+                    "restricted: count filter requires narrower constraints",
                 ));
                 return;
             }
-            if let Err(e) = super::system_channels::keep_repaired_named_only_channels_named(
-                &state,
-                conn.tenant.community(),
-                &mut accessible_channels,
-                repaired_from,
-                &mut named_only,
-            )
-            .await
-            {
-                warn!(sub_id = %sub_id, "Failed to classify repaired channels: {e}");
+            Err(CountError::Db(e)) => {
                 conn.send(RelayMessage::closed(
                     &sub_id,
-                    super::req::db_error_closed_reason(&e),
+                    super::req::db_read_closed_reason(&e),
                 ));
                 return;
-            }
-            let filter_scope = super::system_channels::filter_channel_scope(
-                filter,
-                &accessible_channels,
-                &named_only,
-            );
-            let scope: HashSet<_> = filter_scope.iter().collect();
-            let authorized_requested: Vec<_> = requested_channels
-                .iter()
-                .copied()
-                .filter(|channel_id| scope.contains(channel_id))
-                .collect();
-            if authorized_requested.is_empty() {
-                continue;
-            }
-            // Preserve the original explicit multi-channel shape even when
-            // authorization narrows it to one channel. The helper must write
-            // that intersection into `channel_ids`; synthesizing `Some(A)` here
-            // would leave a query built from multi-#h completely unscoped.
-            let ch_id = (requested_channels.len() == 1).then_some(authorized_requested[0]);
-            // Channel is accessible — count with pushability check.
-            let mut query = super::req::build_event_query_from_filter(
-                filter,
-                &pubkey_bytes,
-                &state,
-                conn.tenant.community(),
-            )
-            .await;
-            super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
-            // Shared-gated visibility pushdown: pre-filter the fallback
-            // query_events candidate page before ORDER/LIMIT.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
-            if super::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
-                && !needs_result_gated_filtering
-                && !needs_shared_gate_filtering
-            {
-                match state.db.count_events_routed("count_req", &query).await {
-                    Ok(n) => total += n as u64,
-                    Err(e) => {
-                        conn.send(RelayMessage::closed(
-                            &sub_id,
-                            super::req::db_read_closed_reason(&e),
-                        ));
-                        return;
-                    }
-                }
-            } else {
-                // Fallback: query + post-filter for non-pushable constraints.
-                let mut q = query;
-                super::req::apply_count_fallback_limit(&mut q);
-                match state
-                    .db
-                    .query_events_routed_bounded("count_req_fallback", &q)
-                    .await
-                {
-                    Ok(stored_events) => {
-                        if super::req::count_fallback_exceeded(stored_events.len()) {
-                            metrics::counter!("buzz_count_fallback_rejections_total").increment(1);
-                            conn.send(RelayMessage::closed(
-                                &sub_id,
-                                "restricted: count filter requires narrower constraints",
-                            ));
-                            return;
-                        }
-                        for se in stored_events {
-                            if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
-                            {
-                                continue;
-                            }
-                            if !event_visible_to_reader(&se.event, &pubkey_bytes) {
-                                continue;
-                            }
-                            total += 1;
-                        }
-                    }
-                    Err(e) => {
-                        conn.send(RelayMessage::closed(
-                            &sub_id,
-                            super::req::db_read_closed_reason(&e),
-                        ));
-                        return;
-                    }
-                }
-            }
-        } else {
-            // No channel filter — use SQL-level channel_ids pushdown to count
-            // only events in accessible channels (+ global events).
-            //
-            // If the filter has generic tags beyond what SQL can push down
-            // (#h, #p single, #d single, #e), we must fall back to
-            // query + post-filter to avoid overcounting.
-            let mut query = super::req::build_event_query_from_filter(
-                filter,
-                &pubkey_bytes,
-                &state,
-                conn.tenant.community(),
-            )
-            .await;
-            query.channel_ids = Some(
-                super::system_channels::filter_channel_scope(
-                    filter,
-                    &accessible_channels,
-                    &named_only,
-                )
-                .into_owned(),
-            );
-            // Shared-gated visibility pushdown for the fallback query_events path.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
-            if super::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
-                && !needs_result_gated_filtering
-                && !needs_shared_gate_filtering
-            {
-                query.limit = None; // COUNT doesn't need a row limit
-                match state.db.count_events_routed("count_req", &query).await {
-                    Ok(n) => total += n as u64,
-                    Err(e) => {
-                        conn.send(RelayMessage::closed(
-                            &sub_id,
-                            super::req::db_read_closed_reason(&e),
-                        ));
-                        return;
-                    }
-                }
-            } else {
-                // Fallback: query a bounded candidate set + post-filter.
-                super::req::apply_count_fallback_limit(&mut query);
-                match state
-                    .db
-                    .query_events_routed_bounded("count_req_fallback", &query)
-                    .await
-                {
-                    Ok(stored_events) => {
-                        if super::req::count_fallback_exceeded(stored_events.len()) {
-                            metrics::counter!("buzz_count_fallback_rejections_total").increment(1);
-                            conn.send(RelayMessage::closed(
-                                &sub_id,
-                                "restricted: count filter requires narrower constraints",
-                            ));
-                            return;
-                        }
-                        for se in stored_events {
-                            if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
-                            {
-                                continue;
-                            }
-                            if !event_visible_to_reader(&se.event, &pubkey_bytes) {
-                                continue;
-                            }
-                            total += 1;
-                        }
-                    }
-                    Err(e) => {
-                        conn.send(RelayMessage::closed(
-                            &sub_id,
-                            super::req::db_read_closed_reason(&e),
-                        ));
-                        return;
-                    }
-                }
             }
         }
     }

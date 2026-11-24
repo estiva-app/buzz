@@ -274,14 +274,19 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
     f.publish(&delete).await;
     // WebSocket replay's production filter-to-query and store seams.
     let filter = serde_json::from_value(json!({"kinds":[45010],"#h":[f.home],"since":0})).unwrap();
-    let query = crate::handlers::req::build_event_query_from_filter(
-        &filter,
-        f.owner.public_key().as_bytes(),
+    let scope = crate::handlers::read_scope::ReadScope::resolve(
         &f.state,
         f.community,
+        f.owner.public_key().as_bytes(),
+        None,
+        std::slice::from_ref(&filter),
     )
-    .await;
-    let replay = f.state.db.query_events(&query).await.unwrap();
+    .await
+    .unwrap();
+    let read = scope
+        .read(&filter, f.community)
+        .expect("the owner reads home");
+    let replay = f.state.db.query_events(&read.query).await.unwrap();
     assert_eq!(replay.len(), 1);
     assert_eq!(replay[0].event.id, delete.id);
     for path in ["/query", "/count"] {

@@ -1,0 +1,442 @@
+//! Who can read what, worked out in one place.
+//!
+//! Every answer the relay gives to a read asks [`ReadScope`]: a REQ (its
+//! stored history and the scope its live subscription keeps), a COUNT,
+//! `POST /query` and `POST /count`. It decides, for one reader and one
+//! request:
+//!
+//! - which filters are refused outright ([`refusal`]): p-gated, agent-engram
+//!   and author-only kinds;
+//! - which channels the reader may read: the accessible-channel cache,
+//!   narrowed by a channel-scoped sign-in, plus the named-only channels a
+//!   filter adds by naming them, with every requested channel the cache does
+//!   not grant confirmed uncached ([`ReadScope::resolve`]);
+//! - the SQL each filter runs, scoped to those channels before `LIMIT`
+//!   ([`ReadScope::read`]);
+//! - whether a stored row may be handed over ([`ReadScope::admits`]);
+//! - and from those, a filter's readable set as `(created_at, id)` pairs
+//!   ([`ReadScope::readable`]) and its exact count ([`ReadScope::count`]).
+//!
+//! A new kind of answer uses these and cannot apply the rule differently.
+//! Why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-copy-on-the-device-catches-up-with-nip-77.md
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use buzz_core::filter::filters_match;
+use buzz_core::tenant::CommunityId;
+use buzz_core::StoredEvent;
+use buzz_db::EventQuery;
+use nostr::Filter;
+use uuid::Uuid;
+
+use super::req::{
+    apply_channel_scope_to_query, apply_count_fallback_limit, author_only_filters_authorized,
+    confirm_requested_channel_access, count_fallback_exceeded, engram_filters_authorized,
+    event_visible_to_reader, extract_channel_ids_from_filters, filter_can_match_author_only_kinds,
+    filter_can_match_result_gated_kinds, filter_can_match_shared_gated_kinds,
+    filter_fully_pushable, filter_to_query_params, filters_are_nip43_membership_only,
+    p_gated_filters_authorized, result_gated_count_safe_for_pushdown,
+};
+use super::system_channels::{
+    filter_channel_scope, keep_repaired_named_only_channels_named,
+    readable_named_only_channels_for_filters, NamedOnlyChannels,
+};
+use crate::state::AppState;
+use crate::subscription::ReaderScope;
+
+/// Why a request is refused before anything is read. Each surface words it
+/// in its own established text (a CLOSED reason or an HTTP 403 body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadRefusal {
+    /// A p-gated kind without `#p` set to the reader.
+    PGated,
+    /// An agent-engram read without `authors` or `#p` set to the reader.
+    Engram,
+    /// An author-only kind without `authors` set to the reader.
+    AuthorOnly,
+}
+
+/// The filter-level gates every read applies before resolving any scope.
+pub(crate) fn refusal(filters: &[Filter], reader_hex: &str) -> Option<ReadRefusal> {
+    if !p_gated_filters_authorized(filters, reader_hex) {
+        Some(ReadRefusal::PGated)
+    } else if !engram_filters_authorized(filters, reader_hex) {
+        Some(ReadRefusal::Engram)
+    } else if !author_only_filters_authorized(filters, reader_hex) {
+        Some(ReadRefusal::AuthorOnly)
+    } else {
+        None
+    }
+}
+
+/// Which lookup failed while resolving a reader's scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveStep {
+    /// The accessible-channel cache.
+    Accessible,
+    /// The named-only channels a filter names.
+    NamedOnly,
+    /// The uncached confirmation of a requested channel.
+    Confirm,
+    /// Sorting a confirmed channel into named-only or implicit.
+    Classify,
+}
+
+impl ResolveStep {
+    /// The prefix the HTTP bridge has always put on this lookup's 500 body.
+    pub(crate) fn http_label(self) -> &'static str {
+        match self {
+            Self::Accessible => "channel access lookup",
+            Self::NamedOnly | Self::Classify => "named-only channel access lookup",
+            Self::Confirm => "channel membership confirmation",
+        }
+    }
+}
+
+/// A failed scope lookup: which step, and the database error.
+#[derive(Debug)]
+pub(crate) struct ResolveError {
+    pub(crate) step: ResolveStep,
+    pub(crate) error: buzz_db::DbError,
+}
+
+/// One filter's stored read: the SQL it runs and the channels its rows must
+/// come from.
+#[derive(Debug, Clone)]
+pub(crate) struct FilterRead {
+    /// The query, scoped before `LIMIT`. Callers may add surface-specific
+    /// paging (`before_id`, `offset`) or extension tags; never widen it.
+    pub(crate) query: EventQuery,
+    /// The one channel the filter names, if it names exactly one it may read.
+    pub(crate) channel: Option<Uuid>,
+    scope: Vec<Uuid>,
+}
+
+/// Metric labels for one surface's COUNT queries.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CountRoute {
+    /// The exact SQL `COUNT` path.
+    pub(crate) exact: &'static str,
+    /// The bounded candidate read that is post-filtered in Rust.
+    pub(crate) fallback: &'static str,
+}
+
+/// Why a COUNT could not be answered.
+#[derive(Debug)]
+pub(crate) enum CountError {
+    /// A post-filtered count would inspect more candidates than allowed.
+    TooBroad,
+    /// The database failed.
+    Db(buzz_db::DbError),
+}
+
+/// What one reader may read for one request.
+#[derive(Debug, Clone)]
+pub(crate) struct ReadScope {
+    reader: Vec<u8>,
+    reader_hex: String,
+    token_channel_ids: Option<Vec<Uuid>>,
+    accessible: Vec<Uuid>,
+    named_only: NamedOnlyChannels,
+    confirmed: Vec<(Uuid, bool)>,
+}
+
+impl ReadScope {
+    /// Resolve `reader`'s channels for `filters`: the cached accessible set
+    /// narrowed to `token_channel_ids`, the named-only channels the filters
+    /// name, and every channel a filter's `#h` requests that the cache does
+    /// not grant, confirmed uncached so a just-added member reads at once.
+    pub(crate) async fn resolve(
+        state: &AppState,
+        community: CommunityId,
+        reader: &[u8],
+        token_channel_ids: Option<Vec<Uuid>>,
+        filters: &[Filter],
+    ) -> Result<Self, ResolveError> {
+        let fail = |step| move |error| ResolveError { step, error };
+        // A NIP-43 membership snapshot is stored globally: no channel to resolve.
+        let mut accessible = if filters_are_nip43_membership_only(filters) {
+            metrics::counter!("buzz_req_global_access_resolution_skips_total", "kind" => "13534")
+                .increment(1);
+            Vec::new()
+        } else {
+            state
+                .get_accessible_channel_ids_cached(community, reader)
+                .await
+                .map_err(fail(ResolveStep::Accessible))?
+        };
+        if let Some(allowed) = token_channel_ids.as_deref() {
+            accessible.retain(|channel_id| allowed.contains(channel_id));
+        }
+        let named_only = readable_named_only_channels_for_filters(
+            state,
+            community,
+            reader,
+            filters,
+            &accessible,
+            token_channel_ids.as_deref(),
+        )
+        .await
+        .map_err(fail(ResolveStep::NamedOnly))?;
+        let mut scope = Self::from_lookups(reader, token_channel_ids, accessible, named_only);
+        scope.confirm_requested(state, community, filters).await?;
+        Ok(scope)
+    }
+
+    fn from_lookups(
+        reader: &[u8],
+        token_channel_ids: Option<Vec<Uuid>>,
+        accessible: Vec<Uuid>,
+        named_only: NamedOnlyChannels,
+    ) -> Self {
+        Self {
+            reader: reader.to_vec(),
+            reader_hex: hex::encode(reader),
+            token_channel_ids,
+            accessible,
+            named_only,
+            confirmed: Vec::new(),
+        }
+    }
+
+    /// A scope that reads `accessible` and no named-only channel, for tests
+    /// of the per-filter read that need no database.
+    #[cfg(test)]
+    pub(crate) fn reading(reader: &[u8], accessible: Vec<Uuid>) -> Self {
+        Self::from_lookups(reader, None, accessible, NamedOnlyChannels::default())
+    }
+
+    /// A scope whose cached lookups ran before the reader's memberships
+    /// changed, so a test can drive [`Self::confirm_requested`] against them.
+    #[cfg(test)]
+    pub(crate) async fn with_cached_lookups(
+        state: &AppState,
+        community: CommunityId,
+        reader: &[u8],
+        accessible: Vec<Uuid>,
+        named_only: NamedOnlyChannels,
+        filters: &[Filter],
+    ) -> Result<Self, ResolveError> {
+        let mut scope = Self::from_lookups(reader, None, accessible, named_only);
+        scope.confirm_requested(state, community, filters).await?;
+        Ok(scope)
+    }
+
+    /// Confirm uncached every channel a filter's `#h` requests that the cached
+    /// sets do not grant — a cache-negative may be a stale miss on a pod that
+    /// has not yet seen a just-added member — and add each confirmed channel to
+    /// the implicit or named-only set, by its type, for the rest of the request.
+    async fn confirm_requested(
+        &mut self,
+        state: &AppState,
+        community: CommunityId,
+        filters: &[Filter],
+    ) -> Result<(), ResolveError> {
+        let fail = |step| move |error| ResolveError { step, error };
+        let mut seen = HashSet::new();
+        let requested: Vec<Uuid> = filters
+            .iter()
+            .filter_map(|filter| extract_channel_ids_from_filters(std::slice::from_ref(filter)))
+            .flatten()
+            .filter(|channel_id| seen.insert(*channel_id))
+            .collect();
+        let repaired_from = self.accessible.len();
+        self.confirmed = confirm_requested_channel_access(
+            state,
+            community,
+            &self.reader,
+            &requested,
+            self.token_channel_ids.as_deref(),
+            &mut self.accessible,
+            self.named_only.ids(),
+        )
+        .await
+        .map_err(fail(ResolveStep::Confirm))?;
+        keep_repaired_named_only_channels_named(
+            state,
+            community,
+            &mut self.accessible,
+            repaired_from,
+            &mut self.named_only,
+        )
+        .await
+        .map_err(fail(ResolveStep::Classify))
+    }
+
+    /// The channels the reader reads without naming them.
+    pub(crate) fn accessible(&self) -> &[Uuid] {
+        &self.accessible
+    }
+
+    /// The named-only channels the request's filters may add by naming them.
+    pub(crate) fn named_only(&self) -> &NamedOnlyChannels {
+        &self.named_only
+    }
+
+    /// Whether the sign-in reaches every channel the reader may read.
+    pub(crate) fn unscoped_sign_in(&self) -> bool {
+        self.token_channel_ids.is_none()
+    }
+
+    /// Each requested channel the cache did not grant, with the database's answer.
+    pub(crate) fn confirmed(&self) -> &[(Uuid, bool)] {
+        &self.confirmed
+    }
+
+    /// The channels one filter may read.
+    pub(crate) fn filter_scope(&self, filter: &Filter) -> Cow<'_, [Uuid]> {
+        filter_channel_scope(filter, &self.accessible, &self.named_only)
+    }
+
+    /// The requested channels, in order, that any filter of the request may read.
+    pub(crate) fn authorized(&self, requested: &[Uuid]) -> Vec<Uuid> {
+        let readable: HashSet<Uuid> = self
+            .accessible
+            .iter()
+            .chain(self.named_only.ids())
+            .copied()
+            .collect();
+        requested
+            .iter()
+            .copied()
+            .filter(|channel_id| readable.contains(channel_id))
+            .collect()
+    }
+
+    /// The scope a channel-less live subscription keeps, so a live event is
+    /// checked against the scope its stored read used.
+    pub(crate) fn live_scope(&self, filters: &[Filter]) -> ReaderScope {
+        ReaderScope {
+            token_channel_ids: self.token_channel_ids.clone(),
+            named_only_per_filter: filters
+                .iter()
+                .map(|filter| filter_channel_scope(filter, &[], &self.named_only).into_owned())
+                .collect(),
+        }
+    }
+
+    /// The stored read for one filter, or `None` when it names only channels
+    /// the reader may not read (it can match nothing).
+    pub(crate) fn read(&self, filter: &Filter, community: CommunityId) -> Option<FilterRead> {
+        let scope = self.filter_scope(filter).into_owned();
+        let channel = match extract_channel_ids_from_filters(std::slice::from_ref(filter)) {
+            Some(requested) => {
+                let readable: HashSet<&Uuid> = scope.iter().collect();
+                let authorized: Vec<Uuid> = requested
+                    .iter()
+                    .copied()
+                    .filter(|channel_id| readable.contains(channel_id))
+                    .collect();
+                if authorized.is_empty() {
+                    return None;
+                }
+                // One named channel is read by its own index; several are
+                // narrowed to the readable ones below.
+                (requested.len() == 1).then_some(authorized[0])
+            }
+            None => None,
+        };
+        let mut query = filter_to_query_params(filter, channel, community);
+        apply_channel_scope_to_query(&mut query, filter, channel, &scope);
+        // Pushed before ORDER/LIMIT, so a page of rows the reader may not see
+        // cannot starve the rows they may.
+        if filter_can_match_shared_gated_kinds(filter) {
+            query.shared_gated_reader = Some(self.reader.clone());
+        }
+        query.read_state_viewer = Some(self.reader.clone());
+        Some(FilterRead {
+            query,
+            channel,
+            scope,
+        })
+    }
+
+    /// Whether a stored row of `read` may be handed to the reader for `filter`.
+    pub(crate) fn admits(&self, filter: &Filter, read: &FilterRead, stored: &StoredEvent) -> bool {
+        filters_match(std::slice::from_ref(filter), stored)
+            && stored
+                .channel_id
+                .is_none_or(|channel_id| read.scope.contains(&channel_id))
+            && event_visible_to_reader(&stored.event, &self.reader)
+    }
+
+    /// The `(created_at, id)` of every event `filter` reads for this reader,
+    /// within the filter's own `limit` and window: the set a NIP-77
+    /// reconciliation compares.
+    // The NIP-77 reconciliation (a6e536dc) is its first production caller.
+    #[allow(dead_code)]
+    pub(crate) async fn readable(
+        &self,
+        state: &AppState,
+        filter: &Filter,
+        community: CommunityId,
+    ) -> buzz_db::Result<Vec<(u64, nostr::EventId)>> {
+        let Some(read) = self.read(filter, community) else {
+            return Ok(Vec::new());
+        };
+        let rows = state
+            .db
+            .query_events_routed("readable", &read.query)
+            .await?;
+        Ok(rows
+            .iter()
+            .filter(|stored| self.admits(filter, &read, stored))
+            .map(|stored| (stored.event.created_at.as_secs(), stored.event.id))
+            .collect())
+    }
+
+    /// The exact number of events `read` may hand over for `filter`: one SQL
+    /// `COUNT` when every constraint and gate is in SQL, otherwise a bounded
+    /// candidate read checked row by row as [`Self::admits`] does.
+    pub(crate) async fn count(
+        &self,
+        state: &AppState,
+        filter: &Filter,
+        read: &FilterRead,
+        route: CountRoute,
+    ) -> Result<u64, CountError> {
+        let mut query = read.query.clone();
+        if self.count_is_exact_in_sql(filter) {
+            // COUNT needs no row limit.
+            query.limit = None;
+            return state
+                .db
+                .count_events_routed(route.exact, &query)
+                .await
+                .map(|n| n as u64)
+                .map_err(CountError::Db);
+        }
+        apply_count_fallback_limit(&mut query);
+        let candidates = state
+            .db
+            .query_events_routed_bounded(route.fallback, &query)
+            .await
+            .map_err(CountError::Db)?;
+        if count_fallback_exceeded(candidates.len()) {
+            metrics::counter!("buzz_count_fallback_rejections_total").increment(1);
+            return Err(CountError::TooBroad);
+        }
+        Ok(candidates
+            .iter()
+            .filter(|stored| self.admits(filter, read, stored))
+            .count() as u64)
+    }
+
+    /// Whether SQL alone gives the exact count: every constraint is pushed, and
+    /// no gate that is checked per row (author-only, result-gated,
+    /// shared-gated) can apply.
+    fn count_is_exact_in_sql(&self, filter: &Filter) -> bool {
+        let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
+            !authors.is_empty()
+                && authors
+                    .iter()
+                    .all(|a| a.to_hex().eq_ignore_ascii_case(&self.reader_hex))
+        });
+        filter_fully_pushable(filter)
+            && (!filter_can_match_author_only_kinds(filter) || author_is_self)
+            && !(filter_can_match_result_gated_kinds(filter)
+                && !result_gated_count_safe_for_pushdown(filter, &self.reader_hex))
+            && !filter_can_match_shared_gated_kinds(filter)
+    }
+}

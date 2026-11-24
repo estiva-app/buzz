@@ -832,7 +832,12 @@ pub fn file_id_refusal(kind: u32, tags: &[Vec<String>]) -> Option<String> {
         let files: Vec<&str> = values("a")
             .filter_map(|a| {
                 let mut parts = a.splitn(3, ':');
-                let kind = parts.next()?.parse::<u32>().ok()?;
+                let written = parts.next()?;
+                // Written as the plain number, as `parse_file_address` reads it.
+                let kind = written
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|k| k.to_string() == written)?;
                 FILE_KINDS
                     .contains(&kind)
                     .then(|| parts.nth(1).unwrap_or_default())
@@ -1537,6 +1542,8 @@ mod tests {
             "",
         ];
         assert!(is_file_id(V4));
+        let reason = file_id_refusal(KIND_LL_ISSUE, &tags(&[&["d", "PROJ-1"]])).unwrap();
+        assert_eq!(Code::of(&reason), Some(Code::BadFileId), "{reason}");
         for d in odd {
             assert!(!is_file_id(d), "{d:?}");
         }

@@ -21,7 +21,9 @@ use buzz_auth::Scope;
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
-use crate::subscription::{ReaderScope, SubscriptionScope};
+use crate::subscription::SubscriptionScope;
+
+use super::read_scope::{refusal, FilterRead, ReadRefusal, ReadScope};
 
 const MAX_SUBSCRIPTIONS: usize = 1024;
 
@@ -111,43 +113,25 @@ pub async fn handle_req(
         }
     };
 
-    let mut accessible_channels = if filters_are_nip43_membership_only(&filters) {
-        metrics::counter!("buzz_req_global_access_resolution_skips_total", "kind" => "13534")
-            .increment(1);
-        Vec::new()
-    } else {
-        match state
-            .get_accessible_channel_ids_cached(conn.tenant.community(), &pubkey_bytes)
-            .await
-        {
-            Ok(ids) => ids,
-            Err(e) => {
-                warn!(conn_id = %conn_id, "Failed to get accessible channels: {e}");
-                conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
-                return;
-            }
-        }
-    };
-    if let Some(allowed) = token_channel_ids.as_deref() {
-        accessible_channels.retain(|channel_id| allowed.contains(channel_id));
-    }
-    // Named-only channels (system, and types added later) are outside
-    // `accessible_channels`. A filter that names one adds it to its own scope
-    // only (see `system_channels`).
-    let mut named_only = match super::system_channels::readable_named_only_channels_for_filters(
+    // Who can read what for this request, resolved once in the one place
+    // every read answer uses (`read_scope`). It runs ahead of the search branch
+    // so a `#h=<just-added>` search is scoped against the confirmed channels.
+    let scope = match ReadScope::resolve(
         &state,
         conn.tenant.community(),
         &pubkey_bytes,
+        token_channel_ids,
         &filters,
-        &accessible_channels,
-        token_channel_ids.as_deref(),
     )
     .await
     {
-        Ok(ids) => ids,
+        Ok(scope) => scope,
         Err(e) => {
-            warn!(conn_id = %conn_id, "Failed to get readable named-only channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
+            warn!(conn_id = %conn_id, step = ?e.step, "Failed to resolve read scope: {}", e.error);
+            conn.send(RelayMessage::closed(
+                &sub_id,
+                db_error_closed_reason(&e.error),
+            ));
             return;
         }
     };
@@ -159,69 +143,15 @@ pub async fn handle_req(
     let trace_state = buzz_core::PublicKey::from_slice(&pubkey_bytes)
         .ok()
         .map(|pk| crate::conformance::state_for_request(&conn.tenant, &pk));
-
-    // Confirm channel access up front so the repaired `accessible_channels`
-    // vector reaches every downstream consumer: the NIP-50 search branch
-    // below, subscription registration, historical delivery, and COUNT. A
-    // cache-negative may be a stale miss on a non-writer pod (member just added
-    // on the pod that processed the write, before the 10s TTL expires or the
-    // cross-pod invalidation lands), so on a miss we confirm uncached against
-    // the DB; a verified positive repairs the vector request-locally (see
-    // `confirm_requested_channel_access`). Running this ahead of the search branch
-    // is what fixes the search false-miss: a `#h=<just-added>` search would
-    // otherwise be scoped against the stale vector and return empty.
-    if let Some(requested) = requested_channel_ids.as_ref() {
-        let repaired_from = accessible_channels.len();
-        let confirmed = match confirm_requested_channel_access(
-            &state,
-            conn.tenant.community(),
-            &pubkey_bytes,
-            requested,
-            token_channel_ids.as_deref(),
-            &mut accessible_channels,
-            named_only.ids(),
-        )
-        .await
-        {
-            Ok(confirmed) => confirmed,
-            Err(e) => {
-                warn!(conn_id = %conn_id, "Channel membership confirmation failed: {e}");
-                conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
-                return;
-            }
-        };
-        if let Some(state_snap) = trace_state.as_ref() {
-            for (ch_id, member) in confirmed {
-                crate::conformance::record_req_authcheck(&state.tracer, state_snap, ch_id, member);
-            }
-        }
-        if let Err(e) = super::system_channels::keep_repaired_named_only_channels_named(
-            &state,
-            conn.tenant.community(),
-            &mut accessible_channels,
-            repaired_from,
-            &mut named_only,
-        )
-        .await
-        {
-            warn!(conn_id = %conn_id, "Failed to classify repaired channels: {e}");
-            conn.send(RelayMessage::closed(&sub_id, db_error_closed_reason(&e)));
-            return;
+    if let Some(state_snap) = trace_state.as_ref() {
+        for &(ch_id, member) in scope.confirmed() {
+            crate::conformance::record_req_authcheck(&state.tracer, state_snap, ch_id, member);
         }
     }
 
-    let authorized_requested_channels = requested_channel_ids.as_ref().map(|requested| {
-        let authorized: HashSet<_> = accessible_channels
-            .iter()
-            .chain(named_only.ids())
-            .copied()
-            .collect();
-        requested
-            .iter()
-            .copied()
-            .filter(|channel_id| authorized.contains(channel_id))
-            .collect::<Vec<_>>()
-    });
+    let authorized_requested_channels = requested_channel_ids
+        .as_deref()
+        .map(|requested| scope.authorized(requested));
     // Partial authorization preserves NIP-01 OR semantics by omitting only
     // inaccessible branches. If no valid requested channel survives, retain the
     // established single-channel contract: reject instead of registering a
@@ -282,25 +212,20 @@ pub async fn handle_req(
     // channel-scoped subs can never receive globally-stored events because of
     // the fan_out() invariant in subscription.rs.
     if channel_id.is_none() {
-        let authed_pubkey_hex = hex::encode(&pubkey_bytes);
-        if !p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
+        if let Some(refused) = refusal(&filters, &hex::encode(&pubkey_bytes)) {
             conn.send(RelayMessage::closed(
                 &sub_id,
-                "restricted: p-gated events require #p matching your pubkey",
-            ));
-            return;
-        }
-        if !engram_filters_authorized(&filters, &authed_pubkey_hex) {
-            conn.send(RelayMessage::closed(
-                &sub_id,
-                "restricted: agent-engram reads require authors=[self] or #p=[self]",
-            ));
-            return;
-        }
-        if !author_only_filters_authorized(&filters, &authed_pubkey_hex) {
-            conn.send(RelayMessage::closed(
-                &sub_id,
-                "restricted: author-only kinds require authors=[self]",
+                match refused {
+                    ReadRefusal::PGated => {
+                        "restricted: p-gated events require #p matching your pubkey"
+                    }
+                    ReadRefusal::Engram => {
+                        "restricted: agent-engram reads require authors=[self] or #p=[self]"
+                    }
+                    ReadRefusal::AuthorOnly => {
+                        "restricted: author-only kinds require authors=[self]"
+                    }
+                },
             ));
             return;
         }
@@ -345,9 +270,9 @@ pub async fn handle_req(
                 &sub_id,
                 owner,
                 &filters,
-                &accessible_channels,
-                &named_only,
-                token_channel_ids.is_none(),
+                scope.accessible(),
+                scope.named_only(),
+                scope.unscoped_sign_in(),
                 &conn.tenant,
                 &pubkey_bytes,
                 &conn,
@@ -390,16 +315,7 @@ pub async fn handle_req(
     // checked against that same scope at delivery.
     let live_scope = match authorized_requested_channels {
         Some(ids) => SubscriptionScope::Channels(ids),
-        None => SubscriptionScope::Global(Arc::new(ReaderScope {
-            token_channel_ids: token_channel_ids.clone(),
-            named_only_per_filter: filters
-                .iter()
-                .map(|filter| {
-                    super::system_channels::filter_channel_scope(filter, &[], &named_only)
-                        .into_owned()
-                })
-                .collect(),
-        })),
+        None => SubscriptionScope::Global(Arc::new(scope.live_scope(&filters))),
     };
     let Some(owner) = claim_live_subscription(&sub_id, &filters, live_scope, &conn, &state).await
     else {
@@ -425,51 +341,15 @@ pub async fn handle_req(
         let mut seen_ids: HashSet<nostr::EventId> = HashSet::new();
         let mut total_sent: usize = 0;
 
-        // Phase 1 — pure query construction, in filter order.
-        let filter_queries: Vec<(usize, Option<uuid::Uuid>, EventQuery)> = filters
+        // Phase 1 — pure query construction, in filter order. A filter that names
+        // only channels the reader may not read matches nothing and is not queried.
+        let filter_reads: Vec<(usize, FilterRead)> = filters
             .iter()
             .enumerate()
-            .map(|(idx, filter)| {
-                // Use per-filter #h channel scope when available, falling back to the
-                // subscription-level channel_id. This prevents unrelated accessible-channel
-                // rows from consuming the LIMIT when filters target specific channels but
-                // the subscription is global (multiple distinct #h values across filters).
-                let per_filter_channel = {
-                    let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
-                    filter
-                        .generic_tags
-                        .get(&h)
-                        .and_then(|vs| {
-                            if vs.len() == 1 {
-                                vs.iter().next()?.parse::<uuid::Uuid>().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .or(channel_id)
-                };
-                let mut params =
-                    filter_to_query_params(filter, per_filter_channel, conn.tenant.community());
-                params.before_id = before_ids.get(idx).cloned().flatten();
-                apply_channel_scope_to_query(
-                    &mut params,
-                    filter,
-                    per_filter_channel,
-                    &super::system_channels::filter_channel_scope(
-                        filter,
-                        &accessible_channels,
-                        &named_only,
-                    ),
-                );
-                // Shared-gated visibility pushdown: set reader bytes so query_events
-                // appends the SQL visibility clause before ORDER/LIMIT, preventing
-                // newer private events from starving older shared ones off the page.
-                if filter_can_match_shared_gated_kinds(filter) {
-                    params.shared_gated_reader = Some(pubkey_bytes.clone());
-                }
-                // Read state (NIP-RS) of anyone else is excluded in SQL for the same reason.
-                params.read_state_viewer = Some(pubkey_bytes.to_vec());
-                (idx, per_filter_channel, params)
+            .filter_map(|(idx, filter)| {
+                let mut read = scope.read(filter, conn.tenant.community())?;
+                read.query.before_id = before_ids.get(idx).cloned().flatten();
+                Some((idx, read))
             })
             .collect();
 
@@ -479,25 +359,19 @@ pub async fn handle_req(
         // byte-identical to the previous serial loop.
         use futures_util::stream::{self, StreamExt};
         let db = state.db.clone();
-        let mut results = stream::iter(filter_queries.into_iter().map(
-            |(idx, per_filter_channel, params)| {
-                let db = db.clone();
-                async move {
-                    let filter_events = db.query_events_routed("req_historical", &params).await;
-                    (idx, per_filter_channel, filter_events)
-                }
-            },
-        ))
+        let mut results = stream::iter(filter_reads.into_iter().map(|(idx, read)| {
+            let db = db.clone();
+            async move {
+                let filter_events = db.query_events_routed("req_historical", &read.query).await;
+                (idx, read, filter_events)
+            }
+        }))
         .buffered(FILTER_QUERY_CONCURRENCY);
 
         // Phase 3 — post-processing, strictly in filter order.
-        while let Some((idx, per_filter_channel, filter_events)) = results.next().await {
+        while let Some((idx, read, filter_events)) = results.next().await {
             let filter = &filters[idx];
-            let filter_scope = super::system_channels::filter_channel_scope(
-                filter,
-                &accessible_channels,
-                &named_only,
-            );
+            let per_filter_channel = read.channel;
             let events = match filter_events {
                 Ok(evs) => evs,
                 Err(e) => {
@@ -555,26 +429,11 @@ pub async fn handle_req(
             }
 
             for stored in &events {
-                // Per-filter NIP-01 matching — use the current filter only, not the
-                // full filter set. OR semantics across filters are handled by the outer
-                // loop (each filter gets its own DB query).
-                if !filters_match(std::slice::from_ref(filter), stored) {
-                    continue;
-                }
-
-                if let Some(ch_id) = stored.channel_id {
-                    if !filter_scope.contains(&ch_id) {
-                        continue;
-                    }
-                }
-
-                // Result-level read auth: a viewer-private snapshot (kind:30622) is
-                // delivered only to its owner, even if reached via a kindless
-                // `ids:[…]` subscription that skips the filter-level `#p` gate.
-                // Also enforces author-only kinds (30300/30350) and the persona
-                // shared-gate (kind:30175 without ["shared","true"]). Single call
-                // covers all three gated event classes.
-                if !event_visible_to_reader(&stored.event, &pubkey_bytes) {
+                // Per-filter NIP-01 matching, the filter's channel scope, and the
+                // per-event read gates (viewer-private snapshots, author-only and
+                // shared-gated kinds). OR semantics across filters are handled by
+                // the outer loop (each filter gets its own DB query).
+                if !scope.admits(filter, &read, stored) {
                     continue;
                 }
 
@@ -1043,22 +902,6 @@ async fn handle_search_req(
     conn.send(RelayMessage::eose(sub_id));
 }
 
-/// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
-///
-/// Public wrapper for use by the HTTP bridge and COUNT handler.
-/// Resolves accessible channels for the given pubkey and builds the query.
-pub async fn build_event_query_from_filter(
-    filter: &Filter,
-    pubkey_bytes: &[u8],
-    _state: &AppState,
-    community: buzz_core::tenant::CommunityId,
-) -> EventQuery {
-    let channel_id = extract_channel_id_from_filter(filter);
-    let mut query = filter_to_query_params(filter, channel_id, community);
-    query.read_state_viewer = Some(pubkey_bytes.to_vec());
-    query
-}
-
 /// Maximum SQL candidate rows a non-pushable COUNT filter may inspect before
 /// the client must add narrower constraints.
 ///
@@ -1146,7 +989,7 @@ pub fn filter_fully_pushable(filter: &Filter) -> bool {
 /// Return whether every filter exclusively targets the globally stored NIP-43
 /// membership snapshot. Such requests cannot return channel-scoped rows, so
 /// resolving the caller's complete accessible-channel set is wasted I/O.
-fn filters_are_nip43_membership_only(filters: &[Filter]) -> bool {
+pub(crate) fn filters_are_nip43_membership_only(filters: &[Filter]) -> bool {
     !filters.is_empty()
         && filters.iter().all(|filter| {
             filter.kinds.as_ref().is_some_and(|kinds| {
@@ -1158,27 +1001,11 @@ fn filters_are_nip43_membership_only(filters: &[Filter]) -> bool {
         })
 }
 
-/// Extract the single channel UUID from a filter's `#h` tag.
-///
-/// A multi-value `#h` filter has NIP-01 OR semantics, so it cannot be reduced
-/// to one `EventQuery::channel_id` without dropping matches from the other
-/// channels. Return `None` in that case and let the caller apply the accessible
-/// channel set in SQL before the full filter is evaluated in Rust.
-fn extract_channel_id_from_filter(filter: &Filter) -> Option<uuid::Uuid> {
-    let h_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
-    let values = filter.generic_tags.get(&h_tag)?;
-    if values.len() != 1 {
-        return None;
-    }
-
-    values.iter().next()?.parse::<uuid::Uuid>().ok()
-}
-
 /// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
 ///
 /// Each filter is queried independently so that per-filter `limit` and time
 /// windows are respected. Results are deduplicated by event ID in the caller.
-fn filter_to_query_params(
+pub(crate) fn filter_to_query_params(
     filter: &Filter,
     channel_id: Option<uuid::Uuid>,
     community: buzz_core::tenant::CommunityId,
@@ -2896,17 +2723,47 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(extract_channel_id_from_filter(&filter), None);
+        let read = ReadScope::reading(&[0; 32], vec![channel_a, channel_b])
+            .read(&filter, test_community())
+            .expect("readable channels");
+        assert_eq!(read.channel, None);
         assert_eq!(
-            filter_to_query_params(
-                &filter,
-                extract_channel_id_from_filter(&filter),
-                buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
-            )
-            .channel_id,
-            None,
+            read.query.channel_id, None,
             "multi-channel OR filters must not be narrowed to their first channel",
         );
+        let mut scoped = read.query.channel_ids.expect("explicit channel scope");
+        scoped.sort();
+        let mut both = vec![channel_a, channel_b];
+        both.sort();
+        assert_eq!(scoped, both);
+    }
+
+    /// A filter naming one readable channel and a malformed value reads that
+    /// channel only. Before `ReadScope`, COUNT built this query unscoped and
+    /// counted every channel's events (2026-11-24, 756 against 2 on production).
+    #[test]
+    fn one_channel_and_a_malformed_value_read_that_channel_only() {
+        let channel = uuid::Uuid::new_v4();
+        let filter: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9],
+            "#h": [channel.to_string(), "not-a-uuid"],
+        }))
+        .unwrap();
+        let read = ReadScope::reading(&[0; 32], vec![channel, uuid::Uuid::new_v4()])
+            .read(&filter, test_community())
+            .expect("readable channel");
+        assert_eq!(read.channel, Some(channel));
+        assert_eq!(read.query.channel_id, Some(channel));
+        assert!(
+            ReadScope::reading(&[0; 32], vec![uuid::Uuid::new_v4()])
+                .read(&filter, test_community())
+                .is_none(),
+            "a reader of no named channel reads nothing"
+        );
+    }
+
+    fn test_community() -> buzz_core::tenant::CommunityId {
+        buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil())
     }
 
     #[test]
@@ -2992,19 +2849,12 @@ mod tests {
             "limit": 1
         }))
         .unwrap();
-        let mut query = filter_to_query_params(
-            &filter,
-            extract_channel_id_from_filter(&filter),
-            buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
-        );
+        let query = ReadScope::reading(&[0; 32], vec![channel_a, channel_b, unrelated_c])
+            .read(&filter, test_community())
+            .expect("two readable channels")
+            .query;
 
-        apply_channel_scope_to_query(
-            &mut query,
-            &filter,
-            None,
-            &[channel_a, channel_b, unrelated_c],
-        );
-
+        assert_eq!(query.channel_id, None);
         let scoped_channels = query.channel_ids.expect("explicit channel scope");
         assert_eq!(scoped_channels.len(), 2);
         assert!(scoped_channels.contains(&channel_a));
@@ -3021,13 +2871,10 @@ mod tests {
             "#h": [authorized.to_string(), unauthorized.to_string()],
         }))
         .unwrap();
-        let mut query = filter_to_query_params(
-            &filter,
-            extract_channel_id_from_filter(&filter),
-            buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::nil()),
-        );
-
-        apply_channel_scope_to_query(&mut query, &filter, None, &[authorized]);
+        let query = ReadScope::reading(&[0; 32], vec![authorized])
+            .read(&filter, test_community())
+            .expect("one readable channel")
+            .query;
 
         assert_eq!(query.channel_id, None);
         assert_eq!(query.channel_ids, Some(vec![authorized]));

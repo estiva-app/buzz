@@ -22,6 +22,9 @@ use buzz_auth::{LimitType, Nip98ReplayGuard, DEFAULT_REPLAY_TTL_SECS};
 use buzz_core::TenantContext;
 
 use crate::handlers::ingest::{IngestAuth, IngestError};
+use crate::handlers::read_scope::{
+    refusal, CountError, CountRoute, FilterRead, ReadRefusal, ReadScope,
+};
 use crate::nip_fi_http::{admit_nip_fi_http_on_state, Nip98Proof};
 use crate::state::AppState;
 
@@ -1493,27 +1496,9 @@ async fn query_member_events(
     crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
         .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
 
-    // P-gated kinds (gift wraps, member notifications, observer frames) require
-    // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
+    // P-gated, agent-engram and author-only kinds — the same gates as every read.
     let authed_pubkey_hex = pubkey.to_hex();
-    if !crate::handlers::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "restricted: p-gated kinds require #p tag matching your pubkey",
-        ));
-    }
-    if !crate::handlers::req::engram_filters_authorized(&filters, &authed_pubkey_hex) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "restricted: agent-engram reads require authors=[self] or #p=[self]",
-        ));
-    }
-    if !crate::handlers::req::author_only_filters_authorized(&filters, &authed_pubkey_hex) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "restricted: author-only kinds require authors=[self]",
-        ));
-    }
+    refuse_gated_filters(&filters, &authed_pubkey_hex)?;
 
     if thread_windows.iter().any(Option::is_some) {
         if thread_windows.iter().any(Option::is_none) {
@@ -1539,34 +1524,9 @@ async fn query_member_events(
         return read_state_snapshot::query(state, tenant, &pubkey, &raw_filters).await;
     }
 
-    // Get channels this user can access — same enforcement as WS REQ handler.
-    let mut accessible_channels = state
-        .get_accessible_channel_ids_cached(tenant.community(), &pubkey_bytes)
-        .await
-        .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
-    // Named-only channels (system, and types added later) are outside
-    // `accessible_channels`; a filter that names one reads it in its own
-    // scope only (see `handlers::system_channels`).
-    let mut named_only =
-        crate::handlers::system_channels::readable_named_only_channels_for_filters(
-            state,
-            tenant.community(),
-            &pubkey_bytes,
-            &filters,
-            &accessible_channels,
-            None,
-        )
-        .await
-        .map_err(|e| internal_error(&format!("named-only channel access lookup: {e}")))?;
-    repair_requested_channel_access(
-        state,
-        tenant,
-        &filters,
-        &pubkey_bytes,
-        &mut accessible_channels,
-        &mut named_only,
-    )
-    .await?;
+    // Who can read what, resolved in the one place every read answer uses.
+    let scope = resolve_read_scope(state, tenant, &pubkey_bytes, &filters).await?;
+    let accessible_channels = scope.accessible();
 
     if filters.iter().any(|f| f.search.is_some()) {
         if has_mixed_search_filters(&filters) {
@@ -1579,8 +1539,8 @@ async fn query_member_events(
             state,
             &raw_filters,
             &filters,
-            &accessible_channels,
-            &named_only,
+            accessible_channels,
+            scope.named_only(),
             tenant,
             &authed_pubkey_hex,
             &pubkey_bytes,
@@ -1612,12 +1572,8 @@ async fn query_member_events(
     // Resolve reply owners from retained thread metadata, including tombstones.
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if extension_flag(raw, "resolve_thread_roots") {
-            let scope = crate::handlers::system_channels::filter_channel_scope(
-                filter,
-                &accessible_channels,
-                &named_only,
-            );
-            events.extend(thread_roots::query(state, tenant, filter, &scope).await?);
+            let filter_scope = scope.filter_scope(filter);
+            events.extend(thread_roots::query(state, tenant, filter, &filter_scope).await?);
             handled.insert(idx);
         }
     }
@@ -1633,11 +1589,7 @@ async fn query_member_events(
             tenant,
             raw,
             filter,
-            &crate::handlers::system_channels::filter_channel_scope(
-                filter,
-                &accessible_channels,
-                &named_only,
-            ),
+            &scope.filter_scope(filter),
             &pubkey_bytes,
             &mut events,
         )
@@ -1685,7 +1637,7 @@ async fn query_member_events(
                         "bridge_feed",
                         tenant.community(),
                         &pubkey_bytes,
-                        &accessible_channels,
+                        accessible_channels,
                         since,
                         remaining,
                     )
@@ -1697,7 +1649,7 @@ async fn query_member_events(
                         "bridge_feed",
                         tenant.community(),
                         &pubkey_bytes,
-                        &accessible_channels,
+                        accessible_channels,
                         since,
                         remaining,
                     )
@@ -1708,7 +1660,7 @@ async fn query_member_events(
                     .query_feed_activity_routed(
                         "bridge_feed",
                         tenant.community(),
-                        &accessible_channels,
+                        accessible_channels,
                         since,
                         remaining,
                     )
@@ -1720,7 +1672,7 @@ async fn query_member_events(
                 if !seen.insert(se.event.id) {
                     continue;
                 }
-                if !event_in_accessible_channel(&se, &accessible_channels) {
+                if !event_in_accessible_channel(&se, accessible_channels) {
                     continue;
                 }
                 // Defense-in-depth: never deliver a result-gated event (e.g. kind:44200
@@ -1759,11 +1711,7 @@ async fn query_member_events(
             Ok(b) if b.len() == 32 => b,
             _ => continue,
         };
-        let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
-            filter,
-            &accessible_channels,
-            &named_only,
-        );
+        let accessible_channels = scope.filter_scope(filter);
 
         if let Some(ch_id) = extract_channel_from_filter(filter) {
             if !accessible_channels.contains(&ch_id) {
@@ -1848,22 +1796,15 @@ async fn query_member_events(
     // skips and the `before_id` BAD_REQUEST are decided here, before any DB
     // work is issued (validation errors are deterministic client mistakes, so
     // surfacing them ahead of transient DB errors is strictly more predictable).
-    let mut catchall_queries: Vec<(usize, buzz_db::EventQuery, ReadRoute)> = Vec::new();
+    let mut catchall_queries: Vec<(usize, FilterRead, ReadRoute)> = Vec::new();
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if handled.contains(&idx) {
             continue;
         }
-        let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
-            filter,
-            &accessible_channels,
-            &named_only,
-        );
-
-        if let Some(ch_id) = extract_channel_from_filter(filter) {
-            if !accessible_channels.contains(&ch_id) {
-                continue;
-            }
-        }
+        // A filter naming only channels the reader may not read matches nothing.
+        let Some(mut read) = scope.read(filter, tenant.community()) else {
+            continue;
+        };
 
         // Read-your-writes opt-in: a write-influencing read pins to the writer
         // pool so a lagging replica cannot hide the caller's own just-accepted
@@ -1876,26 +1817,9 @@ async fn query_member_events(
             )
         })?;
 
-        let mut query = crate::handlers::req::build_event_query_from_filter(
-            filter,
-            &pubkey_bytes,
-            state,
-            tenant.community(),
-        )
-        .await;
-        crate::handlers::req::apply_channel_scope_to_query(
-            &mut query,
-            filter,
-            extract_channel_from_filter(filter),
-            &accessible_channels,
-        );
+        let query = &mut read.query;
         if let Some(channel) = extract_buzz_channel(raw) {
             query.custom_tag = Some(("buzz-channel".into(), channel.into()));
-        }
-        // Shared-gated visibility pushdown: must mirror WS REQ so that a page of
-        // newer private events does not starve older shared ones off the page.
-        if crate::handlers::req::filter_can_match_shared_gated_kinds(filter) {
-            query.shared_gated_reader = Some(pubkey_bytes.clone());
         }
 
         match extract_before_id(raw) {
@@ -1929,7 +1853,7 @@ async fn query_member_events(
             query.offset = Some(offset);
         }
 
-        catchall_queries.push((idx, query, read_route));
+        catchall_queries.push((idx, read, read_route));
     }
 
     // Phase 2 — DB reads, bounded-concurrent, order-preserving (`buffered`).
@@ -1937,48 +1861,34 @@ async fn query_member_events(
     // and error semantics match the previous serial loop.
     use futures_util::stream::{self, StreamExt};
     let db = state.db.clone();
-    let mut catchall_results = stream::iter(catchall_queries.into_iter().map(
-        |(idx, query, read_route)| {
+    let mut catchall_results =
+        stream::iter(catchall_queries.into_iter().map(|(idx, read, read_route)| {
             let db = db.clone();
             async move {
+                let query = &read.query;
                 // The route was resolved from client-carried `consistency`
                 // intent in phase 1 (`resolve_read_route`). `Writer` pins the
                 // read to the writer pool (`query_events`); `Routed` takes the
                 // replica-eligible path. Only these two directions exist — the
                 // inverse "force replica" is deliberately unrepresentable.
                 let result = match read_route {
-                    ReadRoute::Writer => db.query_events(&query).await,
-                    ReadRoute::Routed => db.query_events_routed("bridge_query", &query).await,
+                    ReadRoute::Writer => db.query_events(query).await,
+                    ReadRoute::Routed => db.query_events_routed("bridge_query", query).await,
                 };
-                (idx, result)
+                (idx, read, result)
             }
-        },
-    ))
-    .buffered(crate::handlers::req::FILTER_QUERY_CONCURRENCY);
+        }))
+        .buffered(crate::handlers::req::FILTER_QUERY_CONCURRENCY);
 
     // Phase 3 — post-processing, strictly in filter order.
-    while let Some((idx, filter_events)) = catchall_results.next().await {
+    while let Some((idx, read, filter_events)) = catchall_results.next().await {
         let filter = &filters[idx];
-        let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
-            filter,
-            &accessible_channels,
-            &named_only,
-        );
         match filter_events {
             Ok(stored_events) => {
                 for se in stored_events {
-                    if !event_in_accessible_channel(&se, &accessible_channels) {
-                        continue;
-                    }
-                    if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se) {
-                        continue;
-                    }
-                    // Result-level read auth: never hand a viewer-private snapshot
-                    // (kind:30622) to anyone but its owner, even via kindless `ids`.
-                    // Also enforces author-only kinds (30300/30350) and the persona
-                    // shared-gate (kind:30175 without ["shared","true"]). Single call
-                    // covers all three gated event classes.
-                    if !crate::handlers::req::event_visible_to_reader(&se.event, &pubkey_bytes) {
+                    // The filter, its channel scope, and the per-event read gates
+                    // (viewer-private snapshots, author-only and shared-gated kinds).
+                    if !scope.admits(filter, &read, &se) {
                         continue;
                     }
                     if let Ok(v) = serde_json::to_value(&se.event) {
@@ -1995,42 +1905,37 @@ async fn query_member_events(
     Ok(Json(Value::Array(events)))
 }
 
-pub(crate) async fn repair_requested_channel_access(
+/// Who can read what for an HTTP read, resolved in the one place every read
+/// answer uses. An HTTP (NIP-98) sign-in is never limited to some channels.
+async fn resolve_read_scope(
     state: &AppState,
     tenant: &TenantContext,
-    filters: &[nostr::Filter],
     pubkey_bytes: &[u8],
-    accessible_channels: &mut Vec<uuid::Uuid>,
-    named_only: &mut crate::handlers::system_channels::NamedOnlyChannels,
+    filters: &[nostr::Filter],
+) -> Result<ReadScope, (StatusCode, Json<Value>)> {
+    ReadScope::resolve(state, tenant.community(), pubkey_bytes, None, filters)
+        .await
+        .map_err(|e| internal_error(&format!("{}: {}", e.step.http_label(), e.error)))
+}
+
+/// The filter-level read gates every read applies, worded as the bridge's 403s.
+fn refuse_gated_filters(
+    filters: &[nostr::Filter],
+    reader_hex: &str,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let repaired_from = accessible_channels.len();
-    let requested: Vec<uuid::Uuid> = filters
-        .iter()
-        .filter_map(|filter| {
-            crate::handlers::req::extract_channel_ids_from_filters(std::slice::from_ref(filter))
-        })
-        .flatten()
-        .collect();
-    crate::handlers::req::confirm_requested_channel_access(
-        state,
-        tenant.community(),
-        pubkey_bytes,
-        &requested,
-        None,
-        accessible_channels,
-        named_only.ids(),
-    )
-    .await
-    .map_err(|e| internal_error(&format!("channel membership confirmation: {e}")))?;
-    crate::handlers::system_channels::keep_repaired_named_only_channels_named(
-        state,
-        tenant.community(),
-        accessible_channels,
-        repaired_from,
-        named_only,
-    )
-    .await
-    .map_err(|e| internal_error(&format!("named-only channel access lookup: {e}")))
+    let Some(refused) = refusal(filters, reader_hex) else {
+        return Ok(());
+    };
+    Err(api_error(
+        StatusCode::FORBIDDEN,
+        match refused {
+            ReadRefusal::PGated => "restricted: p-gated kinds require #p tag matching your pubkey",
+            ReadRefusal::Engram => {
+                "restricted: agent-engram reads require authors=[self] or #p=[self]"
+            }
+            ReadRefusal::AuthorOnly => "restricted: author-only kinds require authors=[self]",
+        },
+    ))
 }
 
 /// Count events via HTTP bridge (NIP-98 auth). Returns `{"count": N}`.
@@ -2172,245 +2077,36 @@ async fn count_member_events(
     crate::handlers::req::extract_channel_ids_from_filters_limited(&filters)
         .map_err(|()| api_error(StatusCode::BAD_REQUEST, "too many explicit channels"))?;
 
-    // P-gated kinds enforcement — same as WS REQ and /query.
-    let authed_pubkey_hex = pubkey.to_hex();
-    if !crate::handlers::req::p_gated_filters_authorized(&filters, &authed_pubkey_hex) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "restricted: p-gated kinds require #p tag matching your pubkey",
-        ));
-    }
-    if !crate::handlers::req::engram_filters_authorized(&filters, &authed_pubkey_hex) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "restricted: agent-engram reads require authors=[self] or #p=[self]",
-        ));
-    }
-    if !crate::handlers::req::author_only_filters_authorized(&filters, &authed_pubkey_hex) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "restricted: author-only kinds require authors=[self]",
-        ));
-    }
+    // P-gated, agent-engram and author-only kinds — the same gates as every read.
+    refuse_gated_filters(&filters, &pubkey.to_hex())?;
 
-    // Get channels this user can access.
-    let mut accessible_channels = state
-        .get_accessible_channel_ids_cached(tenant.community(), &pubkey_bytes)
-        .await
-        .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
-    // Named-only channels (system, and types added later) are outside
-    // `accessible_channels`; a filter that names one reads it in its own
-    // scope only (see `handlers::system_channels`).
-    let mut named_only =
-        crate::handlers::system_channels::readable_named_only_channels_for_filters(
-            state,
-            tenant.community(),
-            &pubkey_bytes,
-            &filters,
-            &accessible_channels,
-            None,
-        )
-        .await
-        .map_err(|e| internal_error(&format!("named-only channel access lookup: {e}")))?;
-    repair_requested_channel_access(
-        state,
-        tenant,
-        &filters,
-        &pubkey_bytes,
-        &mut accessible_channels,
-        &mut named_only,
-    )
-    .await?;
+    // Who can read what, resolved in the one place every read answer uses.
+    let scope = resolve_read_scope(state, tenant, &pubkey_bytes, &filters).await?;
 
+    // Each filter counts what `/query` with it would hand over; a filter naming
+    // only channels the reader may not read counts nothing.
+    let route = CountRoute {
+        exact: "bridge_count",
+        fallback: "bridge_count_fallback",
+    };
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
-        let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
-            filter,
-            &accessible_channels,
-            &named_only,
-        );
-        let needs_author_only_filtering =
-            crate::handlers::req::filter_can_match_author_only_kinds(filter);
-        // Same result-gated guard as the WS COUNT handler: force the per-event
-        // fallback for filters that can match 44200 or 30622 unless #p=[self]
-        // is safely pushed down (existence leak otherwise).
-        let needs_result_gated_filtering =
-            crate::handlers::req::filter_can_match_result_gated_kinds(filter)
-                && !crate::handlers::req::result_gated_count_safe_for_pushdown(
-                    filter,
-                    &authed_pubkey_hex,
-                );
-        // Force per-event fallback for filters that can match a shared-gated
-        // kind — the fast SQL count_events() path has no per-event gate and
-        // would over-count foreign unshared events (existence leak).
-        let needs_shared_gate_filtering =
-            crate::handlers::req::filter_can_match_shared_gated_kinds(filter);
-
-        // If filter targets a specific channel, verify access.
-        if crate::handlers::req::extract_channel_ids_from_filters(std::slice::from_ref(filter))
-            .is_some()
-        {
-            let ch_id = extract_channel_from_filter(filter);
-            let requested = crate::handlers::req::extract_channel_ids_from_filters(
-                std::slice::from_ref(filter),
-            )
-            .unwrap_or_default();
-            let accessible: std::collections::HashSet<_> = accessible_channels.iter().collect();
-            if !requested
-                .iter()
-                .any(|channel_id| accessible.contains(channel_id))
-            {
-                continue;
-            }
-            // Channel is accessible — count with pushability check.
-            let mut query = crate::handlers::req::build_event_query_from_filter(
-                filter,
-                &pubkey_bytes,
-                state,
-                tenant.community(),
-            )
-            .await;
-            crate::handlers::req::apply_channel_scope_to_query(
-                &mut query,
-                filter,
-                ch_id,
-                &accessible_channels,
-            );
-            if let Some(channel) = extract_buzz_channel(raw) {
-                query.custom_tag = Some(("buzz-channel".into(), channel.into()));
-            }
-            // Shared-gated visibility pushdown: same as REQ and /query paths, so
-            // the fallback's query_events call doesn't over-fetch private rows.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
-            if crate::handlers::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
-                && !needs_result_gated_filtering
-                && !needs_shared_gate_filtering
-            {
-                match state.db.count_events_routed("bridge_count", &query).await {
-                    Ok(n) => total += n as u64,
-                    Err(e) => {
-                        return Err(db_read_error("count error", &e));
-                    }
-                }
-            } else {
-                // Fallback: query + post-filter for non-pushable constraints.
-                let mut q = query;
-                crate::handlers::req::apply_count_fallback_limit(&mut q);
-                match state
-                    .db
-                    .query_events_routed_bounded("bridge_count_fallback", &q)
-                    .await
-                {
-                    Ok(stored_events) => {
-                        if crate::handlers::req::count_fallback_exceeded(stored_events.len()) {
-                            metrics::counter!("buzz_count_fallback_rejections_total").increment(1);
-                            return Err(api_error(
-                                StatusCode::BAD_REQUEST,
-                                "count filter requires narrower constraints",
-                            ));
-                        }
-                        for se in stored_events {
-                            if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
-                            {
-                                continue;
-                            }
-                            if !crate::handlers::req::event_visible_to_reader(
-                                &se.event,
-                                &pubkey_bytes,
-                            ) {
-                                continue;
-                            }
-                            total += 1;
-                        }
-                    }
-                    Err(e) => {
-                        return Err(db_read_error("count error", &e));
-                    }
-                }
-            }
-        } else {
-            // No channel filter — use SQL-level channel_ids pushdown to count
-            // only events in accessible channels (+ global events).
-            let mut query = crate::handlers::req::build_event_query_from_filter(
-                filter,
-                &pubkey_bytes,
-                state,
-                tenant.community(),
-            )
-            .await;
-            query.channel_ids = Some(accessible_channels.to_vec());
-            if let Some(channel) = extract_buzz_channel(raw) {
-                query.custom_tag = Some(("buzz-channel".into(), channel.into()));
-            }
-            // Shared-gated visibility pushdown: pre-filter before ORDER/LIMIT on
-            // the fallback query_events path.
-            if needs_shared_gate_filtering {
-                query.shared_gated_reader = Some(pubkey_bytes.clone());
-            }
-
-            let author_is_self = filter.authors.as_ref().is_some_and(|authors| {
-                !authors.is_empty()
-                    && authors
-                        .iter()
-                        .all(|a| a.to_hex().eq_ignore_ascii_case(&authed_pubkey_hex))
-            });
-            if crate::handlers::req::filter_fully_pushable(filter)
-                && (!needs_author_only_filtering || author_is_self)
-                && !needs_result_gated_filtering
-                && !needs_shared_gate_filtering
-            {
-                query.limit = None;
-                match state.db.count_events_routed("bridge_count", &query).await {
-                    Ok(n) => total += n as u64,
-                    Err(e) => {
-                        return Err(db_read_error("count error", &e));
-                    }
-                }
-            } else {
-                // Fallback: query a bounded candidate set + post-filter.
-                crate::handlers::req::apply_count_fallback_limit(&mut query);
-                match state
-                    .db
-                    .query_events_routed_bounded("bridge_count_fallback", &query)
-                    .await
-                {
-                    Ok(stored_events) => {
-                        if crate::handlers::req::count_fallback_exceeded(stored_events.len()) {
-                            metrics::counter!("buzz_count_fallback_rejections_total").increment(1);
-                            return Err(api_error(
-                                StatusCode::BAD_REQUEST,
-                                "count filter requires narrower constraints",
-                            ));
-                        }
-                        for se in stored_events {
-                            if !buzz_core::filter::filters_match(std::slice::from_ref(filter), &se)
-                            {
-                                continue;
-                            }
-                            if !crate::handlers::req::event_visible_to_reader(
-                                &se.event,
-                                &pubkey_bytes,
-                            ) {
-                                continue;
-                            }
-                            total += 1;
-                        }
-                    }
-                    Err(e) => {
-                        return Err(db_read_error("count error", &e));
-                    }
-                }
-            }
+        let Some(mut read) = scope.read(filter, tenant.community()) else {
+            continue;
+        };
+        if let Some(channel) = extract_buzz_channel(raw) {
+            read.query.custom_tag = Some(("buzz-channel".into(), channel.into()));
         }
+        total += match scope.count(state, filter, &read, route).await {
+            Ok(n) => n,
+            Err(CountError::TooBroad) => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "count filter requires narrower constraints",
+                ));
+            }
+            Err(CountError::Db(e)) => return Err(db_read_error("count error", &e)),
+        };
     }
 
     Ok(Json(serde_json::json!({ "count": total })))

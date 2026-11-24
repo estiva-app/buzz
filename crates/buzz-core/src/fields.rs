@@ -1542,6 +1542,19 @@ mod tests {
             "",
         ];
         assert!(is_file_id(V4));
+        // Every RFC variant digit is a random uuid's, and so every hex digit
+        // elsewhere: a quarter of new files would otherwise be refused.
+        for variant in ['8', '9', 'a', 'b'] {
+            for digit in "0123456789abcdef".chars() {
+                let d = format!("{digit}f1c4e8a-2b7d-4c31-{variant}e05-6a8f2d3b1c4{digit}");
+                assert!(is_file_id(&d), "{d}");
+                assert_eq!(
+                    file_id_refusal(KIND_LL_ISSUE, &tags(&[&["d", &d]])),
+                    None,
+                    "{d}"
+                );
+            }
+        }
         let reason = file_id_refusal(KIND_LL_ISSUE, &tags(&[&["d", "PROJ-1"]])).unwrap();
         assert_eq!(Code::of(&reason), Some(Code::BadFileId), "{reason}");
         for d in odd {

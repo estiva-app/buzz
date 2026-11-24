@@ -306,22 +306,6 @@ pub struct Config {
     /// Default: `false`. Set via `BUZZ_ALLOW_NIP_OA_AUTH=true`.
     pub allow_nip_oa_auth: bool,
 
-    /// Estiva: SPEC §6.13's switches, one per type. `files` holds the Folders
-    /// whose files follow the switch set: a first record written once, a
-    /// change filed in its file's Folder, a project change naming its `prev`,
-    /// and no `kind:5` on a project. `issues` holds those where an issue
-    /// change names its `prev`, no `kind:5` names an issue, and a new
-    /// project's or issue's first record carries no text. `all` is a type's
-    /// switch, advertised in NIP-11 `files`; chosen Folders are for testing
-    /// first, and never advertised.
-    ///
-    /// Default: off. Set via `BUZZ_FILES_FENCE=off|all|<folder id>,…` and
-    /// `BUZZ_ISSUES_FENCE=off|all|<folder id>,…`; documents and topics share
-    /// `BUZZ_PAGES_FENCE`, in the same form.
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-new-files-text-is-its-first-change.md
-    pub files_fence: buzz_core::fields::Fences,
-
     /// Estiva: the Folder to mark as the deployment workspace's Company Folder
     /// (SPEC §3.4) when that workspace predates the mark. Read once at
     /// startup; marks it only while no Folder is marked, so the mark never
@@ -931,15 +915,6 @@ impl Config {
         let allow_nip_oa_auth = std::env::var("BUZZ_ALLOW_NIP_OA_AUTH")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
-
-        let fence = |name: &str| {
-            buzz_core::fields::FilesFence::parse(&std::env::var(name).unwrap_or_default())
-        };
-        let files_fence = buzz_core::fields::Fences {
-            files: fence("BUZZ_FILES_FENCE"),
-            issues: fence("BUZZ_ISSUES_FENCE"),
-            pages: fence("BUZZ_PAGES_FENCE"),
-        };
 
         let company_folder = match std::env::var("BUZZ_COMPANY_FOLDER") {
             Ok(value) if !value.trim().is_empty() => Some(
@@ -1590,7 +1565,6 @@ impl Config {
             relay_operator_pubkeys,
             operator_listener_delivery_urls,
             allow_nip_oa_auth,
-            files_fence,
             company_folder,
             service_keys,
             klipy,
@@ -1934,10 +1908,6 @@ mod tests {
         assert!(
             !config.allow_nip_oa_auth,
             "allow_nip_oa_auth should default to false"
-        );
-        assert!(
-            !config.files_fence.is_on(),
-            "the files fence should default to off"
         );
         assert!(
             !config.serve_git_web_gui,

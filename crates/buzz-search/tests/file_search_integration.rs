@@ -6,7 +6,10 @@
 //! Run through `scripts/postgres-test-run.sh -p buzz-search --tests`, or point
 //! BUZZ_TEST_DATABASE_URL at a disposable database.
 
-use buzz_core::fields::{self, FileAddress, FilesFence};
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use buzz_core::fields::{self, FileAddress};
 use buzz_core::CommunityId;
 use buzz_db::fields::ChangeWriteStatus;
 use buzz_db::file_search::{FileHit, FileSearchQuery};
@@ -26,6 +29,9 @@ struct Fixture {
     /// The QA Folder every project here is filed in.
     home: Uuid,
     qa1: Keys,
+    /// Each file's first record (field `""`) and each field's current
+    /// change, by `(d, field)`, so a change names the one it follows (§6.13).
+    heads: Mutex<HashMap<(String, String), String>>,
 }
 
 impl Fixture {
@@ -64,6 +70,7 @@ impl Fixture {
             community,
             home: Uuid::new_v4(),
             qa1: Keys::generate(),
+            heads: Mutex::default(),
         }
     }
 
@@ -73,6 +80,17 @@ impl Fixture {
             .custom_created_at(Timestamp::from(at))
             .sign_with_keys(&self.qa1)
             .unwrap()
+    }
+
+    /// Store a first record, as the relay held it, and note it as what each
+    /// field's first change follows.
+    async fn store_root(&self, root: &Event, d: &str) {
+        self.db
+            .replace_parameterized_event_with_status(self.community, root, d, None)
+            .await
+            .expect("store first record");
+        let key = (d.to_owned(), String::new());
+        self.heads.lock().unwrap().insert(key, root.id.to_hex());
     }
 
     /// A project's first record by QA-1, named `name`, filed in the home.
@@ -88,10 +106,7 @@ impl Fixture {
                 .map(|[n, v]| vec![(*n).to_owned(), (*v).to_owned()]),
         );
         let root = self.sign(30850, T0, "", tags);
-        self.db
-            .replace_parameterized_event_with_status(self.community, &root, d, None)
-            .await
-            .expect("store first record");
+        self.store_root(&root, d).await;
         FileAddress {
             kind: 30850,
             pubkey: self.qa1.public_key().to_hex(),
@@ -100,7 +115,7 @@ impl Fixture {
     }
 
     /// A change setting one field, filed in `h`, `step` seconds after T0.
-    async fn set_in(
+    async fn try_set_in(
         &self,
         file: &FileAddress,
         h: &str,
@@ -108,7 +123,7 @@ impl Fixture {
         field: &str,
         value: &str,
         extra: &[[&str; 2]],
-    ) -> Event {
+    ) -> (Event, ChangeWriteStatus) {
         let mut tags = vec![
             vec!["a".to_owned(), file.to_tag_value()],
             vec!["O".to_owned(), file.d.clone()],
@@ -121,6 +136,16 @@ impl Fixture {
                 .iter()
                 .map(|[n, v]| vec![(*n).to_owned(), (*v).to_owned()]),
         );
+        let key = (file.d.clone(), field.to_owned());
+        let prev = {
+            let heads = self.heads.lock().unwrap();
+            heads
+                .get(&key)
+                .or_else(|| heads.get(&(file.d.clone(), String::new())))
+                .cloned()
+                .expect("a stored first record")
+        };
+        tags.push(vec!["prev".to_owned(), prev]);
         let event = self.sign(1851, T0 + step, "", tags);
         let parsed: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
         let change = fields::parse_change(
@@ -132,17 +157,26 @@ impl Fixture {
         .unwrap();
         let (_, status) = self
             .db
-            .insert_change_checked(
-                self.community,
-                &event,
-                &change,
-                None,
-                None,
-                &FilesFence::Off.into(),
-                false,
-            )
+            .insert_change_checked(self.community, &event, &change, None, None, false)
             .await
             .expect("store change");
+        if status == ChangeWriteStatus::Inserted {
+            self.heads.lock().unwrap().insert(key, event.id.to_hex());
+        }
+        (event, status)
+    }
+
+    /// [`Self::try_set_in`], which the relay takes.
+    async fn set_in(
+        &self,
+        file: &FileAddress,
+        h: &str,
+        step: u64,
+        field: &str,
+        value: &str,
+        extra: &[[&str; 2]],
+    ) -> Event {
+        let (event, status) = self.try_set_in(file, h, step, field, value, extra).await;
         assert_eq!(status, ChangeWriteStatus::Inserted);
         event
     }
@@ -187,10 +221,7 @@ impl Fixture {
                 .map(|[n, v]| vec![(*n).to_owned(), (*v).to_owned()]),
         );
         let root = self.sign(30851, T0, content, tags);
-        self.db
-            .replace_parameterized_event_with_status(self.community, &root, d, None)
-            .await
-            .expect("store first record");
+        self.store_root(&root, d).await;
         FileAddress {
             kind: 30851,
             pubkey: self.qa1.public_key().to_hex(),
@@ -293,8 +324,8 @@ async fn a_text_word_finds_the_project_until_a_later_text_drops_it() {
 }
 
 /// Done-when leg 2: only a reader of the project's home finds it, and a
-/// change filed in another Folder adds no words (§6.2: a reader never folds
-/// it).
+/// change filed in another Folder adds no words: the relay refuses it (§6.13),
+/// and a reader would never fold it (§6.2).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn only_a_reader_of_the_home_finds_the_project() {
@@ -307,8 +338,13 @@ async fn only_a_reader_of_the_home_finds_the_project() {
     assert_eq!(f.found("quokka").await, vec!["p1"]);
 
     let elsewhere = Uuid::new_v4().to_string();
-    f.set_in(&p, &elsewhere, 2, "summary", "wombatword", &[])
+    let (_, status) = f
+        .try_set_in(&p, &elsewhere, 2, "summary", "wombatword", &[])
         .await;
+    assert!(
+        matches!(status, ChangeWriteStatus::Refused(_)),
+        "{status:?}"
+    );
     assert!(f.found("wombat").await.is_empty());
     assert!(f
         .search_as(vec![f.home, elsewhere.parse().unwrap()], "wombat")

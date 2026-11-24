@@ -122,6 +122,16 @@ pub(crate) struct CountRoute {
     pub(crate) fallback: &'static str,
 }
 
+/// Why a readable set could not be given.
+#[derive(Debug)]
+#[allow(dead_code)] // read by the NIP-77 reconciliation (a6e536dc)
+pub(crate) enum ReadableError {
+    /// The filter is refused outright, as a REQ with it would be.
+    Refused(ReadRefusal),
+    /// The database failed.
+    Db(buzz_db::DbError),
+}
+
 /// Why a COUNT could not be answered.
 #[derive(Debug)]
 pub(crate) enum CountError {
@@ -361,9 +371,14 @@ impl ReadScope {
             && event_visible_to_reader(&stored.event, &self.reader)
     }
 
-    /// The `(created_at, id)` of every event `filter` reads for this reader,
-    /// within the filter's own `limit` and window: the set a NIP-77
-    /// reconciliation compares.
+    /// The `(created_at, id)` of the events `filter` reads for this reader:
+    /// what a REQ with it would hand over, the filter-level gates included
+    /// (a refused filter is an error, never an empty set).
+    ///
+    /// Bounded like a REQ: one page of at most the filter's `limit`, capped
+    /// by the relay's page limit, with rows the per-event gates refuse taken
+    /// out after that `LIMIT`. A NIP-77 reconciliation over a filter's whole
+    /// set must page by `until` and lift neither bound here.
     // The NIP-77 reconciliation (a6e536dc) is its first production caller.
     #[allow(dead_code)]
     pub(crate) async fn readable(
@@ -371,14 +386,18 @@ impl ReadScope {
         state: &AppState,
         filter: &Filter,
         community: CommunityId,
-    ) -> buzz_db::Result<Vec<(u64, nostr::EventId)>> {
+    ) -> Result<Vec<(u64, nostr::EventId)>, ReadableError> {
+        if let Some(refused) = refusal(std::slice::from_ref(filter), &self.reader_hex) {
+            return Err(ReadableError::Refused(refused));
+        }
         let Some(read) = self.read(filter, community) else {
             return Ok(Vec::new());
         };
         let rows = state
             .db
             .query_events_routed("readable", &read.query)
-            .await?;
+            .await
+            .map_err(ReadableError::Db)?;
         Ok(rows
             .iter()
             .filter(|stored| self.admits(filter, &read, stored))

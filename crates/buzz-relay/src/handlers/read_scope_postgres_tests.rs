@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use super::group_state_postgres_tests::{create_channel, edit_channel};
 use super::read_scope::ReadScope;
 use super::system_channel_postgres_tests::{
-    bridge, bridge_count, bridge_ids, count_all, fixture, publish, req_all, sorted, Fixture,
+    bridge, bridge_count, bridge_ids, count_all, count_on, fixture, publish, req_all, req_on,
+    sorted, Fixture,
 };
 
 /// The ids every path returns for `filters` as `reader`, and both counts.
@@ -136,4 +137,97 @@ async fn every_read_answer_applies_who_can_read_the_same_way() {
             );
         }
     }
+
+    // A sign-in limited to the open team reads only it, though its owner is a
+    // member of both: over a REQ, a COUNT and the readable set. (An HTTP
+    // sign-in is never limited to some teams.)
+    let limited_to_open = [
+        ("private team", json!([{"kinds": [9], "#h": [p]}]), &none),
+        (
+            "both teams",
+            json!([{"kinds": [9], "#h": [p, o]}]),
+            &in_open,
+        ),
+        ("every team I read", json!([{"kinds": [9]}]), &in_open),
+    ];
+    for (name, filters, expected) in &limited_to_open {
+        let (conn, rx) = limited_conn(&f, &owner, open);
+        let req = sorted(req_on(&f, conn, rx, filters.clone()).await);
+        assert_eq!(&req, *expected, "{name}, signed in to the open team only");
+        let (conn, rx) = limited_conn(&f, &owner, open);
+        let counted = count_on(&f, conn, rx, filters.clone()).await;
+        assert_eq!(counted, req.len() as u64, "{name}: COUNT, limited sign-in");
+        let parsed: Vec<nostr::Filter> = serde_json::from_value(filters.clone()).expect("filters");
+        let scope = ReadScope::resolve(
+            &f.state,
+            f.tenant.community(),
+            &owner.public_key().to_bytes(),
+            Some(vec![open]),
+            &parsed,
+        )
+        .await
+        .expect("scope");
+        let mut readable = Vec::new();
+        for filter in &parsed {
+            for (_, id) in scope
+                .readable(&f.state, filter, f.tenant.community())
+                .await
+                .expect("readable")
+            {
+                readable.push(id.to_hex());
+            }
+        }
+        assert_eq!(sorted(readable), req, "{name}: readable, limited sign-in");
+    }
+}
+
+/// The readable set applies the filter-level gates a REQ applies: gift
+/// wraps addressed to someone else are refused, not listed. Mutation: drop
+/// the `refusal` check in `readable` → RED (the set is empty, not refused).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_readable_set_refuses_what_a_req_refuses() {
+    let f = fixture().await;
+    let reader = Keys::generate();
+    let filter: nostr::Filter = serde_json::from_value(json!({"kinds": [1059]})).expect("filter");
+    let scope = ReadScope::resolve(
+        &f.state,
+        f.tenant.community(),
+        &reader.public_key().to_bytes(),
+        None,
+        std::slice::from_ref(&filter),
+    )
+    .await
+    .expect("scope");
+    let answer = scope
+        .readable(&f.state, &filter, f.tenant.community())
+        .await;
+    assert!(
+        matches!(
+            answer,
+            Err(super::read_scope::ReadableError::Refused(
+                super::read_scope::ReadRefusal::PGated
+            ))
+        ),
+        "gift wraps without #p=self are refused: {answer:?}"
+    );
+}
+
+type Conn = (
+    std::sync::Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+);
+
+/// A socket signed in as `reader` with a sign-in limited to `channel`.
+fn limited_conn(f: &Fixture, reader: &Keys, channel: uuid::Uuid) -> Conn {
+    let (conn, rx) = super::group_state_postgres_tests::test_conn(&f.tenant, reader);
+    *conn.auth_state.lock().expect("auth state") =
+        crate::connection::AuthState::Authenticated(buzz_auth::AuthContext {
+            pubkey: reader.public_key(),
+            scopes: Vec::new(),
+            channel_ids: Some(vec![channel]),
+            auth_method: buzz_auth::AuthMethod::Nip42,
+            agent_owner_pubkey: None,
+        });
+    (conn, rx)
 }

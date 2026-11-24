@@ -90,7 +90,17 @@ async fn req(f: &Fixture, reader: &Keys, filter: Value) -> Vec<String> {
 
 /// [`req`] with several filters in one REQ.
 pub(super) async fn req_all(f: &Fixture, reader: &Keys, filters: Value) -> Vec<String> {
-    let (conn, mut rx) = test_conn(&f.tenant, reader);
+    let (conn, rx) = test_conn(&f.tenant, reader);
+    req_on(f, conn, rx, filters).await
+}
+
+/// [`req_all`] on a connection the caller set up.
+pub(super) async fn req_on(
+    f: &Fixture,
+    conn: std::sync::Arc<crate::connection::ConnectionState>,
+    mut rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    filters: Value,
+) -> Vec<String> {
     let filters: Vec<nostr::Filter> = serde_json::from_value(filters).expect("filters");
     let before = vec![None; filters.len()];
     crate::handlers::req::handle_req("s".into(), filters, before, conn, f.state.clone()).await;
@@ -116,7 +126,17 @@ async fn count(f: &Fixture, reader: &Keys, filter: Value) -> u64 {
 
 /// [`count`] with several filters in one COUNT.
 pub(super) async fn count_all(f: &Fixture, reader: &Keys, filters: Value) -> u64 {
-    let (conn, mut rx) = test_conn(&f.tenant, reader);
+    let (conn, rx) = test_conn(&f.tenant, reader);
+    count_on(f, conn, rx, filters).await
+}
+
+/// [`count_all`] on a connection the caller set up.
+pub(super) async fn count_on(
+    f: &Fixture,
+    conn: std::sync::Arc<crate::connection::ConnectionState>,
+    mut rx: tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    filters: Value,
+) -> u64 {
     let filters: Vec<nostr::Filter> = serde_json::from_value(filters).expect("filters");
     crate::handlers::count::handle_count("c".into(), filters, conn, f.state.clone()).await;
     while let Ok(frame) = rx.try_recv() {

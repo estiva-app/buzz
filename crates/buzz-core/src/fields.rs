@@ -9,7 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_NAMED_FILE};
+use crate::kind::{
+    KIND_DOCUMENT, KIND_FILE, KIND_FOLDER_COMMAND, KIND_LL_CHANGE, KIND_LL_ISSUE, KIND_LL_PROJECT,
+    KIND_NAMED_FILE,
+};
 use crate::refusal::Code;
 
 /// First-record kinds whose fields a `kind:1851` changes: a Peek topic, a Leaf
@@ -780,8 +783,83 @@ pub fn fence_refusal(change: &Change, root: Option<&Root>, fences: &Fences) -> O
     None
 }
 
+/// Whether `d` is a file's id: a random (version 4) lowercase uuid with the
+/// RFC variant, hyphenated, and nothing else (§6.1). So the all-zero uuid,
+/// another version, upper case and the braced, urn and simple forms
+/// `uuid::Uuid::parse_str` takes are not.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-files-id-is-a-random-uuid-the-same-rule-as-a-teams-id.md
+pub fn is_file_id(d: &str) -> bool {
+    let bytes = d.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+/// Why an event is refused for naming a file by an id that is not one
+/// ([`is_file_id`]; §6.1, §9.2 R10), from its tags alone, so the answer is the
+/// same whether or not the relay holds the file:
+///
+/// - an event of a [`FILE_KINDS`] kind with no `d`, two, or one that is not;
+/// - a `kind:1851` or `kind:1852` whose `a` names a file kind with such a `d`,
+///   or whose `o` is one, and a `1851` naming a file whose `O` is one.
+///
+/// Other tags that name a file (an issue's project `a`, a move's `A`, a field
+/// value, a comment's or a message's tags) are left to readers, which treat a
+/// file that cannot exist as any missing file.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-server-refuses-a-file-whose-id-is-not-a-random-uuid.md
+pub fn file_id_refusal(kind: u32, tags: &[Vec<String>]) -> Option<String> {
+    let values = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+            .map(|t| t.get(1).map(String::as_str).unwrap_or_default())
+    };
+    if FILE_KINDS.contains(&kind) {
+        let d: Vec<&str> = values("d").collect();
+        if d.len() != 1 || !is_file_id(d[0]) {
+            return Some(
+                Code::BadFileId
+                    .refuse("a file's id is exactly one d, a random (version 4) lowercase uuid"),
+            );
+        }
+    }
+    if kind == KIND_LL_CHANGE || kind == KIND_FOLDER_COMMAND {
+        // The `d` of every `a` whose kind is a file's, an empty or missing one
+        // included, which `parse_file_address` would not call an address.
+        let files: Vec<&str> = values("a")
+            .filter_map(|a| {
+                let mut parts = a.splitn(3, ':');
+                let written = parts.next()?;
+                // Written as the plain number, as `parse_file_address` reads it.
+                let kind = written
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|k| k.to_string() == written)?;
+                FILE_KINDS
+                    .contains(&kind)
+                    .then(|| parts.nth(1).unwrap_or_default())
+            })
+            .collect();
+        let about = (kind == KIND_LL_CHANGE && !files.is_empty())
+            .then(|| values("O"))
+            .into_iter()
+            .flatten();
+        let mut named = files.into_iter().chain(about).chain(values("o"));
+        if named.any(|d| !is_file_id(d)) {
+            return Some(Code::BadFileId.refuse(
+                "it names a file by an id that is not a random (version 4) lowercase uuid, \
+                 so no such file can exist",
+            ));
+        }
+    }
+    None
+}
+
 /// Why a named first record (`kind:30852`, §6.1) is refused, from its tags and
-/// content: `d` not a lowercase UUID, no `k` or two, a `k` naming a base type,
+/// content: `d` not a file's id ([`file_id_refusal`]), no `k` or two, a `k` naming a base type,
 /// no `h` or two, or one not a lowercase UUID, a `buzz-channel`, or any content.
 pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String> {
     let values = |name: &str| {
@@ -790,11 +868,10 @@ pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String>
             .map(|t| t.get(1).map(String::as_str).unwrap_or_default())
             .collect::<Vec<_>>()
     };
-    let d = values("d");
     let lowercase_uuid =
         |d: &str| uuid::Uuid::parse_str(d).is_ok_and(|u| u.hyphenated().to_string() == d);
-    if d.len() != 1 || !lowercase_uuid(d[0]) {
-        return Some(invalid("a named first record's d is a lowercase UUID"));
+    if let Some(refusal) = file_id_refusal(KIND_NAMED_FILE, tags) {
+        return Some(refusal);
     }
     match values("k").as_slice() {
         [k] if !k.is_empty() && !BASE_TYPES.contains(k) => {}
@@ -1406,12 +1483,12 @@ mod tests {
             (
                 tags(&[&["d", &upper], &["k", "acme.invoice"], &["h", FOLDER]]),
                 "",
-                "lowercase UUID",
+                "invalid: bad-file-id: ",
             ),
             (
                 tags(&[&["d", "invoice-1"], &["k", "acme.invoice"], &["h", FOLDER]]),
                 "",
-                "lowercase UUID",
+                "invalid: bad-file-id: ",
             ),
             (
                 tags(ok),
@@ -1443,6 +1520,93 @@ mod tests {
                 "{t:?}: {got:?}"
             );
         }
+    }
+
+    /// A file's id is a random lowercase uuid on every file kind, and a change
+    /// or a move that names a file by any other id is refused (§6.1, §9.2 R10).
+    #[test]
+    fn a_file_id_is_a_random_lowercase_uuid() {
+        const V4: &str = "9f1c4e8a-2b7d-4c31-9e05-6a8f2d3b1c47";
+        const TEAM: &str = "05bebd5b-0000-4000-8000-000000000002";
+        let odd = [
+            "PROJ-1",
+            "9F1C4E8A-2B7D-4C31-9E05-6A8F2D3B1C47",
+            "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+            "01936b2e-8a3c-7c4d-9e5f-0a1b2c3d4e5f",
+            "00000000-0000-0000-0000-000000000000",
+            "9f1c4e8a-2b7d-4c31-7e05-6a8f2d3b1c47",
+            "9f1c4e8a2b7d4c319e056a8f2d3b1c47",
+            "{9f1c4e8a-2b7d-4c31-9e05-6a8f2d3b1c47}",
+            "urn:uuid:9f1c4e8a-2b7d-4c31-9e05-6a8f2d3b1c47",
+            "9f1c4e8a-2b7d-4c31-9e05-6a8f2d3b1c47 ",
+            "",
+        ];
+        assert!(is_file_id(V4));
+        // Every RFC variant digit is a random uuid's, and so every hex digit
+        // elsewhere: a quarter of new files would otherwise be refused.
+        for variant in ['8', '9', 'a', 'b'] {
+            for digit in "0123456789abcdef".chars() {
+                let d = format!("{digit}f1c4e8a-2b7d-4c31-{variant}e05-6a8f2d3b1c4{digit}");
+                assert!(is_file_id(&d), "{d}");
+                assert_eq!(
+                    file_id_refusal(KIND_LL_ISSUE, &tags(&[&["d", &d]])),
+                    None,
+                    "{d}"
+                );
+            }
+        }
+        let reason = file_id_refusal(KIND_LL_ISSUE, &tags(&[&["d", "PROJ-1"]])).unwrap();
+        assert_eq!(Code::of(&reason), Some(Code::BadFileId), "{reason}");
+        for d in odd {
+            assert!(!is_file_id(d), "{d:?}");
+        }
+        let refused = |kind: u32, t: &[&[&str]]| {
+            file_id_refusal(kind, &tags(t)).is_some_and(|r| r.starts_with("invalid: bad-file-id: "))
+        };
+        for kind in FILE_KINDS {
+            assert!(!refused(kind, &[&["d", V4], &["h", TEAM]]), "{kind}");
+            assert!(refused(kind, &[&["h", TEAM]]), "{kind} no d");
+            assert!(
+                refused(kind, &[&["d", V4], &["d", V4], &["h", TEAM]]),
+                "{kind} two d"
+            );
+            for d in odd {
+                assert!(refused(kind, &[&["d", d], &["h", TEAM]]), "{kind} {d:?}");
+                let at = format!("{kind}:{}:{d}", "ab".repeat(32));
+                // A change aimed at it, by `a` (with its `O`) and by `o`.
+                assert!(refused(
+                    KIND_LL_CHANGE,
+                    &[&["a", &at], &["O", d], &["h", TEAM]]
+                ));
+                assert!(refused(KIND_LL_CHANGE, &[&["a", &at], &["h", TEAM]]));
+                let fine = format!("{kind}:{}:{V4}", "ab".repeat(32));
+                assert!(refused(
+                    KIND_LL_CHANGE,
+                    &[&["a", &fine], &["O", V4], &["o", d]]
+                ));
+                // A move naming it, by `a` or by `o`.
+                assert!(refused(KIND_FOLDER_COMMAND, &[&["a", &at], &["h", TEAM]]));
+                assert!(refused(KIND_FOLDER_COMMAND, &[&["o", d], &["h", TEAM]]));
+            }
+            let fine = format!("{kind}:{}:{V4}", "ab".repeat(32));
+            assert!(!refused(
+                KIND_LL_CHANGE,
+                &[&["a", &fine], &["O", V4], &["o", V4]]
+            ));
+            assert!(!refused(KIND_FOLDER_COMMAND, &[&["a", &fine], &["o", V4]]));
+        }
+        // A change on a team's own address is not a file's, and carries no `O`
+        // to check; an `a` naming a kind that is no file is not looked at.
+        let team = format!("39000:{}:{TEAM}", "ab".repeat(32));
+        assert!(!refused(
+            KIND_LL_CHANGE,
+            &[&["a", &team], &["field", "archived"]]
+        ));
+        let settings = format!("30078:{}:PROJ-1", "ab".repeat(32));
+        assert!(!refused(KIND_FOLDER_COMMAND, &[&["a", &settings]]));
+        // Any other kind keeps its own `d`: app settings and listings.
+        assert!(!refused(30078, &[&["d", "estiva-ship-settings"]]));
+        assert!(!refused(31990, &[&["d", "tide-table"]]));
     }
 
     /// Only `P` sets `follow:<P>`, to all, important or empty, on any place —

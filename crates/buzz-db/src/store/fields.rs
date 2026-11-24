@@ -286,7 +286,7 @@ fn refusal(change: &Change, root: Option<&Root>, stored: &[Change]) -> Option<St
 
 /// Store a change to a file after checking it under the file's lock: every
 /// `prev` it carries must be its field's current change, and the order's rules
-/// apply when its file is fenced. Refusals write nothing; a change setting
+/// apply to every file (§6.13). Refusals write nothing; a change setting
 /// several fields is taken whole or refused whole. A stored change is kept
 /// as its fields' current change in the same transaction; with `kept`, the
 /// check reads those instead of folding the file's changes.
@@ -410,7 +410,7 @@ pub struct NewestChanges {
 impl Db {
     /// Store a change to a file after checking it under the file's lock: every
     /// `prev` it carries must be its field's current change, and the order's
-    /// rules apply when its file is fenced. Refusals write nothing; a change
+    /// rules apply to every file (§6.13). Refusals write nothing; a change
     /// setting several fields is taken whole or refused whole.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "insert_change_checked", system = "postgresql")]
@@ -473,7 +473,7 @@ impl Db {
 
     /// Whether a first record was ever written at `file`'s address with
     /// another id than `id`, deleted versions included, and the Folder of the
-    /// newest one. The fence refuses a republished first record (§6.1).
+    /// newest one. The relay refuses a republished first record (§6.1).
     pub async fn first_record_elsewhere(
         &self,
         community: CommunityId,
@@ -538,9 +538,8 @@ impl Db {
 
     /// The kind and Folder of each file (a first record of any file kind) a
     /// deletion names: by `a` (its address), and by `e` (its first record, or
-    /// a change whose `a` names one). The fence refuses a `kind:5` naming one
-    /// of a type it keeps in order (§6.13); a named first record is always
-    /// fenced.
+    /// a change whose `a` names one). The relay refuses a `kind:5` naming any
+    /// file (§6.13).
     pub async fn ordered_file_folders_named(
         &self,
         community: CommunityId,
@@ -610,7 +609,7 @@ impl Db {
             .await?;
             match row {
                 Some((tags,)) => folders.push((file.kind, Root::folder_of(&tags_of(tags)))),
-                // A named first record is fenced wherever it is, stored or not.
+                // A named first record is kept in order wherever it is, stored or not.
                 None if file.kind == KIND_NAMED_FILE => folders.push((file.kind, None)),
                 None => {}
             }

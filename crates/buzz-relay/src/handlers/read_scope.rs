@@ -415,12 +415,19 @@ impl ReadScope {
         let page = buzz_db::DEFAULT_MAX_PAGE_LIMIT;
         read.query.limit = Some(page);
         let mut set = Vec::new();
+        // Rows `admits` turns away (someone else's author-only events) are
+        // read too; bound them as well, or a mixed question walks them all.
+        let mut scanned = 0usize;
         loop {
             let rows = state
                 .db
                 .query_events_routed("readable", &read.query)
                 .await
                 .map_err(ReadableError::Db)?;
+            scanned += rows.len();
+            if scanned > max.saturating_mul(2) {
+                return Err(ReadableError::TooBig(max));
+            }
             for stored in rows.iter().filter(|s| self.admits(filter, &read, s)) {
                 if set.len() == max {
                     return Err(ReadableError::TooBig(max));

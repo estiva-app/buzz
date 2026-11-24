@@ -190,6 +190,8 @@ async fn a_member_learns_what_was_written_and_deleted_since() {
         0,
         "NEG-CLOSE released it"
     );
+    // Its share of the relay's held-ids budget came back with it.
+    assert_eq!(f.state.reconciliations.held_ids(), 0, "budget given back");
 
     // A tag filter (`#t`) narrows the set as it narrows a REQ.
     let event = EventBuilder::new(Kind::Custom(9), "tagged")
@@ -385,6 +387,50 @@ async fn refusals_are_neg_err_on_the_reconciliations_id() {
             .starts_with("auth-required:"),
         "{frame}"
     );
+
+    // A sign-in limited to other scopes may not read messages, so it may not
+    // learn which exist either.
+    let (conn, mut rx) = test_conn(&f.tenant, &reader);
+    *conn.auth_state.lock().expect("lock") =
+        crate::connection::AuthState::Authenticated(buzz_auth::AuthContext {
+            pubkey: reader.public_key(),
+            scopes: vec![buzz_auth::Scope::UsersWrite],
+            channel_ids: None,
+            auth_method: buzz_auth::AuthMethod::Nip42,
+            agent_owner_pubkey: None,
+        });
+    dispatch(
+        &json!(["NEG-OPEN", "s", {"kinds": [9]}, initial]).to_string(),
+        &conn,
+        &f,
+    );
+    assert_eq!(
+        next_frame(&mut rx).await,
+        json!(["NEG-ERR", "s", "restricted: insufficient scope"])
+    );
+    assert_eq!(f.state.reconciliations.open_count(conn.conn_id), 0);
+
+    // Closed while its set is still being read, a reconciliation stops
+    // reading and gives its request slot back before the read could finish
+    // (the runtime has not polled the database yet). Mutation: drop the
+    // `stop` branch of the build's select → RED.
+    let (conn, mut rx) = test_conn(&f.tenant, &reader);
+    let slots = f.state.handler_semaphore.available_permits();
+    dispatch(
+        &json!(["NEG-OPEN", "c", {"kinds": [9]}, initial]).to_string(),
+        &conn,
+        &f,
+    );
+    dispatch(r#"["NEG-CLOSE","c"]"#, &conn, &f);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        f.state.handler_semaphore.available_permits(),
+        slots,
+        "the abandoned read gave its slot back"
+    );
+    assert!(rx.try_recv().is_err(), "nothing is answered after a close");
 
     let (conn, mut rx) = test_conn(&f.tenant, &reader);
     for filter in [

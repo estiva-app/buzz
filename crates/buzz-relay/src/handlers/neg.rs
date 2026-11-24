@@ -15,13 +15,15 @@
 //! Why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-copy-on-the-device-catches-up-with-nip-77.md
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use buzz_auth::Scope;
 use dashmap::DashMap;
 use negentropy::{Id, Negentropy, NegentropyStorageVector};
 use nostr::Filter;
+use tokio_util::sync::DropGuard;
 use tracing::{warn, Instrument};
 use uuid::Uuid;
 
@@ -38,6 +40,10 @@ pub(crate) const MAX_OPEN_PER_CONNECTION: usize = 8;
 /// Rounds one reconciliation may take. Only its opening counts against the
 /// allowance, so its rounds are bounded here.
 pub(crate) const MAX_ROUNDS: u32 = 100;
+/// Ids every open reconciliation on this server holds together (about 40
+/// bytes each, so ~400 MB). Past it a new one is `rate-limited:`, so many
+/// sockets holding big sets cannot exhaust memory.
+pub(crate) const MAX_HELD_IDS: usize = 10_000_000;
 /// A reconciliation the client has not answered for this long is closed.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest message the relay sends in one round, before hex encoding.
@@ -47,8 +53,43 @@ type Reconciler = Negentropy<'static, NegentropyStorageVector>;
 
 enum Stage {
     /// The set is being read; the client waits for the first `NEG-MSG`.
-    Building,
-    Ready(Box<Reconciler>),
+    /// Dropping it (a close, a refusal, a reopen of the id, the connection
+    /// closing) stops the read, so an abandoned one holds no request slot.
+    Building { _stop: DropGuard },
+    /// The set, with its share of [`MAX_HELD_IDS`], given back when dropped.
+    Ready {
+        reconciler: Box<Reconciler>,
+        _held: Held,
+    },
+}
+
+/// A set's share of [`MAX_HELD_IDS`]. Dropping it gives the share back, so
+/// every way a reconciliation ends (close, refusal, idle, replacement, the
+/// connection closing) releases it.
+struct Held {
+    ids: usize,
+    total: Arc<AtomicUsize>,
+}
+
+impl Held {
+    /// Takes `ids` from the budget, or `None` if that would pass it.
+    fn take(total: &Arc<AtomicUsize>, ids: usize) -> Option<Self> {
+        total
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(ids).filter(|&n| n <= MAX_HELD_IDS)
+            })
+            .ok()
+            .map(|_| Self {
+                ids,
+                total: Arc::clone(total),
+            })
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.ids, Ordering::AcqRel);
+    }
 }
 
 struct Open {
@@ -66,10 +107,15 @@ struct ConnectionReconciliations {
     open: HashMap<String, Open>,
 }
 
-/// Every connection's open reconciliations, released when it closes.
+type ConnHeld = Arc<Mutex<ConnectionReconciliations>>;
+
+/// Every connection's open reconciliations, released when it closes. Each
+/// connection's sit behind their own lock, so a round computed on one never
+/// holds up another connection's.
 #[derive(Default)]
 pub(crate) struct Reconciliations {
-    by_conn: DashMap<Uuid, ConnectionReconciliations>,
+    by_conn: DashMap<Uuid, ConnHeld>,
+    held_ids: Arc<AtomicUsize>,
 }
 
 impl Reconciliations {
@@ -78,24 +124,38 @@ impl Reconciliations {
         self.by_conn.remove(&conn_id);
     }
 
+    /// `conn_id`'s reconciliations, if it holds any; the map's own lock is
+    /// held only to clone them out.
+    fn of(&self, conn_id: Uuid) -> Option<ConnHeld> {
+        self.by_conn.get(&conn_id).map(|c| Arc::clone(&c))
+    }
+
+    /// Runs `f` on `conn_id`'s reconciliations, if it holds any.
+    fn with_conn<R>(
+        &self,
+        conn_id: Uuid,
+        f: impl FnOnce(&mut ConnectionReconciliations) -> R,
+    ) -> Option<R> {
+        let held = self.of(conn_id)?;
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(f(&mut held))
+    }
+
     /// Forgets `sub_id` on `conn_id`, whichever generation it is.
     fn close(&self, conn_id: Uuid, sub_id: &str) {
-        if let Some(mut conn) = self.by_conn.get_mut(&conn_id) {
-            conn.open.remove(sub_id);
-        }
+        self.with_conn(conn_id, |c| c.open.remove(sub_id));
     }
 
     /// Forgets `sub_id` only if it is still `generation`.
     fn close_generation(&self, conn_id: Uuid, sub_id: &str, generation: u64) {
-        if let Some(mut conn) = self.by_conn.get_mut(&conn_id) {
-            if conn
-                .open
+        self.with_conn(conn_id, |c| {
+            if c.open
                 .get(sub_id)
                 .is_some_and(|o| o.generation == generation)
             {
-                conn.open.remove(sub_id);
+                c.open.remove(sub_id);
             }
-        }
+        });
     }
 
     /// Runs `f` on `sub_id` if it is still `generation`.
@@ -106,16 +166,23 @@ impl Reconciliations {
         generation: u64,
         f: impl FnOnce(&mut Open) -> R,
     ) -> Option<R> {
-        let mut conn = self.by_conn.get_mut(&conn_id)?;
-        conn.open
-            .get_mut(sub_id)
-            .filter(|o| o.generation == generation)
-            .map(f)
+        self.with_conn(conn_id, |c| {
+            c.open
+                .get_mut(sub_id)
+                .filter(|o| o.generation == generation)
+                .map(f)
+        })
+        .flatten()
     }
 
     #[cfg(test)]
     pub(crate) fn open_count(&self, conn_id: Uuid) -> usize {
-        self.by_conn.get(&conn_id).map_or(0, |c| c.open.len())
+        self.with_conn(conn_id, |c| c.open.len()).unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_ids(&self) -> usize {
+        self.held_ids.load(Ordering::Acquire)
     }
 }
 
@@ -147,12 +214,16 @@ pub(crate) fn open(
         ));
         return;
     }
+    let stop = conn.cancel.child_token();
     let generation = {
-        let mut held = state
-            .reconciliations
-            .by_conn
-            .entry(conn.conn_id)
-            .or_default();
+        let held = Arc::clone(
+            &state
+                .reconciliations
+                .by_conn
+                .entry(conn.conn_id)
+                .or_default(),
+        );
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
         held.open.remove(&sub_id);
         if held.open.len() >= MAX_OPEN_PER_CONNECTION {
             None
@@ -163,7 +234,9 @@ pub(crate) fn open(
                 sub_id.clone(),
                 Open {
                     generation,
-                    stage: Stage::Building,
+                    stage: Stage::Building {
+                        _stop: stop.clone().drop_guard(),
+                    },
                     rounds: 0,
                     last_active: Instant::now(),
                 },
@@ -194,17 +267,35 @@ pub(crate) fn open(
     tokio::spawn(
         async move {
             let pubkey = ctx.pubkey.to_bytes().to_vec();
-            let built = build(&filter, &message, &pubkey, ctx.channel_ids, &conn, &state).await;
+            // Stops reading, and gives the slot back, once nobody waits for
+            // it: closed, reopened, the socket gone or its sign-in expired.
+            let built = tokio::select! {
+                () = stop.cancelled() => return,
+                () = conn.nip_fi_gate.cancelled() => return,
+                built = build(&filter, &message, &pubkey, ctx.channel_ids, &conn, &state) => built,
+            };
             drop(permit);
             match built {
-                Ok((reconciler, reply)) => {
+                Ok((reconciler, reply, size)) => {
+                    let Some(held) = Held::take(&state.reconciliations.held_ids, size) else {
+                        state
+                            .reconciliations
+                            .close_generation(conn.conn_id, &sub_id, generation);
+                        conn.send(RelayMessage::neg_err(
+                            &sub_id,
+                            "rate-limited: the relay is comparing too much at once; ask again shortly",
+                        ));
+                        return;
+                    };
                     let installed = state.reconciliations.with_generation(
                         conn.conn_id,
                         &sub_id,
                         generation,
                         |open| {
-                            open.stage = Stage::Ready(Box::new(reconciler));
-                            open.rounds = 1;
+                            open.stage = Stage::Ready {
+                                reconciler: Box::new(reconciler),
+                                _held: held,
+                            };
                             open.last_active = Instant::now();
                         },
                     );
@@ -255,7 +346,7 @@ async fn build(
     token_channel_ids: Option<Vec<Uuid>>,
     conn: &ConnectionState,
     state: &AppState,
-) -> Result<(Reconciler, Vec<u8>), Refused> {
+) -> Result<(Reconciler, Vec<u8>, usize), Refused> {
     let community = conn.tenant.community();
     let filters = std::slice::from_ref(filter);
     let requested = super::req::extract_channel_ids_from_filters_limited(filters)
@@ -286,8 +377,11 @@ async fn build(
             ReadableError::TooBig(max) => Refused::TooBig(max),
             ReadableError::Db(e) => Refused::from(super::req::db_read_closed_reason(&e)),
         })?;
-    metrics::histogram!("buzz_neg_set_size").record(set.len() as f64);
-    answer_initial(set, message).map_err(|e| Refused::Reason(format!("invalid: {e}")))
+    let size = set.len();
+    metrics::histogram!("buzz_neg_set_size").record(size as f64);
+    let (reconciler, reply) =
+        answer_initial(set, message).map_err(|e| Refused::Reason(format!("invalid: {e}")))?;
+    Ok((reconciler, reply, size))
 }
 
 /// Seals `set` and answers the client's initial message from it.
@@ -307,25 +401,18 @@ fn answer_initial(
 
 /// `NEG-MSG`: the client's next round, answered from the set built at open.
 pub(crate) fn round(sub_id: &str, message: &[u8], conn: &ConnectionState, state: &AppState) {
-    let answer = {
-        let Some(mut held) = state.reconciliations.by_conn.get_mut(&conn.conn_id) else {
-            conn.send(RelayMessage::neg_err(
-                sub_id,
-                "closed: no such reconciliation",
-            ));
-            return;
-        };
+    let answer = state.reconciliations.with_conn(conn.conn_id, |held| {
         let answer = match held.open.get_mut(sub_id) {
             None => Err("closed: no such reconciliation".to_string()),
             Some(Open {
-                stage: Stage::Building,
+                stage: Stage::Building { .. },
                 ..
             }) => Err("invalid: wait for the relay's first NEG-MSG".to_string()),
             Some(Open { rounds, .. }) if *rounds >= MAX_ROUNDS => Err(format!(
                 "closed: a reconciliation takes at most {MAX_ROUNDS} rounds"
             )),
             Some(Open {
-                stage: Stage::Ready(reconciler),
+                stage: Stage::Ready { reconciler, .. },
                 rounds,
                 last_active,
                 ..
@@ -341,7 +428,8 @@ pub(crate) fn round(sub_id: &str, message: &[u8], conn: &ConnectionState, state:
             held.open.remove(sub_id);
         }
         answer
-    };
+    });
+    let answer = answer.unwrap_or_else(|| Err("closed: no such reconciliation".to_string()));
     conn.send(match answer {
         Ok(reply) => RelayMessage::neg_msg(sub_id, &reply),
         Err(reason) => RelayMessage::neg_err(sub_id, &reason),
@@ -387,4 +475,48 @@ fn close_when_idle(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    /// A build that finishes after its id was reopened finds a newer
+    /// generation and installs nothing. Mutation: drop the generation check
+    /// in `with_generation` → RED.
+    #[test]
+    fn a_stale_build_cannot_touch_a_reopened_reconciliation() {
+        let reconciliations = Reconciliations::default();
+        let conn_id = Uuid::new_v4();
+        let mut held = ConnectionReconciliations::default();
+        held.open.insert(
+            "x".into(),
+            Open {
+                generation: 2,
+                stage: Stage::Building {
+                    _stop: CancellationToken::new().drop_guard(),
+                },
+                rounds: 0,
+                last_active: Instant::now(),
+            },
+        );
+        reconciliations
+            .by_conn
+            .insert(conn_id, Arc::new(Mutex::new(held)));
+        assert_eq!(
+            reconciliations.with_generation(conn_id, "x", 1, |_| ()),
+            None
+        );
+        assert_eq!(
+            reconciliations.with_generation(conn_id, "x", 2, |_| ()),
+            Some(())
+        );
+        reconciliations.close_generation(conn_id, "x", 1);
+        assert_eq!(
+            reconciliations.open_count(conn_id),
+            1,
+            "a stale close keeps it"
+        );
+    }
 }

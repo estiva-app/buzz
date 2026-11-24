@@ -1323,6 +1323,11 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
     };
 
     if !enforce_ws_admission(&msg, &conn, &state).await {
+        // Its NEG-ERR ends the reconciliation for the client; end it here too,
+        // or an earlier one under the same id lives on.
+        if let ClientMessage::NegOpen { sub_id, .. } | ClientMessage::NegMsg { sub_id, .. } = &msg {
+            handlers::neg::close(sub_id, &conn, &state);
+        }
         return;
     }
 

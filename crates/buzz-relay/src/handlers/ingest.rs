@@ -3252,6 +3252,15 @@ async fn ingest_event_inner(
         }
     }
 
+    // Estiva: a file's id is a random lowercase uuid, on every file kind and in
+    // every change or move aimed at one. Checked from the event alone, after
+    // membership and before any lookup, so the answer says nothing about
+    // which files the relay holds (SPEC §6.1, §9.2 R10).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-server-refuses-a-file-whose-id-is-not-a-random-uuid.md
+    if let Some(reason) = buzz_core::fields::file_id_refusal(kind_u32, &tag_lists(&event)) {
+        return Err(IngestError::Rejected(reason));
+    }
+
     // Handled directly — these mutate relay_members and do NOT get stored.
     // The handler enforces the durable community ban itself: the write-path
     // gate above exempts relay-admin kinds so timed-out admins keep their

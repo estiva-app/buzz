@@ -48,6 +48,10 @@ pub enum Code {
     DeleteByField,
     /// A change's `K` is not the type of the file its `a` names (§6.2).
     TypeMismatch,
+    /// A file event whose `d` is not exactly one random (version 4) lowercase
+    /// uuid, or a change or move that names a file by such an id (§6.1, §9.2
+    /// R10).
+    BadFileId,
 }
 
 impl Code {
@@ -69,6 +73,7 @@ impl Code {
             Self::TextIsAChange => "text-is-a-change",
             Self::DeleteByField => "delete-by-field",
             Self::TypeMismatch => "type-mismatch",
+            Self::BadFileId => "bad-file-id",
         }
     }
 
@@ -105,6 +110,7 @@ impl Code {
             Self::TextIsAChange,
             Self::DeleteByField,
             Self::TypeMismatch,
+            Self::BadFileId,
         ]
         .into_iter()
         .find(|code| {

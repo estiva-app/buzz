@@ -1461,6 +1461,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "metrics-util",
  "moka",
+ "negentropy",
  "nostr 0.44.7",
  "opentelemetry",
  "opentelemetry-otlp",

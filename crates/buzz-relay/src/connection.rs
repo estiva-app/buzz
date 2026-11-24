@@ -755,6 +755,7 @@ async fn handle_active_connection(
         }
         let _ = auth_cancel_task.await;
         crate::handlers::close::release_connection_subscriptions(&conn, &state).await;
+        state.reconciliations.release(conn.conn_id);
         state.conn_manager.deregister(conn.conn_id);
         if let Some(auth_ctx) = authenticated {
             if !state.conn_manager.has_admitted_connection(
@@ -1418,6 +1419,19 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         }
         ClientMessage::Close(sub_id) => {
             handlers::close::handle_close(sub_id, Arc::clone(&conn), Arc::clone(&state)).await;
+        }
+        ClientMessage::NegOpen {
+            sub_id,
+            filter,
+            message,
+        } => handlers::neg::open(sub_id, filter, message, conn, state),
+        ClientMessage::NegMsg { sub_id, message } => {
+            handlers::neg::round(&sub_id, &message, &conn, &state);
+        }
+        ClientMessage::NegClose(sub_id) => handlers::neg::close(&sub_id, &conn, &state),
+        ClientMessage::NegInvalid { sub_id, reason } => {
+            handlers::neg::close(&sub_id, &conn, &state);
+            conn.send(RelayMessage::neg_err(&sub_id, &reason));
         }
     }
 }

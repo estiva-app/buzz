@@ -27,7 +27,7 @@ async fn every_path(f: &Fixture, reader: &Keys, filters: &Value) -> (Vec<String>
     let mut readable = Vec::new();
     for filter in &parsed {
         for (_, id) in scope
-            .readable(&f.state, filter, f.tenant.community())
+            .readable(&f.state, filter, f.tenant.community(), usize::MAX)
             .await
             .expect("readable")
         {
@@ -170,7 +170,7 @@ async fn every_read_answer_applies_who_can_read_the_same_way() {
         let mut readable = Vec::new();
         for filter in &parsed {
             for (_, id) in scope
-                .readable(&f.state, filter, f.tenant.community())
+                .readable(&f.state, filter, f.tenant.community(), usize::MAX)
                 .await
                 .expect("readable")
             {
@@ -200,7 +200,7 @@ async fn a_readable_set_refuses_what_a_req_refuses() {
     .await
     .expect("scope");
     let answer = scope
-        .readable(&f.state, &filter, f.tenant.community())
+        .readable(&f.state, &filter, f.tenant.community(), usize::MAX)
         .await;
     assert!(
         matches!(

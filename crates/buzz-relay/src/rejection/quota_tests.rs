@@ -104,6 +104,11 @@ fn assert_quota_frame(frame: &serde_json::Value, msg: &ClientMessage, max_retry:
             assert_eq!(frame[1], *sub_id);
             frame[2].as_str().unwrap()
         }
+        ClientMessage::NegOpen { sub_id, .. } => {
+            assert_eq!(frame[0], "NEG-ERR");
+            assert_eq!(frame[1], *sub_id);
+            frame[2].as_str().unwrap()
+        }
         _ => panic!("unexpected frame"),
     };
     // Exact grammar: clients including buzz-app anchor both ends of this hint.
@@ -182,6 +187,29 @@ async fn ws_flood_budget_is_shared_by_ephemeral_stored_req_and_count() {
     }
     assert_eq!(counter(&state, &conn, LimitType::Messages).await, Some(1));
     assert_metric(&recorder, "websocket", "quota", "ws_operations", 4);
+}
+
+/// A reconciliation counts once, at its opening, like the question it
+/// replaces; its rounds and its close are free (Miky, 2026-11-23). Over the
+/// budget its refusal is a `NEG-ERR` on its own id. Mutation: drop `NegOpen`
+/// from `enforce_ws_admission` → RED; count `NegMsg` → RED.
+#[tokio::test]
+#[ignore = "requires explicit isolated BUZZ_TEST_REDIS_URL"]
+async fn a_reconciliation_counts_once_against_the_ws_budget() {
+    let state = state_with_limits(10, 20, 1).await; // Five operations per window.
+    let (conn, mut rx) = connection(false);
+    let open = ClientMessage::parse(r#"["NEG-OPEN","n",{"kinds":[9]},"6100"]"#).unwrap();
+    let round = ClientMessage::parse(r#"["NEG-MSG","n","6100"]"#).unwrap();
+    let close = ClientMessage::parse(r#"["NEG-CLOSE","n"]"#).unwrap();
+    for _ in 0..5 {
+        assert!(enforce_ws_admission(&open, &conn, &state).await);
+    }
+    for _ in 0..20 {
+        assert!(enforce_ws_admission(&round, &conn, &state).await);
+        assert!(enforce_ws_admission(&close, &conn, &state).await);
+    }
+    assert!(!enforce_ws_admission(&open, &conn, &state).await);
+    assert_quota_frame(&read_frame(&mut rx), &open, 5);
 }
 
 #[tokio::test]

@@ -1193,6 +1193,8 @@ pub struct AppState {
     pub sub_registry: Arc<SubscriptionRegistry>,
     /// Registry of active WebSocket connections.
     pub conn_manager: Arc<ConnectionManager>,
+    /// Each connection's open NIP-77 reconciliations.
+    pub(crate) reconciliations: Arc<crate::handlers::neg::Reconciliations>,
     /// Lifecycle cancellation for every long-lived socket, including huddle audio.
     pub community_connections: Arc<CommunityConnectionRegistry>,
     /// Stops only the periodic lifecycle revalidator during graceful shutdown.
@@ -1525,6 +1527,7 @@ impl AppState {
             search: search_arc,
             sub_registry: Arc::new(SubscriptionRegistry::new()),
             conn_manager: Arc::new(ConnectionManager::new()),
+            reconciliations: Arc::default(),
             community_connections: Arc::new(CommunityConnectionRegistry::new()),
             community_revalidator_cancel: CancellationToken::new(),
             push_cancel: CancellationToken::new(),

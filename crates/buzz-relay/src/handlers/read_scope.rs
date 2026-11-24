@@ -57,6 +57,17 @@ pub(crate) enum ReadRefusal {
     AuthorOnly,
 }
 
+impl ReadRefusal {
+    /// The words a socket read (a REQ, or a reconciliation) is refused with.
+    pub(crate) fn socket_reason(self) -> &'static str {
+        match self {
+            Self::PGated => "restricted: p-gated events require #p matching your pubkey",
+            Self::Engram => "restricted: agent-engram reads require authors=[self] or #p=[self]",
+            Self::AuthorOnly => "restricted: author-only kinds require authors=[self]",
+        }
+    }
+}
+
 /// The filter-level gates every read applies before resolving any scope.
 pub(crate) fn refusal(filters: &[Filter], reader_hex: &str) -> Option<ReadRefusal> {
     if !p_gated_filters_authorized(filters, reader_hex) {
@@ -124,10 +135,11 @@ pub(crate) struct CountRoute {
 
 /// Why a readable set could not be given.
 #[derive(Debug)]
-#[allow(dead_code)] // read by the NIP-77 reconciliation (a6e536dc)
 pub(crate) enum ReadableError {
     /// The filter is refused outright, as a REQ with it would be.
     Refused(ReadRefusal),
+    /// The set holds more than the caller's maximum, which it carries.
+    TooBig(usize),
     /// The database failed.
     Db(buzz_db::DbError),
 }
@@ -371,38 +383,57 @@ impl ReadScope {
             && event_visible_to_reader(&stored.event, &self.reader)
     }
 
-    /// The `(created_at, id)` of the events `filter` reads for this reader:
-    /// what a REQ with it would hand over, the filter-level gates included
-    /// (a refused filter is an error, never an empty set).
+    /// The `(created_at, id)` of every event `filter` reads for this reader:
+    /// what asking a REQ with it again would hand over if a REQ had no page,
+    /// for a NIP-77 reconciliation. A refused filter is an error, never an
+    /// empty set; a filter naming only teams the reader may not read is empty.
     ///
-    /// Bounded like a REQ: one page of at most the filter's `limit`, capped
-    /// by the relay's page limit, with rows the per-event gates refuse taken
-    /// out after that `LIMIT`. A NIP-77 reconciliation over a filter's whole
-    /// set must page by `until` and lift neither bound here.
-    // The NIP-77 reconciliation (a6e536dc) is its first production caller.
-    #[allow(dead_code)]
+    /// The filter-level gates apply where a REQ applies them (not to a filter
+    /// naming one team, whose rows are scoped to it). The filter's own `limit`
+    /// is not read: the set is whole. It is read a page of the relay's page
+    /// limit at a time, newest first, each page's rows put through
+    /// [`Self::admits`] exactly as a REQ's are, and the next page taken after
+    /// the last row the database returned by `(created_at, id)`, so two
+    /// events in one second at a page's edge are neither repeated nor lost.
+    /// Past `max` admitted rows it stops with [`ReadableError::TooBig`].
     pub(crate) async fn readable(
         &self,
         state: &AppState,
         filter: &Filter,
         community: CommunityId,
+        max: usize,
     ) -> Result<Vec<(u64, nostr::EventId)>, ReadableError> {
-        if let Some(refused) = refusal(std::slice::from_ref(filter), &self.reader_hex) {
-            return Err(ReadableError::Refused(refused));
+        let one = std::slice::from_ref(filter);
+        if super::req::extract_channel_id_from_filters(one).is_none() {
+            if let Some(refused) = refusal(one, &self.reader_hex) {
+                return Err(ReadableError::Refused(refused));
+            }
         }
-        let Some(read) = self.read(filter, community) else {
+        let Some(mut read) = self.read(filter, community) else {
             return Ok(Vec::new());
         };
-        let rows = state
-            .db
-            .query_events_routed("readable", &read.query)
-            .await
-            .map_err(ReadableError::Db)?;
-        Ok(rows
-            .iter()
-            .filter(|stored| self.admits(filter, &read, stored))
-            .map(|stored| (stored.event.created_at.as_secs(), stored.event.id))
-            .collect())
+        let page = buzz_db::DEFAULT_MAX_PAGE_LIMIT;
+        read.query.limit = Some(page);
+        let mut set = Vec::new();
+        loop {
+            let rows = state
+                .db
+                .query_events_routed("readable", &read.query)
+                .await
+                .map_err(ReadableError::Db)?;
+            for stored in rows.iter().filter(|s| self.admits(filter, &read, s)) {
+                if set.len() == max {
+                    return Err(ReadableError::TooBig(max));
+                }
+                set.push((stored.event.created_at.as_secs(), stored.event.id));
+            }
+            let Some(last) = rows.last().filter(|_| rows.len() as i64 == page) else {
+                return Ok(set);
+            };
+            read.query.until =
+                chrono::DateTime::from_timestamp(last.event.created_at.as_secs() as i64, 0);
+            read.query.before_id = Some(last.event.id.as_bytes().to_vec());
+        }
     }
 
     /// The exact number of events `read` may hand over for `filter`: one SQL

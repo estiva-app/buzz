@@ -3,7 +3,7 @@
 use super::fields::ChangeWriteStatus;
 use super::replaceable::ParameterizedReplaceStatus;
 use crate::Db;
-use buzz_core::fields::{self, Fences, FilesFence};
+use buzz_core::fields;
 use buzz_core::CommunityId;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
@@ -120,12 +120,29 @@ impl Fixture {
         Self::sign(key, 1851, at, tags)
     }
 
-    /// Write with projects' switch `fence` and issues' off.
-    async fn write(&self, event: &Event, fence: &FilesFence) -> ChangeWriteStatus {
-        self.write_under(event, &fence.clone().into()).await
+    /// Store a change as a relay did before its type was kept in order (§6.13):
+    /// with no check, its fields' current changes kept as it lands. Such
+    /// changes stay on the relay, and every read folds them by time.
+    async fn written_before_the_close(&self, event: &Event) {
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.db.pool,
+            self.community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await
+        .unwrap();
+        let (_, inserted) =
+            crate::event::insert_event_with_thread_metadata_tx(&mut tx, event, None, None)
+                .await
+                .unwrap();
+        assert!(inserted);
+        crate::store::field_heads::add_change(&mut tx, event.id.as_bytes().as_slice())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
     }
 
-    async fn write_under(&self, event: &Event, fence: &Fences) -> ChangeWriteStatus {
+    async fn write(&self, event: &Event) -> ChangeWriteStatus {
         let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
         let change =
             fields::parse_change(&event.id.to_hex(), event.created_at.as_secs() as i64, &tags)
@@ -134,7 +151,7 @@ impl Fixture {
         // The check reads the kept heads, as a relay does once its backfill is
         // done; `newest` holds them equal to the fold after every write.
         self.db
-            .insert_change_checked(self.community, event, &change, None, None, fence, true)
+            .insert_change_checked(self.community, event, &change, None, None, true)
             .await
             .unwrap()
             .1
@@ -215,7 +232,6 @@ fn invalid(status: &ChangeWriteStatus, needle: &str) -> bool {
 #[ignore = "requires Postgres"]
 async fn a_file_with_no_home_names_no_current_change() {
     let f = Fixture::new().await;
-    let off = FilesFence::Off;
     let d = Uuid::new_v4().to_string();
     let root = Fixture::sign(
         &f.qa1,
@@ -240,7 +256,7 @@ async fn a_file_with_no_home_names_no_current_change() {
         &elsewhere,
         &[("title", "A", Some(&root))],
     );
-    assert_eq!(f.write(&first, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&first).await, ChangeWriteStatus::Inserted);
     let stale = Fixture::change(
         &f.qa2,
         &root,
@@ -249,7 +265,7 @@ async fn a_file_with_no_home_names_no_current_change() {
         FOLDER,
         &[("title", "B", Some(&root))],
     );
-    let refused = f.write(&stale, &off).await;
+    let refused = f.write(&stale).await;
     assert_eq!(
         refused,
         ChangeWriteStatus::Refused("conflict: title".into()),
@@ -261,7 +277,6 @@ async fn a_file_with_no_home_names_no_current_change() {
 #[ignore = "requires Postgres"]
 async fn a_change_must_follow_its_fields_current_change() {
     let f = Fixture::new().await;
-    let off = FilesFence::Off;
     let d = Uuid::new_v4().to_string();
     let root = f.project(&d).await;
 
@@ -282,9 +297,9 @@ async fn a_change_must_follow_its_fields_current_change() {
         FOLDER,
         &[("status", "done", Some(&root))],
     );
-    assert_eq!(f.write(&title, &off).await, ChangeWriteStatus::Inserted);
-    assert_eq!(f.write(&status, &off).await, ChangeWriteStatus::Inserted);
-    assert_eq!(f.write(&title, &off).await, ChangeWriteStatus::Duplicate);
+    assert_eq!(f.write(&title).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&status).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&title).await, ChangeWriteStatus::Duplicate);
 
     // Both change the same field: the second is refused, naming the current change.
     let stale = Fixture::change(
@@ -295,7 +310,7 @@ async fn a_change_must_follow_its_fields_current_change() {
         FOLDER,
         &[("title", "B", Some(&root))],
     );
-    let refused = f.write(&stale, &off).await;
+    let refused = f.write(&stale).await;
     assert!(
         conflict(&refused, &format!("title follows {}", title.id.to_hex())),
         "{refused:?}"
@@ -314,7 +329,7 @@ async fn a_change_must_follow_its_fields_current_change() {
             ("title", "C", Some(&root)),
         ],
     );
-    assert!(conflict(&f.write(&several, &off).await, "title follows"));
+    assert!(conflict(&f.write(&several).await, "title follows"));
     assert!(!f.stored(&several).await);
     assert!(f
         .newest(&root, &d)
@@ -332,32 +347,18 @@ async fn a_change_must_follow_its_fields_current_change() {
         FOLDER,
         &[("title", "D", Some(&title))],
     );
-    assert!(conflict(
-        &f.write(&early, &off).await,
-        "does not sort after"
-    ));
+    assert!(conflict(&f.write(&early).await, "does not sort after"));
 
-    // A prev on a file whose first record is not here is refused only where
-    // the type is kept in order, behind the fence (§6.2).
-    let missing = Uuid::new_v4().to_string();
-    let orphan = |at| {
-        Fixture::change(
-            &f.qa1,
-            &root,
-            &missing,
-            at,
-            FOLDER,
-            &[("title", "E", Some(&root))],
-        )
-    };
-    assert_eq!(
-        f.write(&orphan(T0 + 4), &off).await,
-        ChangeWriteStatus::Inserted
+    // A prev on a file whose first record is not here is refused (§6.2).
+    let orphan = Fixture::change(
+        &f.qa1,
+        &root,
+        &Uuid::new_v4().to_string(),
+        T0 + 4,
+        FOLDER,
+        &[("title", "E", Some(&root))],
     );
-    assert!(invalid(
-        &f.write(&orphan(T0 + 5), &FilesFence::All).await,
-        "first record"
-    ));
+    assert!(invalid(&f.write(&orphan).await, "first record"));
 
     // A change filed in another Folder learns nothing of the file: a stale
     // prev is not a conflict naming the current change.
@@ -369,7 +370,7 @@ async fn a_change_must_follow_its_fields_current_change() {
         "another-folder",
         &[("title", "E", Some(&root))],
     );
-    assert_eq!(f.write(&outside, &off).await, ChangeWriteStatus::Inserted);
+    assert!(invalid(&f.write(&outside).await, "first record"));
 
     // The control: a change naming the current change lands.
     let next = Fixture::change(
@@ -380,14 +381,13 @@ async fn a_change_must_follow_its_fields_current_change() {
         FOLDER,
         &[("title", "F", Some(&title))],
     );
-    assert_eq!(f.write(&next, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&next).await, ChangeWriteStatus::Inserted);
 }
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_list_returns_each_fields_newest_change_without_the_text() {
     let f = Fixture::new().await;
-    let off = FilesFence::Off;
     let d = Uuid::new_v4().to_string();
     let root = f.project(&d).await;
     let mut prev = root.clone();
@@ -400,7 +400,7 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
             FOLDER,
             &[("title", "t", Some(&prev))],
         );
-        assert_eq!(f.write(&next, &off).await, ChangeWriteStatus::Inserted);
+        assert_eq!(f.write(&next).await, ChangeWriteStatus::Inserted);
         prev = next;
     }
     let text = Fixture::change(
@@ -409,7 +409,7 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
         &d,
         T0 + 60,
         FOLDER,
-        &[("description", "words", None)],
+        &[("description", "words", Some(&root))],
     );
     let member = Fixture::change(
         &f.qa2,
@@ -431,9 +431,11 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
         "another-folder",
         &[("title", "x", None)],
     );
-    for e in [&text, &member, &elsewhere] {
-        assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
+    for e in [&text, &member] {
+        assert_eq!(f.write(e).await, ChangeWriteStatus::Inserted);
     }
+    // A change filed in another team, from before the close: never folded.
+    f.written_before_the_close(&elsewhere).await;
     // A `member:<P>`=`false` not signed by P is not the field's current
     // change, so P's next change naming their own as prev lands (§11.8).
     let member_field = format!("member:{}", f.qa2.public_key().to_hex());
@@ -454,7 +456,7 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
         &[(&member_field, "true", Some(&member))],
     );
     for e in [&not_by_p, &again] {
-        assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
+        assert_eq!(f.write(e).await, ChangeWriteStatus::Inserted);
     }
     let newest = f.newest(&root, &d).await;
     assert_eq!(
@@ -493,8 +495,9 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
         .find(|(later, earlier)| later.id < earlier.id)
         .unwrap();
     let untrusted = stamped((second + 1) * 1000 + 999, second);
+    // Changes from before the close, which name no `prev`: folded by time.
     for e in [&later, &earlier, &untrusted] {
-        assert_eq!(f.write(e, &off).await, ChangeWriteStatus::Inserted);
+        f.written_before_the_close(e).await;
     }
     let newest = f.newest(&root, &d).await;
     assert!(newest.ids.contains(&later.id.to_hex()), "{:?}", newest.ids);
@@ -511,7 +514,7 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
             ("description", "more", Some(&text)),
         ],
     );
-    assert_eq!(f.write(&both, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&both).await, ChangeWriteStatus::Inserted);
     let newest = f.newest(&root, &d).await;
     let mut expected = vec![prev.id.to_hex(), both.id.to_hex(), later.id.to_hex()];
     expected.sort();
@@ -530,7 +533,6 @@ async fn a_list_returns_each_fields_newest_change_without_the_text() {
 #[ignore = "requires Postgres"]
 async fn each_fields_current_change_is_kept_as_it_is_written() {
     let f = Fixture::new().await;
-    let off = FilesFence::Off;
     let d = Uuid::new_v4().to_string();
     let root = f.project(&d).await;
     let mut prev = root.clone();
@@ -544,7 +546,7 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
             FOLDER,
             &[("title", "t", Some(&prev))],
         );
-        assert_eq!(f.write(&next, &off).await, ChangeWriteStatus::Inserted);
+        assert_eq!(f.write(&next).await, ChangeWriteStatus::Inserted);
         titles.push(next.clone());
         prev = next;
     }
@@ -554,9 +556,9 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
         &d,
         T0 + 40,
         FOLDER,
-        &[("status", "done", None)],
+        &[("status", "done", Some(&root))],
     );
-    assert_eq!(f.write(&status, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&status).await, ChangeWriteStatus::Inserted);
     // A change older by §6.3's order arrives last and keeps nothing.
     let late = Fixture::change(
         &f.qa1,
@@ -566,7 +568,7 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
         FOLDER,
         &[("status", "todo", None)],
     );
-    assert_eq!(f.write(&late, &off).await, ChangeWriteStatus::Inserted);
+    f.written_before_the_close(&late).await;
     assert_eq!(f.head_rows().await, 2, "31 changes, two fields, two rows");
     let mut expected = vec![prev.id.to_hex(), status.id.to_hex()];
     expected.sort();
@@ -596,7 +598,7 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
         FOLDER,
         &[("title", "t", titles.last())],
     );
-    assert_eq!(f.write(&after, &off).await, ChangeWriteStatus::Inserted);
+    assert_eq!(f.write(&after).await, ChangeWriteStatus::Inserted);
     assert_eq!(f.backfill().await, (0, 2));
 
     // Changes stored before the table existed: the backfill fills it, and
@@ -613,122 +615,92 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
     assert_eq!(f.newest(&root, &d).await.ids, expected);
 }
 
+/// Every file is kept in order on every team, with no switch (SPEC §6.13,
+/// from the close): a change naming no `prev` is refused with the code on a
+/// project and an issue alike, one from another team gets an absent first
+/// record's words, a `member:<P>` needs none, and a `kind:5` naming one of
+/// its changes finds the file. Mutation: make `keeps_in_order` false for a
+/// base kind → RED (the change with no `prev` lands).
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn the_fence_applies_only_to_fenced_folders() {
+async fn every_file_is_kept_in_order_on_every_team() {
     let f = Fixture::new().await;
-    let fenced = FilesFence::parse(FOLDER);
-    let other = FilesFence::parse("some-other-folder");
-    let d = Uuid::new_v4().to_string();
-    let root = f.project(&d).await;
-    let member_field = format!("member:{}", f.qa2.public_key().to_hex());
+    for (kind, noun) in [(30850u16, "a project"), (30851, "an issue")] {
+        let d = Uuid::new_v4().to_string();
+        let root = if kind == 30850 {
+            f.project(&d).await
+        } else {
+            f.issue(&d).await
+        };
+        let member_field = format!("member:{}", f.qa2.public_key().to_hex());
+        let no_prev = Fixture::change(&f.qa1, &root, &d, T0 + 1, FOLDER, &[("title", "A", None)]);
+        let refused = f.write(&no_prev).await;
+        assert!(
+            invalid(&refused, &format!("requires-prev: {noun} change names")),
+            "{refused:?}"
+        );
+        let wrong_h = Fixture::change(
+            &f.qa1,
+            &root,
+            &d,
+            T0 + 2,
+            "another-folder",
+            &[("title", "B", Some(&root))],
+        );
+        // In the words an absent first record gets, so it says nothing of the file.
+        assert!(invalid(&f.write(&wrong_h).await, "first record"));
+        let absent = Fixture::change(
+            &f.qa1,
+            &root,
+            &Uuid::new_v4().to_string(),
+            T0 + 2,
+            "another-folder",
+            &[("title", "B", Some(&root))],
+        );
+        assert_eq!(f.write(&wrong_h).await, f.write(&absent).await);
+        let member = Fixture::change(
+            &f.qa2,
+            &root,
+            &d,
+            T0 + 3,
+            FOLDER,
+            &[(&member_field, "true", None)],
+        );
+        assert_eq!(f.write(&member).await, ChangeWriteStatus::Inserted);
+        // The control: a change naming the current change lands.
+        let next = Fixture::change(
+            &f.qa1,
+            &root,
+            &d,
+            T0 + 4,
+            FOLDER,
+            &[("title", "C", Some(&root))],
+        );
+        assert_eq!(f.write(&next).await, ChangeWriteStatus::Inserted);
 
-    let no_prev = Fixture::change(&f.qa1, &root, &d, T0 + 1, FOLDER, &[("title", "A", None)]);
-    let wrong_h = Fixture::change(
-        &f.qa1,
-        &root,
-        &d,
-        T0 + 2,
-        "another-folder",
-        &[("title", "B", Some(&root))],
-    );
-    let member = Fixture::change(
-        &f.qa2,
-        &root,
-        &d,
-        T0 + 3,
-        FOLDER,
-        &[(&member_field, "true", None)],
-    );
-    assert!(invalid(&f.write(&no_prev, &fenced).await, "prev"));
-    // In the words an absent first record gets, so it says nothing of the file.
-    assert!(invalid(&f.write(&wrong_h, &fenced).await, "first record"));
-    // The absent control: under `all`, a change from another Folder and one
-    // naming no stored file get the same answer, so it tells nothing apart.
-    let absent = Fixture::change(
-        &f.qa1,
-        &root,
-        &Uuid::new_v4().to_string(),
-        T0 + 2,
-        "another-folder",
-        &[("title", "B", Some(&root))],
-    );
-    assert_eq!(
-        f.write(&wrong_h, &FilesFence::All).await,
-        f.write(&absent, &FilesFence::All).await
-    );
-    assert_eq!(f.write(&member, &fenced).await, ChangeWriteStatus::Inserted);
-
-    // The negative control: the same writes on an unfenced Folder land
-    // (`wrong_h` first, while the first record is still the title's current).
-    assert_eq!(f.write(&wrong_h, &other).await, ChangeWriteStatus::Inserted);
-    assert_eq!(f.write(&no_prev, &other).await, ChangeWriteStatus::Inserted);
-
-    // A republished first record and a kind:5 on a project are read here.
-    let file = fields::FileAddress {
-        kind: 30850,
-        pubkey: root.pubkey.to_hex(),
-        d: d.clone(),
-    };
-    assert_eq!(
-        f.db.first_record_elsewhere(f.community, &file, Uuid::new_v4().as_bytes())
-            .await
-            .unwrap(),
-        Some(Some(FOLDER.to_owned()))
-    );
-    assert_eq!(
-        f.db.first_record_elsewhere(f.community, &file, root.id.as_bytes())
-            .await
-            .unwrap(),
-        None
-    );
-    let named =
-        f.db.ordered_file_folders_named(f.community, &[no_prev.id.as_bytes().to_vec()], &[])
-            .await
-            .unwrap();
-    assert_eq!(named, vec![(30850, Some(FOLDER.to_owned()))]);
-}
-
-/// Issues have their own switch (SPEC §6.13): projects' fence on every team
-/// does not keep an issue in order, and issues' fence on one team does, there
-/// only, with the `requires-prev` code; a `kind:5` naming one is found.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn an_issue_is_kept_in_order_by_its_own_switch() {
-    let f = Fixture::new().await;
-    let d = Uuid::new_v4().to_string();
-    let root = f.issue(&d).await;
-    let projects_only: Fences = FilesFence::All.into();
-    let issues_here = Fences {
-        files: FilesFence::All,
-        issues: FilesFence::parse(FOLDER),
-        pages: FilesFence::Off,
-    };
-    let issues_elsewhere = Fences {
-        files: FilesFence::All,
-        issues: FilesFence::parse("some-other-folder"),
-        pages: FilesFence::Off,
-    };
-    let no_prev = |at| Fixture::change(&f.qa1, &root, &d, at, FOLDER, &[("status", "done", None)]);
-    let refused = f.write_under(&no_prev(T0 + 1), &issues_here).await;
-    assert!(
-        invalid(&refused, "requires-prev: an issue change names"),
-        "{refused:?}"
-    );
-    assert_eq!(
-        f.write_under(&no_prev(T0 + 2), &issues_elsewhere).await,
-        ChangeWriteStatus::Inserted
-    );
-    let after = no_prev(T0 + 3);
-    assert_eq!(
-        f.write_under(&after, &projects_only).await,
-        ChangeWriteStatus::Inserted
-    );
-    let named =
-        f.db.ordered_file_folders_named(f.community, &[after.id.as_bytes().to_vec()], &[])
-            .await
-            .unwrap();
-    assert_eq!(named, vec![(30851, Some(FOLDER.to_owned()))]);
+        let file = fields::FileAddress {
+            kind: u32::from(kind),
+            pubkey: root.pubkey.to_hex(),
+            d: d.clone(),
+        };
+        assert_eq!(
+            f.db.first_record_elsewhere(f.community, &file, Uuid::new_v4().as_bytes())
+                .await
+                .unwrap(),
+            Some(Some(FOLDER.to_owned()))
+        );
+        assert_eq!(
+            f.db.first_record_elsewhere(f.community, &file, root.id.as_bytes())
+                .await
+                .unwrap(),
+            None
+        );
+        let named =
+            f.db.ordered_file_folders_named(f.community, &[next.id.as_bytes().to_vec()], &[])
+                .await
+                .unwrap();
+        assert_eq!(named, vec![(u32::from(kind), Some(FOLDER.to_owned()))]);
+    }
 }
 
 #[tokio::test]

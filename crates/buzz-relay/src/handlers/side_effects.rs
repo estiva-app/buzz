@@ -4799,14 +4799,13 @@ pub(crate) async fn file_removal_refusal(
     community: buzz_core::CommunityId,
     target_id: &[u8],
 ) -> anyhow::Result<Option<String>> {
-    let fences = &state.config.files_fence;
     let named = state
         .db
         .file_a_removal_names(community, target_id)
         .await
         .map_err(|e| anyhow::anyhow!("db error looking up the removal's file: {e}"))?;
     Ok(named
-        .filter(|(kind, folder, _)| fences.keeps_for_good(*kind, folder.as_deref()))
+        .filter(|(kind, _, _)| buzz_core::fields::keeps_in_order(*kind))
         .map(|(kind, _, first_record)| {
             let noun = buzz_core::fields::file_noun(kind);
             if first_record {

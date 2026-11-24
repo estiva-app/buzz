@@ -50,9 +50,9 @@ pub struct RelayInfo {
     /// a file with its current text (SPEC §6.13), whether or not any type is
     /// kept in order.
     pub file_list: serde_json::Value,
-    /// Estiva: the switch (SPEC §6.13) — the types every change to which
-    /// names the change it follows, on every Folder. Present only with
-    /// `BUZZ_FILES_FENCE=all`, from the list the fence enforces.
+    /// Estiva: the base types kept in order (SPEC §6.13, "NIP-11"), kept
+    /// after the close for apps and agents loaded before it. Every file is
+    /// kept in order; this names the four base types and never grows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<serde_json::Value>,
     /// Relay operator's public key (hex), if published.
@@ -420,7 +420,7 @@ pub(crate) async fn nip11_document(state: &crate::state::AppState, raw_host: &st
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
     info.file_search = crate::api::bridge::file_search_descriptor(&state.file_search_ready);
-    info.files = buzz_core::fields::files_descriptor(&state.config.files_fence);
+    info.files = Some(buzz_core::fields::files_descriptor());
     if let Ok(tenant) = crate::tenant::bind_community(&state.db, raw_host).await {
         if state.config.buzz_v1_enabled {
             use buzz_db::personal_read::{ELIGIBLE_KINDS, MAX_CHANNELS, MAX_INTENTS};
@@ -581,14 +581,16 @@ mod tests {
             serde_json::to_value(super::nip11_document(state, "relay.example").await).unwrap()
         };
         assert!(doc(&state).await.get("file_search").is_none());
-        // The list read is advertised on its own key from the start, apart
-        // from `files`, the switch, which a relay with the fence off does
-        // not advertise.
+        // The list read is advertised on its own key from the start, and
+        // `files` names the four base types kept in order (§6.13, "NIP-11").
         assert_eq!(
             doc(&state).await["file_list"],
             serde_json::json!({"newest": true, "text": true, "times": true})
         );
-        assert!(doc(&state).await.get("files").is_none());
+        assert_eq!(
+            doc(&state).await["files"],
+            serde_json::json!({"requires_prev": ["osnova.project", "osnova.issue", "osnova.document", "osnova.topic"]})
+        );
         state
             .file_search_ready
             .mark(buzz_core::kind::KIND_LL_PROJECT);
@@ -686,52 +688,20 @@ mod tests {
         assert!(artifacts.get("refuses_old_projects").is_none(), "{json}");
     }
 
-    /// Estiva: the switch is advertised exactly when every Folder is fenced
-    /// (SPEC §6.13), never for a fence on chosen Folders: an app that read
-    /// `files` switches on every Folder, and its writes elsewhere would carry
-    /// a `prev` the relay does not check while it reads every change anyway.
+    /// Estiva: from the close every file is kept in order with no switch, and
+    /// `files` stays advertised for apps and agents loaded before it, naming
+    /// the four base types and never growing (SPEC §6.13, "NIP-11").
     #[tokio::test]
-    async fn files_is_advertised_only_when_every_folder_is_fenced() {
-        use buzz_core::fields::{Fences, FilesFence};
-        let base =
+    async fn files_names_the_four_base_types_with_no_switch() {
+        let state =
             crate::state::tests::test_state_with_database_url("postgres://127.0.0.1:1/none").await;
-        let qa = || FilesFence::parse("a78e60b1-0000-4000-8000-000000000000");
-        let mut docs = Vec::new();
-        for fence in [
-            Fences::default(),
-            qa().into(),
-            FilesFence::All.into(),
-            Fences {
-                files: FilesFence::All,
-                issues: qa(),
-                pages: FilesFence::Off,
-            },
-            Fences {
-                files: FilesFence::All,
-                issues: FilesFence::All,
-                pages: FilesFence::Off,
-            },
-        ] {
-            let mut state = (*base).clone();
-            let mut config = (*state.config).clone();
-            config.files_fence = fence;
-            state.config = std::sync::Arc::new(config);
-            docs.push(
-                serde_json::to_value(super::nip11_document(&state, "relay.example").await).unwrap(),
-            );
-        }
-        assert!(docs[0].get("files").is_none(), "{}", docs[0]);
-        assert!(docs[1].get("files").is_none(), "{}", docs[1]);
+        let doc =
+            serde_json::to_value(super::nip11_document(&state, "relay.example").await).unwrap();
         assert_eq!(
-            docs[2]["files"],
-            serde_json::json!({"requires_prev": ["osnova.project"]})
-        );
-        assert_eq!(docs[2]["file_list"], docs[0]["file_list"]);
-        // Issues on a test team only: projects alone are advertised.
-        assert_eq!(docs[3]["files"], docs[2]["files"]);
-        assert_eq!(
-            docs[4]["files"],
-            serde_json::json!({"requires_prev": ["osnova.project", "osnova.issue"]})
+            doc["files"],
+            serde_json::json!({"requires_prev": [
+                "osnova.project", "osnova.issue", "osnova.document", "osnova.topic"
+            ]})
         );
     }
 

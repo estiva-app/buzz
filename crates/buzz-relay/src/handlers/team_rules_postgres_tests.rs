@@ -115,7 +115,7 @@ async fn an_add_goes_into_a_team_only() {
 async fn only_p_sets_follow_p() {
     let (state, tenant, owner, outsider, team) = team("follow-own").await;
     let h = team.to_string();
-    let topic = format!("30840:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let (_, topic) = new_topic(&state, &tenant, &owner, &h).await;
     let chat = format!("39000:{}:{h}", owner.public_key().to_hex());
     let me = outsider.public_key().to_hex();
     let other = owner.public_key().to_hex();
@@ -153,7 +153,7 @@ async fn only_p_sets_follow_p() {
 async fn a_membership_change_names_its_person() {
     let (state, tenant, owner, outsider, team) = team("member-p").await;
     let h = team.to_string();
-    let topic = format!("30840:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let (_, topic) = new_topic(&state, &tenant, &owner, &h).await;
     let person = Keys::generate().public_key().to_hex();
     let me = outsider.public_key().to_hex();
     let (member, follow) = (format!("member:{person}"), format!("follow:{me}"));
@@ -231,16 +231,16 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
 
     // The topic exists, so its id is held at its address; the owner starts
     // the listing, as a Folder's owner does.
-    accepted(
-        &send(
-            &state,
-            &tenant,
-            &owner,
-            30840,
-            &[&["d", &d], &["h", &h], &["title", "spec"]],
-        )
-        .await,
-    );
+    let made = send(
+        &state,
+        &tenant,
+        &owner,
+        30840,
+        &[&["d", &d], &["h", &h], &["title", "spec"]],
+    )
+    .await;
+    accepted(&made);
+    let root = made.expect("made").event_id;
     accepted(
         &send(
             &state,
@@ -371,9 +371,11 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
             vec![vec!["op", "add"], vec!["a", &planted]],
         ),
         (&outsider, 1852, vec![vec!["op", "add"], vec!["o", &d]]),
-        (&owner, 5, vec![vec!["a", &topic]]),
         (&outsider, 1852, vec![vec!["op", "remove"], vec!["o", &d]]),
     ] {
+        if tags[0][1] == "remove" {
+            removed_before_the_close(&state, &tenant, &root).await;
+        }
         let team = ["h", h.as_str()];
         let tags: Vec<&[&str]> = std::iter::once(&team[..])
             .chain(tags.iter().map(Vec::as_slice))
@@ -389,31 +391,21 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     );
 }
 
-/// A deleted topic still holds its id: removing it by its address after the
-/// `kind:5` takes its `o` entry off the listing (SPEC §3.3, §6.1).
+/// A topic removed for good still holds its id: removing it by its address
+/// after its old `kind:5` takes its `o` entry off the listing (SPEC §3.3,
+/// §6.1).
 /// Mutation: read the holders without deleted files → the `o` stays → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_remove_by_address_after_a_delete_takes_the_id_off() {
     let (state, tenant, owner, _, team) = team("space-deleted").await;
     let h = team.to_string();
-    let d = Uuid::new_v4().to_string();
-    let topic = format!("30840:{}:{d}", owner.public_key().to_hex());
-    for (kind, tags) in [
-        (
-            30840,
-            vec![vec!["d", &d], vec!["h", &h], vec!["title", "gone"]],
-        ),
-        (1852, vec![vec!["h", &h], vec!["op", "add"], vec!["o", &d]]),
-        (5, vec![vec!["h", &h], vec!["a", &topic]]),
-        (
-            1852,
-            vec![vec!["h", &h], vec!["op", "remove"], vec!["a", &topic]],
-        ),
-    ] {
-        let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
-        accepted(&send(&state, &tenant, &owner, kind, &tags).await);
-    }
+    let (d, topic, root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
+    let add: [&[&str]; 3] = [&["h", &h], &["op", "add"], &["o", &d]];
+    accepted(&send(&state, &tenant, &owner, 1852, &add).await);
+    removed_before_the_close(&state, &tenant, &root).await;
+    let remove: [&[&str]; 3] = [&["h", &h], &["op", "remove"], &["a", &topic]];
+    accepted(&send(&state, &tenant, &owner, 1852, &remove).await);
     let listing = group_state_tags(&state, &tenant, team, 30890).await;
     assert!(
         !listing.iter().any(|t| t[0] == "o" || t[0] == "a"),
@@ -430,27 +422,17 @@ async fn a_remove_by_address_after_a_delete_takes_the_id_off() {
 async fn a_listing_past_one_page_folds_every_id() {
     let (state, tenant, owner, _, team) = team("space-many").await;
     let h = team.to_string();
-    let ids: Vec<String> = (0..101).map(|_| Uuid::new_v4().to_string()).collect();
-    for d in &ids {
-        accepted(
-            &send(
-                &state,
-                &tenant,
-                &owner,
-                30840,
-                &[&["d", d], &["h", &h], &["title", "t"]],
-            )
-            .await,
-        );
+    let (mut ids, mut addresses, mut roots) = (vec![], vec![], vec![]);
+    for _ in 0..101 {
+        let (d, address, root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
+        ids.push(d);
+        addresses.push(address);
+        roots.push(root);
     }
-    let addresses: Vec<String> = ids
-        .iter()
-        .map(|d| format!("30840:{}:{d}", owner.public_key().to_hex()))
-        .collect();
     for (op, tag, values) in [("add", "o", &ids), ("remove", "a", &addresses)] {
         if op == "remove" {
-            for address in &addresses {
-                accepted(&send(&state, &tenant, &owner, 5, &[&["h", &h], &["a", address]]).await);
+            for root in &roots {
+                removed_before_the_close(&state, &tenant, root).await;
             }
         }
         let mut tags: Vec<Vec<&str>> = vec![vec!["h", &h], vec!["op", op]];
@@ -616,7 +598,14 @@ async fn every_topic_a_command_names_is_checked() {
     // The oldest, so a newest-first page of 100 would leave it out.
     let d = Uuid::new_v4().to_string();
     let tags: [&[&str]; 3] = [&["d", &d], &["h", &h_away], &["title", "away"]];
-    let made_away = signed_ago(&other_owner, 30840, &tags, 60);
+    // A first record carries no text (§6.13).
+    let made_away = EventBuilder::new(Kind::Custom(30840), "")
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .custom_created_at(nostr::Timestamp::from(
+            nostr::Timestamp::now().as_secs() - 60,
+        ))
+        .sign_with_keys(&other_owner)
+        .expect("sign");
     accepted(&ingest_event(&state, &tenant, made_away, http_auth(&other_owner)).await);
     let mut topics = vec![format!("30840:{}:{d}", other_owner.public_key().to_hex())];
     for _ in 0..100 {
@@ -660,11 +649,45 @@ async fn new_topic(
     keys: &Keys,
     h: &str,
 ) -> (String, String) {
+    let (d, address, _) = new_topic_with_root(state, tenant, keys, h).await;
+    (d, address)
+}
+
+/// [`new_topic`], with its first record's id (hex) as well.
+async fn new_topic_with_root(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    h: &str,
+) -> (String, String, String) {
     let d = Uuid::new_v4().to_string();
     let tags: [&[&str]; 3] = [&["d", &d], &["h", h], &["title", "topic"]];
-    accepted(&send(state, tenant, keys, 30840, &tags).await);
+    // A second old, so a change made now sorts after it by time, never by
+    // which id happens to be larger (§6.2).
+    let root = EventBuilder::new(Kind::Custom(30840), "")
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .custom_created_at(nostr::Timestamp::from(
+            nostr::Timestamp::now().as_secs() - 1,
+        ))
+        .sign_with_keys(keys)
+        .expect("sign");
+    let made = ingest_event(state, tenant, root, http_auth(keys)).await;
+    accepted(&made);
     let address = format!("30840:{}:{d}", keys.public_key().to_hex());
-    (d, address)
+    (d, address, made.expect("made").event_id)
+}
+
+/// The topic whose first record is `id` (hex), removed for good the old way,
+/// by a `kind:5` from before every file was kept in order: the relay soft
+/// deleted its first record. A `kind:5` naming a topic is refused since
+/// (§6.13), so this plants what such a removal left.
+async fn removed_before_the_close(state: &AppState, tenant: &TenantContext, id: &str) {
+    let id = hex::decode(id).expect("event id");
+    assert!(state
+        .db
+        .soft_delete_event_and_update_thread(tenant.community(), &id, None, None)
+        .await
+        .expect("soft delete"));
 }
 
 /// A `kind:1852` of `op` on team `h` naming `named`.
@@ -699,7 +722,7 @@ async fn a_topic_leaves_a_team_only_by_moving() {
     let (state, tenant, owner, _, team) = team("topic-leaves-by-moving").await;
     let other = create_team(&state, &tenant, &owner, &[]).await;
     let h = team.to_string();
-    let (d, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let (d, topic, root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
     let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
     for entry in [["a", topic.as_str()], ["a", project.as_str()]] {
         accepted(&command(&state, &tenant, &owner, &h, "add", &[&entry]).await);
@@ -725,27 +748,19 @@ async fn a_topic_leaves_a_team_only_by_moving() {
 
     // A project is not a topic: it comes off.
     accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &project]]).await);
-    // A deleted topic is unlisted.
-    accepted(
-        &send(
-            &state,
-            &tenant,
-            &owner,
-            5,
-            &[&["a", &topic], &["k", "30840"]],
-        )
-        .await,
-    );
+    // A topic removed for good by its old kind:5 is unlisted.
+    removed_before_the_close(&state, &tenant, &root).await;
     accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &topic]]).await);
     // A topic deleted by its `deleted` field stays on the list, so a restore
     // finds it in its place (SPEC §9.2 R9, C71): only one removed for good
     // before topics were kept in order, as above, comes off.
-    let (_, marked) = new_topic(&state, &tenant, &owner, &h).await;
+    let (_, marked, marked_root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
     accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &marked]]).await);
-    let delete: [&[&str]; 4] = [
+    let delete: [&[&str]; 5] = [
         &["a", &marked],
         &["field", "deleted"],
         &["value", "true"],
+        &["prev", &marked_root],
         &["h", &h],
     ];
     accepted(&send(&state, &tenant, &owner, 1851, &delete).await);
@@ -754,12 +769,13 @@ async fn a_topic_leaves_a_team_only_by_moving() {
         "invalid: leaves-by-moving: a topic leaves a team only by moving: move it to another team instead",
     );
     // A topic its author archived comes off (pending Miky).
-    let (_, archived) = new_topic(&state, &tenant, &owner, &h).await;
+    let (_, archived, archived_root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
     accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &archived]]).await);
-    let archive: [&[&str]; 4] = [
+    let archive: [&[&str]; 5] = [
         &["a", &archived],
         &["field", "archived"],
         &["value", "true"],
+        &["prev", &archived_root],
         &["h", &h],
     ];
     accepted(&send(&state, &tenant, &owner, 1851, &archive).await);

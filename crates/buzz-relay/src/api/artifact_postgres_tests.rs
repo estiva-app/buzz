@@ -611,7 +611,7 @@ async fn a_file_change_goes_through_ingest_in_order() {
     let change =
         |value: &str, prev: Option<&Event>, at: u64| change_as(&f.owner, &home, value, prev, at);
 
-    let first = change("A", None, now - 3);
+    let first = change("A", Some(&root), now - 3);
     f.publish(&first).await;
     let second = change("B", Some(&first), now - 2);
     f.publish(&second).await;
@@ -913,7 +913,12 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
         "the first words of a long issue",
         now - 90,
     );
-    f.publish(&issue).await;
+    // An issue from before the close, with its text in its first record.
+    f.state
+        .db
+        .replace_parameterized_event_with_status(f.community, &issue, &issue_d, Some(f.private))
+        .await
+        .unwrap();
     let change = |a: &str, d: &str, field: &str, value: &str, prev: &Event, at: u64| {
         signed(
             &f.owner,
@@ -1441,16 +1446,15 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
 }
 
 /// Estiva: a named first record (`kind:30852`, SPEC §6.1) lands with one
-/// non-base `k` and is refused in any other shape. With the fence off it is
+/// non-base `k` and is refused in any other shape. It is
 /// kept in order from its first event: a `member:<P>` change needs no `prev`,
 /// a `title` change does, it is written once, and no kind:5 deletes it.
-/// Mutation: drop KIND_NAMED_FILE from `covers_file` → RED (the title change
+/// Mutation: drop KIND_NAMED_FILE from `FILE_KINDS` → RED (the title change
 /// with no prev lands).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_named_first_record_lands_and_is_kept_in_order() {
     let f = Fixture::new().await;
-    assert!(!f.state.config.files_fence.is_on());
     let now = nostr::Timestamp::now().as_secs();
     let h = f.home.to_string();
     let t = tag_of;
@@ -1554,40 +1558,19 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
     assert_ne!(body["accepted"], true, "one id, one file: {body}");
 }
 
-impl Fixture {
-    /// This fixture with the relay's switches set to `fences`.
-    fn under(mut self, fences: buzz_core::fields::Fences) -> Self {
-        let mut state = (*self.state).clone();
-        let mut config = (*state.config).clone();
-        config.files_fence = fences;
-        state.config = Arc::new(config);
-        self.state = Arc::new(state);
-        self
-    }
-}
-
-/// ISS-2, SPEC §6.13 "Each type has its own switch": with issues' switch on
-/// the fixture's teams and projects' on everywhere, a new issue or project
+/// ISS-2, SPEC §6.13: with no switch (from the close), a new issue or project
 /// carrying its text is refused `text-is-a-change`, an issue change with no
-/// `prev` `requires-prev` (a project's keeps its uncoded words), and a
-/// `kind:5` naming an issue `delete-by-field`, in the words older agents
-/// match. A non-reader's `kind:5` on an issue it wrote is refused as not
-/// found and deletes nothing. Controls: with issues' switch off all of it is
-/// accepted; with it on every team an `a` is refused by its kind alone.
+/// `prev` `requires-prev`, and a `kind:5` naming an issue `delete-by-field`,
+/// in the words older agents match. A non-reader's `kind:5` on an issue it
+/// wrote is refused as not found and deletes nothing, and an `a` is refused by
+/// its kind alone.
 /// Mutations: drop `refuses_text` → RED (text lands); drop the reader check
 /// in `kind5_fence_refusal` → RED (the non-reader is told the code); return
 /// `None` for a non-reader → RED (the issue is deleted).
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn issues_are_kept_in_order_behind_their_own_switch() {
-    use buzz_core::fields::{Fences, FilesFence};
+async fn issues_are_kept_in_order_with_no_switch() {
     let f = Fixture::new().await;
-    let fences = Fences {
-        files: FilesFence::All,
-        issues: FilesFence::parse(&format!("{},{}", f.home, f.private)),
-        pages: FilesFence::Off,
-    };
-    let f = f.under(fences);
     let now = nostr::Timestamp::now().as_secs();
     let h = f.home.to_string();
     let t = tag_of;
@@ -1669,24 +1652,35 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
         .replace_parameterized_event_with_status(f.community, &hidden, &hidden_d, None)
         .await
         .unwrap();
-    // The deletion reads `030851` and `+30851` as kind 30851: each spelling
-    // is refused too.
+    // By its first record: told nothing of the file.
+    let (_, body) = f
+        .try_publish(&signed(
+            &f.peer,
+            5,
+            vec![t(&["e", &hidden.id.to_hex()])],
+            "",
+            now - 14,
+        ))
+        .await;
+    assert!(
+        refused(&body, "deletion target not found or not deletable by you")
+            && !body.to_string().contains("delete-by-field"),
+        "{body}"
+    );
+    // By its address, an `a` is refused by its kind alone, stored or not,
+    // so it tells nothing either; the deletion reads `030851` and `+30851`
+    // as kind 30851, and each spelling is refused.
     for spelling in ["30851", "030851", "+30851"] {
-        let hidden_address = format!("{spelling}:{}:{hidden_d}", f.peer.public_key().to_hex());
-        let (_, body) = f
-            .try_publish(&signed(
-                &f.peer,
-                5,
-                vec![t(&["a", &hidden_address])],
-                "",
-                now - 14,
-            ))
-            .await;
-        assert!(
-            refused(&body, "deletion target not found or not deletable by you")
-                && !body.to_string().contains("delete-by-field"),
-            "{spelling}: {body}"
-        );
+        for d in [hidden_d.clone(), Uuid::new_v4().to_string()] {
+            let address = format!("{spelling}:{}:{d}", f.peer.public_key().to_hex());
+            let (_, body) = f
+                .try_publish(&signed(&f.peer, 5, vec![t(&["a", &address])], "", now - 13))
+                .await;
+            assert!(
+                refused(&body, "invalid: delete-by-field: an issue"),
+                "{spelling}: {body}"
+            );
+        }
     }
     let (live,): (bool,) = sqlx::query_as("SELECT deleted_at IS NULL FROM events WHERE id = $1")
         .bind(hidden.id.as_bytes().as_slice())
@@ -1694,60 +1688,6 @@ async fn issues_are_kept_in_order_behind_their_own_switch() {
         .await
         .unwrap();
     assert!(live, "a non-reader's kind:5 deleted the issue");
-
-    // Every issue switched: an `a` is refused by its kind alone, stored or not.
-    let everywhere = Fixture::new().await.under(Fences {
-        files: FilesFence::All,
-        issues: FilesFence::All,
-        pages: FilesFence::Off,
-    });
-    let nowhere = format!(
-        "30851:{}:{}",
-        everywhere.peer.public_key().to_hex(),
-        Uuid::new_v4()
-    );
-    let (_, body) = everywhere
-        .try_publish(&signed(
-            &everywhere.peer,
-            5,
-            vec![t(&["a", &nowhere])],
-            "",
-            now - 13,
-        ))
-        .await;
-    assert!(
-        refused(&body, "invalid: delete-by-field: an issue"),
-        "{body}"
-    );
-
-    // Control: issues' switch off, projects' on: text, no prev and kind:5 land.
-    let off = Fixture::new().await.under(FilesFence::All.into());
-    let h = off.home.to_string();
-    let (d, root) = issue(&off.owner, &h, vec![], "first text", now - 12);
-    off.publish(&root).await;
-    let address = format!("30851:{}:{d}", off.owner.public_key().to_hex());
-    let no_prev = signed(
-        &off.owner,
-        1851,
-        vec![
-            t(&["a", &address]),
-            t(&["O", &d]),
-            t(&["h", &h]),
-            t(&["field", "status"]),
-            t(&["value", "done"]),
-        ],
-        "",
-        now - 11,
-    );
-    off.publish(&no_prev).await;
-    off.publish(&signed(
-        &off.owner,
-        5,
-        vec![t(&["a", &address])],
-        "",
-        now - 10,
-    ))
-    .await;
 }
 
 /// TEA-7, SPEC §3.4: the relay keeps everyone in the company on the Company
@@ -2092,22 +2032,21 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
         .is_empty());
 }
 
-/// 2af0fed3, SPEC §9.2 R2–R7: with the pages switch on the fixture's teams, a
+/// 2af0fed3, SPEC §9.2 R2–R7: with no switch (from the close), a
 /// document and a topic are kept in order as an issue is (a change with no
 /// `prev` refused naming the type, a stale one a conflict, joining and a
 /// person's level excepted), a `kind:5` naming one is refused
 /// `delete-by-field`, a new one carrying text `text-is-a-change`, one carrying
 /// a NIP-40 `expiration` refused, and an owner's `kind:9005` naming its first
 /// record or a field's current change refused, while a replaced change and a
-/// message are still removed. Control: with the switch off all of it lands.
-/// Mutations: drop the `KIND_DOCUMENT | KIND_FILE` arm of `Fences::of_type` →
+/// message are still removed.
+/// Mutations: drop `KIND_DOCUMENT` or `KIND_FILE` from `FILE_KINDS` →
 /// RED (the no-`prev` change lands); drop `file_removal_refusal` from the
 /// `9005` validator and from `handle_delete_event_side_effect` → RED (the
 /// first record is removed); drop the `expires` check → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
-    use buzz_core::fields::{Fences, FilesFence};
     let now = nostr::Timestamp::now().as_secs();
     let t = tag_of;
     let refused =
@@ -2160,12 +2099,6 @@ async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
     let expiry = || t(&["expiration", &(now + 3600).to_string()]);
 
     let f = Fixture::new().await;
-    let fences = Fences {
-        files: FilesFence::All,
-        issues: FilesFence::All,
-        pages: FilesFence::parse(&f.home.to_string()),
-    };
-    let f = f.under(fences);
     let h = f.home.to_string();
     let me = f.owner.public_key().to_hex();
 
@@ -2385,44 +2318,6 @@ async fn pages_and_topics_are_kept_in_order_and_no_file_is_removed_for_good() {
         !live(f.pool.clone(), message).await,
         "a message's removal did not land"
     );
-
-    // Control: the pages switch off, on a relay that keeps projects and
-    // issues in order. A page and a topic behave as before.
-    let off = Fixture::new().await.under(Fences {
-        files: FilesFence::All,
-        issues: FilesFence::All,
-        pages: FilesFence::Off,
-    });
-    let h = off.home.to_string();
-    for kind in [30842u16, 30840u16] {
-        let (d, address, root) = first(&off.owner, kind, &h, vec![expiry()], "first text");
-        off.publish(&root).await;
-        let file = (d.as_str(), address.as_str(), h.as_str());
-        off.publish(&change(
-            &off.owner,
-            file,
-            ("title", "b"),
-            None,
-            vec![],
-            now - 10,
-        ))
-        .await;
-        off.publish(&removal(&off.owner, &h, &root, now - 9)).await;
-        assert!(
-            !live(off.pool.clone(), root).await,
-            "{kind}: control removal did not land"
-        );
-        let (_, address, root) = first(&off.owner, kind, &h, vec![], "");
-        off.publish(&root).await;
-        off.publish(&signed(
-            &off.owner,
-            5,
-            vec![t(&["a", &address])],
-            "",
-            now - 8,
-        ))
-        .await;
-    }
 }
 
 /// 2af0fed3, SPEC §3.3, §9.2 R8: a team that ever held a file is archived,
@@ -2482,18 +2377,17 @@ async fn a_team_that_ever_held_a_file_is_archived_not_deleted() {
         "{body}"
     );
 
-    // Its only file removed for good by a kind:5, the old way.
+    // Its only file removed for good by a kind:5, the old way, before the
+    // close: the relay removed its first record.
     let removed = f.folder().await.to_string();
-    let (address, _, root) = page(&removed, now - 20);
+    let (_, _, root) = page(&removed, now - 20);
     f.publish(&root).await;
-    f.publish(&signed(
-        &f.owner,
-        5,
-        vec![t(&["a", &address])],
-        "",
-        now - 19,
-    ))
-    .await;
+    assert!(f
+        .state
+        .db
+        .soft_delete_event_and_update_thread(f.community, root.id.as_bytes().as_slice(), None, None)
+        .await
+        .unwrap());
     let (_, body) = f.try_publish(&delete_team(&removed, now - 18)).await;
     assert!(
         body["accepted"] != true
@@ -2576,7 +2470,12 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
         "an old topic's potoroovex content",
         now - 27,
     );
-    f.publish(&topic).await;
+    // A topic from before the close, with content in its first record.
+    f.state
+        .db
+        .replace_parameterized_event_with_status(f.community, &topic, &topic_d, Some(f.home))
+        .await
+        .unwrap();
 
     let found = |body: &Value| -> Vec<String> {
         body["matches"]

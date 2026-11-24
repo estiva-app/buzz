@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use buzz_core::fields::{self, Change, Fences, FileAddress, Root};
+use buzz_core::fields::{self, Change, FileAddress, Root};
 use buzz_core::kind::{KIND_LL_CHANGE, KIND_NAMED_FILE};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
@@ -258,36 +258,19 @@ pub(crate) async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result
 /// were not stored, so it learns nothing about a file in a Folder its author
 /// may not read: not that it exists, nor its current changes. A reader never
 /// folds such a change (§6.2), and it learns none of the file's current
-/// changes. Fenced, it is refused with an absent first record's words. A
-/// missing first record is refused only on a project (§6.2), so under the
-/// fence a change from another Folder still tells a stored file of another
-/// type apart from a missing one; with the fence off, nothing does.
-fn refusal(
-    change: &Change,
-    root: Option<&Root>,
-    stored: &[Change],
-    fence: &Fences,
-) -> Option<String> {
-    let kind = change.file.kind;
+/// changes: it is refused with an absent first record's words, as a change
+/// to a file that is not stored is (§6.13).
+fn refusal(change: &Change, root: Option<&Root>, stored: &[Change]) -> Option<String> {
     let Some(stored_root) = root else {
-        return fence
-            .covers_file(kind, change.folder.as_deref())
-            .then(|| fields::fence_refusal(change, None, fence))
-            .flatten();
+        return fields::fence_refusal(change, None);
     };
     let Some(root) = Some(stored_root).filter(|root| fields::folds_into(change, root)) else {
-        let fenced = fence.covers_file(kind, change.folder.as_deref())
-            || fence.covers_file(kind, stored_root.folder.as_deref());
-        return fenced.then(|| {
-            fields::fence_refusal(change, None, fence).unwrap_or_else(|| {
-                "invalid: the file's first record is not on this relay".to_owned()
-            })
-        });
+        return Some(fields::fence_refusal(change, None).unwrap_or_else(|| {
+            "invalid: the file's first record is not on this relay".to_owned()
+        }));
     };
-    if fence.covers_file(kind, root.folder.as_deref()) {
-        if let Some(refusal) = fields::fence_refusal(change, Some(root), fence) {
-            return Some(refusal);
-        }
+    if let Some(refusal) = fields::fence_refusal(change, Some(root)) {
+        return Some(refusal);
     }
     let same_file = stored.iter().filter(|c| c.file == change.file);
     let heads = fields::fold_heads(root, same_file);
@@ -302,8 +285,8 @@ fn refusal(
 }
 
 /// Store a change to a file after checking it under the file's lock: every
-/// `prev` it carries must be its field's current change, and the fence's rules
-/// apply when its file is fenced. Refusals write nothing; a change setting
+/// `prev` it carries must be its field's current change, and the order's rules
+/// apply to every file (§6.13). Refusals write nothing; a change setting
 /// several fields is taken whole or refused whole. A stored change is kept
 /// as its fields' current change in the same transaction; with `kept`, the
 /// check reads those instead of folding the file's changes.
@@ -315,7 +298,6 @@ pub(crate) async fn insert_change_checked(
     change: &Change,
     channel_id: Option<Uuid>,
     thread_meta: Option<ThreadMetadataParams<'_>>,
-    fence: &Fences,
     kept: bool,
     push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
 ) -> Result<(StoredEvent, ChangeWriteStatus)> {
@@ -356,7 +338,7 @@ pub(crate) async fn insert_change_checked(
         }
         _ => Vec::new(),
     };
-    if let Some(reason) = refusal(change, root.as_ref(), &changes, fence) {
+    if let Some(reason) = refusal(change, root.as_ref(), &changes) {
         tx.rollback().await?;
         return Ok(unchanged(ChangeWriteStatus::Refused(reason)));
     }
@@ -427,8 +409,8 @@ pub struct NewestChanges {
 
 impl Db {
     /// Store a change to a file after checking it under the file's lock: every
-    /// `prev` it carries must be its field's current change, and the fence's
-    /// rules apply when its file is fenced. Refusals write nothing; a change
+    /// `prev` it carries must be its field's current change, and the order's
+    /// rules apply to every file (§6.13). Refusals write nothing; a change
     /// setting several fields is taken whole or refused whole.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "insert_change_checked", system = "postgresql")]
@@ -439,7 +421,6 @@ impl Db {
         change: &Change,
         channel_id: Option<Uuid>,
         thread_meta: Option<ThreadMetadataParams<'_>>,
-        fence: &Fences,
         kept: bool,
     ) -> Result<(StoredEvent, ChangeWriteStatus)> {
         insert_change_checked(
@@ -449,7 +430,6 @@ impl Db {
             change,
             channel_id,
             thread_meta,
-            fence,
             kept,
             self.push_enqueue.clone(),
         )
@@ -493,7 +473,7 @@ impl Db {
 
     /// Whether a first record was ever written at `file`'s address with
     /// another id than `id`, deleted versions included, and the Folder of the
-    /// newest one. The fence refuses a republished first record (§6.1).
+    /// newest one. The relay refuses a republished first record (§6.1).
     pub async fn first_record_elsewhere(
         &self,
         community: CommunityId,
@@ -558,9 +538,8 @@ impl Db {
 
     /// The kind and Folder of each file (a first record of any file kind) a
     /// deletion names: by `a` (its address), and by `e` (its first record, or
-    /// a change whose `a` names one). The fence refuses a `kind:5` naming one
-    /// of a type it keeps in order (§6.13); a named first record is always
-    /// fenced.
+    /// a change whose `a` names one). The relay refuses a `kind:5` naming any
+    /// file (§6.13).
     pub async fn ordered_file_folders_named(
         &self,
         community: CommunityId,
@@ -630,7 +609,7 @@ impl Db {
             .await?;
             match row {
                 Some((tags,)) => folders.push((file.kind, Root::folder_of(&tags_of(tags)))),
-                // A named first record is fenced wherever it is, stored or not.
+                // A named first record is kept in order wherever it is, stored or not.
                 None if file.kind == KIND_NAMED_FILE => folders.push((file.kind, None)),
                 None => {}
             }

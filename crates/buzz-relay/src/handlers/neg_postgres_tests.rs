@@ -661,6 +661,14 @@ async fn a_file_list_catches_up_as_the_list_read_answers_it() {
         first.missing, expected,
         "an empty copy is missing exactly the list"
     );
+    // `until` picks first records only: a window ending before the title
+    // change still carries it, and still leaves the deleted file out.
+    // Mutation (planted at /land): give the change read the window → RED.
+    let windowed = json!({"fields": "newest", "kinds": [30840], "#h": [a], "until": t});
+    let in_window = reconcile(&f, &conn, &mut rx, windowed, &[])
+        .await
+        .expect("reconciles");
+    assert_eq!(in_window.missing, expected, "a change goes with its file");
 
     // Holding the list, with nothing changed: nothing missing, nothing gone.
     // Published just now, so each event's own time is within these seconds.

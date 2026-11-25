@@ -409,20 +409,10 @@ impl ReadScope {
         .await
     }
 
-    /// [`Self::readable`], whole events: a list's catch-up reads its first
-    /// records' tags and its changes' fields through the same rule.
-    pub(crate) async fn readable_events(
-        &self,
-        state: &AppState,
-        filter: &Filter,
-        community: CommunityId,
-        max: usize,
-    ) -> Result<Vec<nostr::Event>, ReadableError> {
-        self.readable_as(state, filter, community, max, |stored| stored.event.clone())
-            .await
-    }
-
-    async fn readable_as<T>(
+    /// [`Self::readable`], keeping what `take` makes of each admitted event: a
+    /// list's catch-up reads its first records' address and its changes'
+    /// `deleted` value through the same rule, and keeps only those.
+    pub(crate) async fn readable_as<T>(
         &self,
         state: &AppState,
         filter: &Filter,

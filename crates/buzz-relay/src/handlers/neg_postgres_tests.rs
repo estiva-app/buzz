@@ -34,8 +34,9 @@ fn dispatch(raw: &str, conn: &Arc<ConnectionState>, f: &Fixture) {
         ClientMessage::NegOpen {
             sub_id,
             filter,
+            list,
             message,
-        } => neg::open(sub_id, filter, message, conn.clone(), f.state.clone()),
+        } => neg::open(sub_id, filter, list, message, conn.clone(), f.state.clone()),
         ClientMessage::NegMsg { sub_id, message } => neg::round(&sub_id, &message, conn, &f.state),
         ClientMessage::NegClose(sub_id) => neg::close(&sub_id, conn, &f.state),
         ClientMessage::NegInvalid { sub_id, reason } => {
@@ -494,4 +495,234 @@ async fn refusals_are_neg_err_on_the_reconciliations_id() {
     // Disconnecting releases them all.
     f.state.reconciliations.release(conn.conn_id);
     assert_eq!(f.state.reconciliations.open_count(conn.conn_id), 0);
+}
+
+/// Ingests `owner`'s event of `kind` with `tags` at `created_at`: its id.
+async fn signed_at(
+    f: &Fixture,
+    owner: &Keys,
+    kind: u16,
+    tags: &[&[&str]],
+    created_at: u64,
+) -> String {
+    let event = EventBuilder::new(Kind::Custom(kind), "")
+        .tags(
+            tags.iter()
+                .map(|t| Tag::parse(t.iter().copied()).expect("tag")),
+        )
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(owner)
+        .expect("sign");
+    let id = event.id.to_hex();
+    let result = ingest_event(&f.state, &f.tenant, event, http_auth(owner))
+        .await
+        .expect("ingest");
+    assert!(result.accepted, "kind:{kind} refused: {}", result.message);
+    id
+}
+
+/// Publishes a file (kind 30840) titled `title` in `team` at `at`: its `d` and id.
+async fn file_in(f: &Fixture, owner: &Keys, team: &str, title: &str, at: u64) -> (String, String) {
+    let d = uuid::Uuid::new_v4().to_string();
+    let id = signed_at(
+        f,
+        owner,
+        30840,
+        &[&["d", &d], &["title", title], &["h", team]],
+        at,
+    )
+    .await;
+    (d, id)
+}
+
+/// Publishes a change to `[team, d, field, value, prev]` of `owner`'s file
+/// at `at`, a later second than its `prev` (changes order by second, then id).
+async fn change_of(
+    f: &Fixture,
+    owner: &Keys,
+    [team, d, field, value, prev]: [String; 5],
+    at: u64,
+) -> String {
+    let address = format!("30840:{}:{d}", owner.public_key().to_hex());
+    let tags: [&[&str]; 6] = [
+        &["a", &address],
+        &["O", &d],
+        &["h", &team],
+        &["field", &field],
+        &["value", &value],
+        &["prev", &prev],
+    ];
+    signed_at(f, owner, 1851, &tags, at).await
+}
+
+/// `ids` as a copy holds them: each with its own `created_at`.
+async fn held_as_published(f: &Fixture, ids: &[String]) -> Vec<(u64, String)> {
+    f.state
+        .db
+        .query_events(&buzz_db::EventQuery {
+            ids: Some(ids.iter().map(|id| hex::decode(id).expect("hex")).collect()),
+            ..buzz_db::EventQuery::for_community(f.tenant.community())
+        })
+        .await
+        .expect("read back")
+        .iter()
+        .map(|s| (s.event.created_at.as_secs(), s.event.id.to_hex()))
+        .collect()
+}
+
+/// The ids `/query`'s list read answers `owner` for `filter` (SPEC §6.13).
+async fn list_read(f: &Fixture, reader: &Keys, filter: &Value) -> Vec<String> {
+    let answer = crate::api::bridge::fields::query(
+        &f.state,
+        &f.tenant,
+        reader.public_key(),
+        std::slice::from_ref(filter),
+    )
+    .await
+    .expect("a list read")
+    .expect("answered");
+    sorted(
+        answer
+            .0
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|e| e["id"].as_str().expect("id").to_owned())
+            .collect(),
+    )
+}
+
+/// A file list catches up as the list read answers it (THE-9): its set is
+/// each first record and its fields' current changes, never a text-only one,
+/// a deleted file left out; a retitle is one change missing and the replaced
+/// one gone; a team-scoped sign-in and an outsider count nothing beyond what
+/// they may read. Mutation: build a list's set with `readable` (every event
+/// the filter matches, changes not followed) → RED (the change is not
+/// missing); drop the deleted check in `keep_listed` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_file_list_catches_up_as_the_list_read_answers_it() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let a = create_channel(&f.state, &f.tenant, &owner, &[&["visibility", "private"]])
+        .await
+        .to_string();
+    let b = create_channel(&f.state, &f.tenant, &owner, &[&["visibility", "private"]])
+        .await
+        .to_string();
+    // Inside the relay's ±15-minute window, one second per step.
+    let t = now() - 600;
+    let change = |team: &str, d: &str, field: &str, value: &str, prev: &str, at: u64| {
+        change_of(
+            &f,
+            &owner,
+            [team, d, field, value, prev].map(str::to_owned),
+            at,
+        )
+    };
+    let (d1, root1) = file_in(&f, &owner, &a, "one", t).await;
+    let (d2, root2) = file_in(&f, &owner, &a, "two", t).await;
+    let (d3, root3) = file_in(&f, &owner, &a, "three", t).await;
+    let (_, root_b) = file_in(&f, &owner, &b, "in b", t).await;
+    let title1 = change(&a, &d1, "title", "one, renamed", &root1, t + 1).await;
+    let text2 = change(
+        &a,
+        &d2,
+        buzz_core::fields::TEXT_FIELD,
+        "words",
+        &root2,
+        t + 1,
+    )
+    .await;
+    let gone3 = change(
+        &a,
+        &d3,
+        buzz_core::fields::DELETED_FIELD,
+        "true",
+        &root3,
+        t + 1,
+    )
+    .await;
+
+    let list = json!({"fields": "newest", "kinds": [30840], "#h": [a]});
+    let expected = sorted(vec![root1.clone(), root2.clone(), title1.clone()]);
+    assert_eq!(
+        list_read(&f, &owner, &list).await,
+        expected,
+        "the list read itself"
+    );
+    assert!(!expected.contains(&text2) && !expected.contains(&root3) && !expected.contains(&gone3));
+
+    let (conn, mut rx) = test_conn(&f.tenant, &owner);
+    let first = reconcile(&f, &conn, &mut rx, list.clone(), &[])
+        .await
+        .expect("reconciles");
+    assert_eq!(
+        first.missing, expected,
+        "an empty copy is missing exactly the list"
+    );
+
+    // Holding the list, with nothing changed: nothing missing, nothing gone.
+    // Published just now, so each event's own time is within these seconds.
+    let held = held_as_published(&f, &expected).await;
+    let same = reconcile(&f, &conn, &mut rx, list.clone(), &held)
+        .await
+        .expect("reconciles");
+    assert!(same.missing.is_empty() && same.gone.is_empty(), "{same:?}");
+
+    // A retitle: the new change is missing, the one it replaced is gone.
+    let title1b = change(&a, &d1, "title", "one, again", &title1, t + 2).await;
+    let moved = reconcile(&f, &conn, &mut rx, list.clone(), &held)
+        .await
+        .expect("reconciles");
+    assert_eq!(moved.missing, vec![title1b.clone()]);
+    assert_eq!(moved.gone, vec![title1.clone()]);
+
+    // Deleting file two: its first record leaves the list.
+    change(
+        &a,
+        &d2,
+        buzz_core::fields::DELETED_FIELD,
+        "true",
+        &root2,
+        t + 2,
+    )
+    .await;
+    let deleted = reconcile(&f, &conn, &mut rx, list.clone(), &held)
+        .await
+        .expect("reconciles");
+    assert_eq!(deleted.gone, sorted(vec![root2.clone(), title1.clone()]));
+    assert_eq!(deleted.missing, vec![title1b.clone()]);
+
+    // A sign-in scoped to team B counts nothing in team A, though its
+    // filter names no team; naming A is refused as a REQ is.
+    let wide = json!({"fields": "newest", "kinds": [30840]});
+    let (scoped, mut scoped_rx) = test_conn(&f.tenant, &owner);
+    *scoped.auth_state.lock().expect("lock") =
+        crate::connection::AuthState::Authenticated(buzz_auth::AuthContext {
+            pubkey: owner.public_key(),
+            scopes: Vec::new(),
+            channel_ids: Some(vec![b.parse().expect("uuid")]),
+            auth_method: buzz_auth::AuthMethod::Nip42,
+            agent_owner_pubkey: None,
+        });
+    let only_b = reconcile(&f, &scoped, &mut scoped_rx, wide.clone(), &[])
+        .await
+        .expect("reconciles");
+    assert_eq!(only_b.missing, vec![root_b.clone()], "team B's file only");
+    let named = reconcile(&f, &scoped, &mut scoped_rx, list.clone(), &[]).await;
+    assert_eq!(
+        named.expect_err("refused")[2],
+        "restricted: not a channel member"
+    );
+
+    // Someone outside both teams counts none of their files or changes.
+    let outsider = Keys::generate();
+    let (out, mut out_rx) = test_conn(&f.tenant, &outsider);
+    let none = reconcile(&f, &out, &mut out_rx, wide, &[])
+        .await
+        .expect("reconciles");
+    for id in [&root1, &root2, &root_b, &title1b] {
+        assert!(!none.missing.contains(id), "outsider counted {id}");
+    }
 }

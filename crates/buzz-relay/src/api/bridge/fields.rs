@@ -105,6 +105,28 @@ fn validate(filters: &[Value]) -> Result<Mode, QueryError> {
     Ok(mode)
 }
 
+/// Why a catch-up (NIP-77) cannot take `filter` as a list read, in the words
+/// `/query` refuses it with; `None` when it can. A catch-up takes only
+/// `"fields": "newest"` (SPEC §5.3), and then the list read's own rules: file
+/// kinds only, and no text (a `NEG-OPEN` refuses `text` as a key).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-list-catches-up-with-nip-77-too.md
+pub(crate) fn catch_up_refusal(filter: &Value) -> Option<String> {
+    if filter.get(FIELDS_KEY) != Some(&json!("newest")) {
+        return Some("fields: a catch-up takes only \"newest\"".to_owned());
+    }
+    validate(std::slice::from_ref(filter))
+        .err()
+        .map(|(_, Json(body))| {
+            body.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("fields: refused")
+                .to_owned()
+        })
+}
+
+/// Changes a list's catch-up reads by id at a time, as the list read does.
+pub(crate) const CATCH_UP_IDS_PER_READ: usize = IDS_PER_READ;
+
 /// Run filters through `/query`'s own read path.
 fn read<'a>(
     state: &'a Arc<AppState>,
@@ -135,8 +157,23 @@ fn tags_of(event: &Value) -> Vec<Vec<String>> {
 
 /// A first record's address and fold inputs, read from its JSON.
 fn listed_root(event: &Value) -> Option<ListedRoot> {
-    let kind = u32::try_from(event.get("kind")?.as_u64()?).ok()?;
-    let tags = tags_of(event);
+    listed_from(
+        u32::try_from(event.get("kind")?.as_u64()?).ok()?,
+        str_of(event, "pubkey")?,
+        str_of(event, "id")?,
+        event.get("created_at")?.as_i64()?,
+        &tags_of(event),
+    )
+}
+
+/// A first record's address and fold inputs, from its parts.
+pub(crate) fn listed_from(
+    kind: u32,
+    pubkey: &str,
+    id: &str,
+    created_at: i64,
+    tags: &[Vec<String>],
+) -> Option<ListedRoot> {
     let d = tags
         .iter()
         .find(|t| t.first().is_some_and(|n| n == "d"))
@@ -145,19 +182,19 @@ fn listed_root(event: &Value) -> Option<ListedRoot> {
     Some(ListedRoot {
         file: FileAddress {
             kind,
-            pubkey: str_of(event, "pubkey")?.to_owned(),
+            pubkey: pubkey.to_owned(),
             d,
         },
         root: Root {
-            id: str_of(event, "id")?.to_owned(),
-            created_at: event.get("created_at")?.as_i64()?,
-            folder: Root::folder_of(&tags),
+            id: id.to_owned(),
+            created_at,
+            folder: Root::folder_of(tags),
         },
     })
 }
 
 /// Answer a `"fields": "newest"` query, or `None` when no filter asks for it.
-pub(super) async fn query(
+pub(crate) async fn query(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     pubkey: nostr::PublicKey,
@@ -263,11 +300,27 @@ async fn with_newest_changes(
     text_for: &HashSet<String>,
 ) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
     let (newest, changes, _) = current_changes(state, tenant, pubkey, &listed, text_for).await?;
-    let mut out_roots = Vec::with_capacity(listed.len());
-    let mut kept = Vec::with_capacity(listed.len());
+    let (roots, out_changes) = keep_listed(listed, &newest, &changes, tags_of);
+    let kept = roots.iter().map(|(_, file)| file.clone()).collect();
+    let mut out: Vec<Value> = roots.into_iter().map(|(event, _)| event).collect();
+    out.extend(out_changes.into_iter().cloned());
+    Ok((out, kept))
+}
+
+/// Of `listed`, the files that are not deleted, in order, and each one's
+/// current changes that `changes` holds, once: what a list read answers.
+/// `/query`'s list read and a list's catch-up (NIP-77) both keep files by it,
+/// so the two never disagree on which files and changes a list has.
+pub(crate) fn keep_listed<'c, R, C>(
+    listed: Vec<(R, ListedRoot)>,
+    newest: &HashMap<FileAddress, NewestChanges>,
+    changes: &'c HashMap<String, C>,
+    tags: impl Fn(&C) -> Vec<Vec<String>>,
+) -> (Vec<(R, FileAddress)>, Vec<&'c C>) {
+    let mut roots = Vec::with_capacity(listed.len());
     let mut out_changes = Vec::new();
     let mut seen = HashSet::new();
-    for (event, listed) in listed {
+    for (root, listed) in listed {
         let Some(newest) = newest.get(&listed.file) else {
             continue;
         };
@@ -276,23 +329,21 @@ async fn with_newest_changes(
             .as_ref()
             .and_then(|id| changes.get(id))
             .is_some_and(|change| {
-                fields::value_of(&tags_of(change), fields::DELETED_FIELD) == Some("true")
+                fields::value_of(&tags(change), fields::DELETED_FIELD) == Some("true")
             });
         if deleted {
             continue;
         }
-        out_roots.push(event);
+        roots.push((root, listed.file));
         for id in &newest.ids {
             if let Some(change) = changes.get(id) {
                 if seen.insert(id.as_str()) {
-                    out_changes.push(change.clone());
+                    out_changes.push(change);
                 }
             }
         }
-        kept.push(listed.file);
     }
-    out_roots.extend(out_changes);
-    Ok((out_roots, kept))
+    (roots, out_changes)
 }
 
 /// Each listed file's current changes, by id: each field's current change

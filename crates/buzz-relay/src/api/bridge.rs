@@ -3,7 +3,7 @@
 //! These endpoints provide HTTP access to the relay's Nostr protocol,
 //! authenticated via NIP-98 signed events.
 
-mod fields;
+pub(crate) mod fields;
 mod read_state_snapshot;
 
 pub(crate) use fields::{file_list_descriptor, file_search_descriptor};

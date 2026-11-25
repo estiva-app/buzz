@@ -27,7 +27,10 @@ use tokio_util::sync::DropGuard;
 use tracing::{warn, Instrument};
 use uuid::Uuid;
 
+use buzz_db::fields::ListedRoot;
+
 use super::read_scope::{ReadScope, ReadableError};
+use crate::api::bridge::fields;
 use crate::connection::{AuthState, ConnectionState};
 use crate::protocol::RelayMessage;
 use crate::state::AppState;
@@ -191,6 +194,7 @@ impl Reconciliations {
 pub(crate) fn open(
     sub_id: String,
     filter: Filter,
+    list: bool,
     message: Vec<u8>,
     conn: Arc<ConnectionState>,
     state: Arc<AppState>,
@@ -272,7 +276,7 @@ pub(crate) fn open(
             let built = tokio::select! {
                 () = stop.cancelled() => return,
                 () = conn.nip_fi_gate.cancelled() => return,
-                built = build(&filter, &message, &pubkey, ctx.channel_ids, &conn, &state) => built,
+                built = build(&filter, list, &message, &pubkey, ctx.channel_ids, &conn, &state) => built,
             };
             drop(permit);
             match built {
@@ -331,6 +335,93 @@ impl Refused {
     }
 }
 
+impl Refused {
+    fn from_readable(e: ReadableError) -> Self {
+        match e {
+            ReadableError::Refused(refused) => Self::from(refused.socket_reason()),
+            ReadableError::TooBig(max) => Self::TooBig(max),
+            ReadableError::Db(e) => Self::from(super::req::db_read_closed_reason(&e)),
+        }
+    }
+}
+
+/// A list read's set (SPEC §6.13): each first record `filter` picks that is
+/// not deleted, and each of its fields' current changes but the text, the
+/// way `/query`'s list read keeps them ([`fields::keep_listed`]). Both the
+/// first records and the changes are read through this socket's own
+/// [`ReadScope`], so a team-scoped sign-in counts nothing outside its teams.
+/// `since` and `until` pick first records; a change goes with its file.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-list-catches-up-with-nip-77-too.md
+async fn list_set(
+    scope: &ReadScope,
+    state: &AppState,
+    filter: &Filter,
+    community: buzz_core::tenant::CommunityId,
+) -> Result<Vec<(u64, nostr::EventId)>, Refused> {
+    let roots = scope
+        .readable_events(state, filter, community, MAX_SET_SIZE)
+        .await
+        .map_err(Refused::from_readable)?;
+    let listed: Vec<(nostr::Event, ListedRoot)> = roots
+        .into_iter()
+        .filter_map(|event| {
+            let listed = fields::listed_from(
+                u32::from(event.kind.as_u16()),
+                &event.pubkey.to_hex(),
+                &event.id.to_hex(),
+                event.created_at.as_secs() as i64,
+                &tags_of(&event),
+            )?;
+            Some((event, listed))
+        })
+        .collect();
+    let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
+    let newest = state
+        .db
+        .newest_changes(
+            community,
+            &picked,
+            state.field_heads_ready.load(Ordering::Acquire),
+        )
+        .await
+        .map_err(|e| Refused::from(super::req::db_read_closed_reason(&e)))?;
+    let mut wanted: Vec<nostr::EventId> = newest
+        .values()
+        .flat_map(|n| n.ids.iter())
+        .filter_map(|id| nostr::EventId::from_hex(id).ok())
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut changes: HashMap<String, nostr::Event> = HashMap::with_capacity(wanted.len());
+    for chunk in wanted.chunks(fields::CATCH_UP_IDS_PER_READ) {
+        let by_id = Filter::new()
+            .kind(nostr::Kind::from(buzz_core::kind::KIND_LL_CHANGE as u16))
+            .ids(chunk.iter().copied());
+        for change in scope
+            .readable_events(state, &by_id, community, chunk.len())
+            .await
+            .map_err(Refused::from_readable)?
+        {
+            changes.insert(change.id.to_hex(), change);
+        }
+    }
+    let (roots, kept_changes) = fields::keep_listed(listed, &newest, &changes, tags_of);
+    let set: Vec<(u64, nostr::EventId)> = roots
+        .iter()
+        .map(|(root, _)| root)
+        .chain(kept_changes)
+        .map(|event| (event.created_at.as_secs(), event.id))
+        .collect();
+    if set.len() > MAX_SET_SIZE {
+        return Err(Refused::TooBig(MAX_SET_SIZE));
+    }
+    Ok(set)
+}
+
+fn tags_of(event: &nostr::Event) -> Vec<Vec<String>> {
+    event.tags.iter().map(|t| t.as_slice().to_vec()).collect()
+}
+
 impl From<&str> for Refused {
     fn from(reason: &str) -> Self {
         Self::Reason(reason.to_string())
@@ -341,6 +432,7 @@ impl From<&str> for Refused {
 /// client's initial message from it.
 async fn build(
     filter: &Filter,
+    list: bool,
     message: &[u8],
     pubkey: &[u8],
     token_channel_ids: Option<Vec<Uuid>>,
@@ -369,14 +461,14 @@ async fn build(
             .map_err(|crate::nip_fi_gate::SessionExpired| {
                 Refused::from("restricted: authorization denied")
             })?;
-    let set = scope
-        .readable(state, filter, community, MAX_SET_SIZE)
-        .await
-        .map_err(|e| match e {
-            ReadableError::Refused(refused) => Refused::from(refused.socket_reason()),
-            ReadableError::TooBig(max) => Refused::TooBig(max),
-            ReadableError::Db(e) => Refused::from(super::req::db_read_closed_reason(&e)),
-        })?;
+    let set = if list {
+        list_set(&scope, state, filter, community).await?
+    } else {
+        scope
+            .readable(state, filter, community, MAX_SET_SIZE)
+            .await
+            .map_err(Refused::from_readable)?
+    };
     let size = set.len();
     metrics::histogram!("buzz_neg_set_size").record(size as f64);
     let (reconciler, reply) =

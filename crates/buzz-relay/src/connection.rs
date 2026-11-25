@@ -1428,8 +1428,9 @@ async fn handle_text_message(text: String, conn: Arc<ConnectionState>, state: Ar
         ClientMessage::NegOpen {
             sub_id,
             filter,
+            list,
             message,
-        } => handlers::neg::open(sub_id, filter, message, conn, state),
+        } => handlers::neg::open(sub_id, filter, list, message, conn, state),
         ClientMessage::NegMsg { sub_id, message } => {
             handlers::neg::round(&sub_id, &message, &conn, &state);
         }

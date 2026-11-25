@@ -403,6 +403,23 @@ impl ReadScope {
         community: CommunityId,
         max: usize,
     ) -> Result<Vec<(u64, nostr::EventId)>, ReadableError> {
+        self.readable_as(state, filter, community, max, |stored| {
+            (stored.event.created_at.as_secs(), stored.event.id)
+        })
+        .await
+    }
+
+    /// [`Self::readable`], keeping what `take` makes of each admitted event: a
+    /// list's catch-up reads its first records' address and its changes'
+    /// `deleted` value through the same rule, and keeps only those.
+    pub(crate) async fn readable_as<T>(
+        &self,
+        state: &AppState,
+        filter: &Filter,
+        community: CommunityId,
+        max: usize,
+        take: impl Fn(&StoredEvent) -> T,
+    ) -> Result<Vec<T>, ReadableError> {
         let one = std::slice::from_ref(filter);
         if super::req::extract_channel_id_from_filters(one).is_none() {
             if let Some(refused) = refusal(one, &self.reader_hex) {
@@ -432,7 +449,7 @@ impl ReadScope {
                 if set.len() == max {
                     return Err(ReadableError::TooBig(max));
                 }
-                set.push((stored.event.created_at.as_secs(), stored.event.id));
+                set.push(take(stored));
             }
             let Some(last) = rows.last().filter(|_| rows.len() as i64 == page) else {
                 return Ok(set);

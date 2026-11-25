@@ -42,6 +42,9 @@ pub enum ClientMessage {
         sub_id: String,
         /// The one question whose answer is reconciled.
         filter: Filter,
+        /// Whether it is a list read (`"fields": "newest"`, SPEC §6.13): its
+        /// set is the list's first records and their fields' current changes.
+        list: bool,
         /// The client's initial Negentropy message, hex-decoded.
         message: Vec<u8>,
     },
@@ -64,13 +67,16 @@ pub enum ClientMessage {
     },
 }
 
-/// The filter keys a `NEG-OPEN` takes: those whose answer is a whole set.
-/// `limit`, `search` and every extension key are refused, not ignored, so a
-/// reconciliation never reports what is merely outside a window as gone.
-/// Checked on the raw JSON: `Filter`'s deserializer drops unknown keys.
+/// The filter keys a `NEG-OPEN` takes: those whose answer is a whole set, and
+/// `fields`, which makes it a list read's (checked in [`parse_neg_open`]).
+/// `limit`, `search`, `text` and every other extension key are refused, not
+/// ignored, so a reconciliation never reports what is merely outside a window
+/// as gone. Checked on the raw JSON: `Filter`'s deserializer drops unknown keys.
 fn neg_filter_key_allowed(key: &str) -> bool {
-    matches!(key, "ids" | "authors" | "kinds" | "since" | "until")
-        || (key.len() == 2 && key.starts_with('#') && key.as_bytes()[1].is_ascii_alphabetic())
+    matches!(
+        key,
+        "ids" | "authors" | "kinds" | "since" | "until" | "fields"
+    ) || (key.len() == 2 && key.starts_with('#') && key.as_bytes()[1].is_ascii_alphabetic())
 }
 
 /// A NIP-77 message: non-empty hex.
@@ -123,11 +129,18 @@ fn parse_neg_open(sub_id: String, arr: &[Value]) -> std::result::Result<ClientMe
             "invalid: a reconciliation does not take the filter key {key:?}"
         ));
     }
+    let list = keys.contains_key("fields");
+    if list {
+        if let Some(reason) = crate::api::bridge::fields::catch_up_refusal(filter) {
+            return Err(format!("invalid: {reason}"));
+        }
+    }
     let filter: Filter =
         serde_json::from_value(filter.clone()).map_err(|e| format!("invalid: bad filter: {e}"))?;
     Ok(ClientMessage::NegOpen {
         sub_id,
         filter,
+        list,
         message: neg_message(message)?,
     })
 }
@@ -403,8 +416,15 @@ mod tests {
             r##"["NEG-OPEN","n",{"kinds":[9],"#h":["t"],"authors":[],"since":1,"until":2},"6100"]"##,
         );
         assert!(
-            matches!(&parsed, Ok(ClientMessage::NegOpen { sub_id, message, .. }) if sub_id == "n" && message == &[0x61, 0]),
+            matches!(&parsed, Ok(ClientMessage::NegOpen { sub_id, message, list: false, .. }) if sub_id == "n" && message == &[0x61, 0]),
             "{parsed:?}"
+        );
+        let list = ClientMessage::parse(
+            r##"["NEG-OPEN","n",{"kinds":[30851],"#h":["t"],"fields":"newest"},"61"]"##,
+        );
+        assert!(
+            matches!(&list, Ok(ClientMessage::NegOpen { list: true, .. })),
+            "{list:?}"
         );
         for (frame, starts) in [
             (
@@ -415,8 +435,25 @@ mod tests {
                 r#"["NEG-OPEN","n",{"kinds":[9],"search":"x"},"61"]"#,
                 "invalid: a reconciliation does not take",
             ),
+            // A list read is taken only as `/query` would take it (THE-9).
             (
                 r#"["NEG-OPEN","n",{"kinds":[9],"fields":"newest"},"61"]"#,
+                "invalid: fields: kinds must be file kinds",
+            ),
+            (
+                r#"["NEG-OPEN","n",{"kinds":[30851],"fields":"times"},"61"]"#,
+                "invalid: fields: a catch-up takes only \"newest\"",
+            ),
+            (
+                r#"["NEG-OPEN","n",{"kinds":[30851],"fields":true},"61"]"#,
+                "invalid: fields: a catch-up takes only \"newest\"",
+            ),
+            (
+                r##"["NEG-OPEN","n",{"kinds":[30851],"#d":["x"],"fields":"newest","text":false},"61"]"##,
+                "invalid: a reconciliation does not take the filter key \"text\"",
+            ),
+            (
+                r##"["NEG-OPEN","n",{"kinds":[30851],"fields":"newest","#buzz-channel":["x"]},"61"]"##,
                 "invalid: a reconciliation does not take",
             ),
             (

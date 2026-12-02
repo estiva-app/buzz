@@ -127,6 +127,83 @@ pub(crate) fn catch_up_refusal(filter: &Value) -> Option<String> {
 /// Changes a list's catch-up reads by id at a time, as the list read does.
 pub(crate) const CATCH_UP_IDS_PER_READ: usize = IDS_PER_READ;
 
+/// The first records the times read answers beyond a list's: every form of a
+/// converted file that is not its current one, which a read by kind leaves
+/// out, so a reader can tell the file has become something else and a `ref`
+/// it held stays taken (§6.15). Each filter's own kinds, tags and `limit`
+/// pick those forms' ids, which are read again by `#d` through the same read
+/// path; a filter that names `#d` or `ids` already has every form.
+async fn other_forms(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    raw_filters: &[Value],
+    listed: &[Value],
+) -> Result<Vec<Value>, QueryError> {
+    let mut filters = Vec::new();
+    for mut filter in root_filters(raw_filters) {
+        let Some(object) = filter.as_object_mut() else {
+            continue;
+        };
+        if object.contains_key("#d") || object.contains_key("ids") {
+            continue;
+        }
+        let kinds: Vec<i32> = object
+            .get("kinds")
+            .and_then(Value::as_array)
+            .map(|kinds| {
+                kinds
+                    .iter()
+                    .filter_map(|k| k.as_u64().and_then(|k| i32::try_from(k).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags: Vec<(String, Vec<String>)> = object
+            .iter()
+            .filter_map(|(key, values)| {
+                let name = key.strip_prefix('#').filter(|n| n.chars().count() == 1)?;
+                let values: Vec<String> = values
+                    .as_array()?
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                Some((name.to_owned(), values))
+            })
+            .collect();
+        let limit = object
+            .get("limit")
+            .and_then(Value::as_i64)
+            .unwrap_or(OTHER_FORMS_LIMIT)
+            .clamp(0, OTHER_FORMS_LIMIT);
+        if kinds.is_empty() || limit == 0 {
+            continue;
+        }
+        let ids = state
+            .db
+            .earlier_forms(tenant.community(), &kinds, &tags, limit)
+            .await
+            .map_err(|e| internal_error(&format!("fields: earlier forms: {e}")))?;
+        if ids.is_empty() {
+            continue;
+        }
+        object.insert("#d".into(), json!(ids));
+        filters.push(filter);
+    }
+    if filters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let have: HashSet<&str> = listed.iter().filter_map(|e| str_of(e, "id")).collect();
+    let more = read(state, tenant, pubkey, filters).await?;
+    Ok(more
+        .into_iter()
+        .filter(|e| str_of(e, "id").is_some_and(|id| !have.contains(id)))
+        .collect())
+}
+
+/// The most earlier forms one times filter answers, when it names no smaller
+/// `limit`.
+const OTHER_FORMS_LIMIT: i64 = 1000;
+
 /// Run filters through `/query`'s own read path.
 fn read<'a>(
     state: &'a Arc<AppState>,
@@ -216,7 +293,10 @@ async fn answer(
     if let Some(search) = search_request(raw_filters)? {
         return search_answer(state, tenant, pubkey, search).await;
     }
-    let roots = read(state, tenant, pubkey, root_filters(raw_filters)).await?;
+    let mut roots = read(state, tenant, pubkey, root_filters(raw_filters)).await?;
+    if mode == Mode::Times {
+        roots.extend(other_forms(state, tenant, pubkey, raw_filters, &roots).await?);
+    }
     let listed: Vec<(Value, ListedRoot)> = roots
         .into_iter()
         .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))

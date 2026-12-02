@@ -61,15 +61,22 @@ fn a_tag_jsonpath(addresses: &[String]) -> String {
     crate::event::exact_tag_jsonpath("a", addresses)
 }
 
-type LightRow = (Vec<u8>, DateTime<Utc>, serde_json::Value);
+type LightRow = (Vec<u8>, DateTime<Utc>, serde_json::Value, String);
 
 /// Parse stored changes; a malformed one is skipped, as a reader skips it.
+/// Each one's `file` is the address its file's lines are kept under (the
+/// first form's, for a converted file).
 fn parse_rows(rows: Vec<LightRow>) -> Vec<Change> {
     rows.into_iter()
-        .filter_map(|(id, created_at, tags)| {
-            fields::parse_change(&hex::encode(id), created_at.timestamp(), &tags_of(tags))
-                .ok()
-                .flatten()
+        .filter_map(|(id, created_at, tags, kept_under)| {
+            let mut change =
+                fields::parse_change(&hex::encode(id), created_at.timestamp(), &tags_of(tags))
+                    .ok()
+                    .flatten()?;
+            if let Some(file) = fields::parse_file_address(&kept_under) {
+                change.file = file;
+            }
+            Some(change)
         })
         .collect()
 }
@@ -157,27 +164,32 @@ pub(crate) async fn load_changes(
     if addresses.is_empty() {
         return Ok(Vec::new());
     }
+    // A converted file's lines are kept under its first form, and its changes
+    // name any of its forms (§6.15).
+    let (kept_under, named) =
+        crate::store::forms::every_form(&mut *conn, community, addresses).await?;
     if kept {
         let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT DISTINCT ON (e.id) e.id, e.created_at, {LIGHT_TAGS} \
+            "SELECT DISTINCT ON (e.id) e.id, e.created_at, {LIGHT_TAGS}, h.file \
              FROM file_field_heads h \
              JOIN events e ON e.community_id = h.community_id AND e.id = h.change_id \
                AND e.created_at = h.change_created_at \
              WHERE h.community_id = $1 AND h.file = ANY($2) AND e.deleted_at IS NULL"
         )))
         .bind(community.as_uuid())
-        .bind(addresses)
+        .bind(&kept_under)
         .fetch_all(conn)
         .await?;
         return Ok(parse_rows(rows));
     }
+    let addresses = &named;
     let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH {changes}, {CANDIDATES_CTE}, ranked AS ( \
-           SELECT DISTINCT ON (c.a, c.folder, c.field) c.id, c.created_at, c.tags \
+           SELECT DISTINCT ON (c.a, c.folder, c.field) c.id, c.created_at, c.tags, c.a \
            FROM candidates c \
            ORDER BY c.a, c.folder, c.field, {HEAD_ORDER} \
          ) \
-         SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS} FROM ranked",
+         SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS}, a FROM ranked",
         changes = changes_cte(
             "e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
              AND e.tags @? $3::jsonpath"
@@ -193,11 +205,14 @@ pub(crate) async fn load_changes(
 
 /// `changes`: the stored changes `filter` keeps (over `events e`), each one's
 /// tags unpacked once for every value the order needs: its first `a`, `h` and
-/// `ts`, its first `value`, the fields it sets, and its second.
+/// `ts`, its first `value`, the fields it sets, and its second. A change to a
+/// converted file has as `a` its file's first form, whichever form it names,
+/// since a field is one line per file across its forms (§6.15).
 pub(crate) fn changes_cte(filter: &str) -> String {
     format!(
         "changes AS ( \
-           SELECT e.id, e.created_at, e.pubkey, e.tags, x.a, x.h, x.ts, x.value, x.fields, \
+           SELECT e.id, e.created_at, e.pubkey, e.tags, COALESCE(ff.first_form, x.a) AS a, \
+             x.h, x.ts, x.value, x.fields, \
              floor(extract(epoch FROM e.created_at))::bigint AS secs \
            FROM events e \
            CROSS JOIN LATERAL ( \
@@ -213,8 +228,10 @@ pub(crate) fn changes_cte(filter: &str) -> String {
                  AND t->>0 IN ('field', 'set') AND COALESCE(t->>1, '') <> '') AS fields \
              FROM jsonb_array_elements(e.tags) WITH ORDINALITY x(t, n) \
            ) x \
+           {kept_under} \
            WHERE {filter} \
-         )"
+         )",
+        kept_under = crate::store::forms::kept_under_join("e", "x.a"),
     )
 }
 
@@ -284,6 +301,85 @@ fn refusal(change: &Change, root: Option<&Root>, stored: &[Change]) -> Option<St
     })
 }
 
+/// Whether a live first record is stored at `file`'s address.
+async fn form_stored(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    file: &FileAddress,
+) -> Result<bool> {
+    Ok(load_root(conn, community, file).await?.is_some())
+}
+
+/// Why a change setting `form` is refused, beyond its `prev` (§6.15): its
+/// value is not the address of a first record of the same file on this relay,
+/// or the file is deleted.
+async fn form_change_refusal(
+    tx: &mut AdmittedTx,
+    event: &Event,
+    change: &Change,
+    heads: &HashMap<String, fields::Head>,
+) -> Result<Option<String>> {
+    if !change
+        .fields
+        .iter()
+        .any(|f| f.name == buzz_core::forms::FORM_FIELD)
+    {
+        return Ok(None);
+    }
+    let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    // Its address as the relay writes one (a lowercase key), so lists and the
+    // stale-tab check, which compare addresses as text, find the form.
+    let target = fields::value_of(&tags, buzz_core::forms::FORM_FIELD)
+        .and_then(fields::parse_file_address)
+        .filter(|target| {
+            target.d == change.file.d
+                && target.pubkey.len() == 64
+                && target
+                    .pubkey
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
+    let community = tx.community();
+    let stored = match &target {
+        Some(target) => form_stored(tx.conn(), community, target).await?,
+        None => false,
+    };
+    if !stored {
+        return Ok(Some(
+            "invalid: a file's form is the address of one of its first records on this relay"
+                .to_owned(),
+        ));
+    }
+    if let Some(id) = heads
+        .get(fields::DELETED_FIELD)
+        .and_then(|head| hex::decode(&head.id).ok())
+    {
+        let deleted: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT tags FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(id)
+                .fetch_optional(tx.conn())
+                .await?;
+        if deleted.is_some_and(|tags| {
+            fields::value_of(&tags_of(tags), fields::DELETED_FIELD) == Some("true")
+        }) {
+            return Ok(Some(
+                "invalid: the file is deleted; it converts no more".to_owned(),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a stored change makes the file's search words change: a convert,
+/// or a field its current type is found by.
+fn converts_to_or_words(change: &Change, current: &FileAddress) -> bool {
+    change.fields.iter().any(|f| {
+        f.name == buzz_core::forms::FORM_FIELD
+            || buzz_core::file_search::changes_words(current.kind, &f.name)
+    })
+}
+
 /// Store a change to a file after checking it under the file's lock: every
 /// `prev` it carries must be its field's current change, and the order's rules
 /// apply to every file (§6.13). Refusals write nothing; a change setting
@@ -329,18 +425,47 @@ pub(crate) async fn insert_change_checked(
         return Ok(unchanged(ChangeWriteStatus::Duplicate));
     }
 
-    let root = load_root(tx.conn(), community, &change.file).await?;
+    // A converted file's lines are kept by its id across its forms, under its
+    // first form, whose first record starts each of them (§6.15).
+    let forms = crate::store::forms::forms_of(tx.conn(), community, &change.file.d).await?;
+    let kept_under = forms.as_ref().map_or(&change.file, |f| &f.first);
+    let root = match &forms {
+        // A change under a form that is not on this relay is refused as one
+        // naming an absent file.
+        Some(_) if !form_stored(tx.conn(), community, &change.file).await? => None,
+        _ => load_root(tx.conn(), community, kept_under).await?,
+    };
     // Only a change that folds is checked against the file's changes, so one
     // from another Folder costs the same as one naming an absent file.
     let changes = match &root {
         Some(root) if fields::folds_into(change, root) => {
-            load_changes(tx.conn(), community, &[change.file.to_tag_value()], kept).await?
+            load_changes(tx.conn(), community, &[kept_under.to_tag_value()], kept).await?
         }
         _ => Vec::new(),
     };
-    if let Some(reason) = refusal(change, root.as_ref(), &changes) {
+    let under_kept = Change {
+        file: kept_under.clone(),
+        ..change.clone()
+    };
+    if let Some(reason) = refusal(&under_kept, root.as_ref(), &changes) {
         tx.rollback().await?;
         return Ok(unchanged(ChangeWriteStatus::Refused(reason)));
+    }
+    let folds = root
+        .as_ref()
+        .is_some_and(|root| fields::folds_into(change, root));
+    if let (true, Some(root)) = (folds, root.as_ref()) {
+        let heads = fields::fold_heads(root, changes.iter().filter(|c| c.file == *kept_under));
+        let form_head = fields::head_of(&heads, root, buzz_core::forms::FORM_FIELD).id;
+        let current = forms.as_ref().map_or(&change.file, |f| &f.current);
+        let refused = match buzz_core::forms::stale_form_conflict(change, current, &form_head) {
+            Some(conflict) => Some(conflict),
+            None => form_change_refusal(&mut tx, event, change, &heads).await?,
+        };
+        if let Some(reason) = refused {
+            tx.rollback().await?;
+            return Ok(unchanged(ChangeWriteStatus::Refused(reason)));
+        }
     }
     // A named file's type is its first record's `k` (§6.1): a change that
     // says another is refused (§6.2). Only for a change that folds, so one
@@ -372,14 +497,19 @@ pub(crate) async fn insert_change_checked(
     }
     crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
     crate::store::field_heads::add_change(&mut tx, event.id.as_bytes().as_slice()).await?;
+    let event_tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    let converts_to = fields::value_of(&event_tags, buzz_core::forms::FORM_FIELD)
+        .and_then(fields::parse_file_address);
+    if let Some(target) = &converts_to {
+        crate::store::forms::set_current(&mut tx, &change.file.d, &target.to_tag_value()).await?;
+    }
     // Search reads the new words in this write, so they are findable once
-    // its `OK` is sent (§6.13).
-    if change
-        .fields
-        .iter()
-        .any(|f| buzz_core::file_search::changes_words(change.file.kind, &f.name))
-    {
-        crate::store::file_search::reindex_file(&mut tx, &change.file).await?;
+    // its `OK` is sent (§6.13); a convert indexes the file as its new type.
+    let current = converts_to
+        .or_else(|| forms.map(|f| f.current))
+        .unwrap_or_else(|| change.file.clone());
+    if converts_to_or_words(change, &current) {
+        crate::store::file_search::reindex_file(&mut tx, &current).await?;
     }
     tx.commit().await?;
     Ok((stored, ChangeWriteStatus::Inserted))
@@ -454,6 +584,10 @@ impl Db {
         .await?;
         let addresses: Vec<String> = roots.iter().map(|r| r.file.to_tag_value()).collect();
         let changes = load_changes(&mut conn, community, &addresses, kept).await?;
+        // A converted file's changes are kept under its first form, whichever
+        // form is listed (§6.15).
+        let ids: Vec<String> = roots.iter().map(|r| r.file.d.clone()).collect();
+        let forms = crate::store::forms::load_forms(&mut conn, community, &ids).await?;
         let mut by_file: HashMap<&FileAddress, Vec<&Change>> = HashMap::new();
         for change in &changes {
             by_file.entry(&change.file).or_default().push(change);
@@ -461,7 +595,8 @@ impl Db {
         Ok(roots
             .iter()
             .map(|listed| {
-                let changes = by_file.get(&listed.file).map(Vec::as_slice).unwrap_or(&[]);
+                let kept_under = forms.get(&listed.file.d).map_or(&listed.file, |f| &f.first);
+                let changes = by_file.get(kept_under).map(Vec::as_slice).unwrap_or(&[]);
                 let heads = fields::fold_heads(&listed.root, changes.iter().copied());
                 let ids = fields::listed_change_ids(&heads, changes.iter().copied());
                 let deleted = heads.get(fields::DELETED_FIELD).map(|head| head.id.clone());
@@ -521,10 +656,12 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
-        let rows: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(
+        // A converted file is held at its current form's address (§6.15).
+        let rows: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT DISTINCT kind, pubkey, d_tag FROM events \
-             WHERE community_id = $1 AND kind = ANY($2) AND d_tag = ANY($3)",
-        )
+             WHERE community_id = $1 AND kind = ANY($2) AND d_tag = ANY($3) AND {}",
+            crate::store::forms::current_form_only("events.")
+        )))
         .bind(community.as_uuid())
         .bind(&kinds)
         .bind(ids)

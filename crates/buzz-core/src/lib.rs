@@ -89,6 +89,7 @@ pub mod artifact;
 
 /// Estiva: a file's fields, each kept in order (SPEC §6.2, §6.13).
 pub mod fields;
+pub mod forms;
 
 /// Estiva: the words search reads of a file's current fields (SPEC §6.13, §13.3).
 pub mod file_search;

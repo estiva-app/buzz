@@ -1,6 +1,6 @@
 # Estiva fork migrations
 
-`estiva-app/buzz` (`nfb-demo-kinds`) carries seven migrations of its own on top
+`estiva-app/buzz` (`nfb-demo-kinds`) carries eight migrations of its own on top
 of upstream `block/buzz`:
 
 | Version | File | What it does |
@@ -12,6 +12,7 @@ of upstream `block/buzz`:
 | 1005 | `1005_file_search.sql` | `file_search`: the words of each project's current fields, for search (SPEC §6.13) |
 | 1006 | `1006_relay_member_service.sql` | `relay_members.service`: a key let in only to do a job, on no team (SPEC §3.4) |
 | 1007 | `1007_file_field_heads.sql` | `file_field_heads`: each file field's current change, so a list costs one row per field (SPEC §6.13) |
+| 1008 | `1008_file_forms.sql` | `file_forms`: a converted file's first and current form (SPEC §6.15) |
 
 ## Why 1001 and 1002
 

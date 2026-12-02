@@ -1166,6 +1166,10 @@ pub(crate) fn filter_to_query_params(
         e_tags,
         d_tag_values,
         tag_values,
+        // A list by kind, `#k` or `#h` shows a converted file under its
+        // current form only; a read by `#d` or `ids` returns every form
+        // (§6.15).
+        current_forms_only: filter.ids.is_none() && !filter.generic_tags.contains_key(&d_tag_key),
         ..EventQuery::for_community(community)
     }
 }

@@ -27,6 +27,10 @@ pub enum ParameterizedReplaceStatus {
     /// Estiva: a new first record's `d` is already held by a channel, an
     /// artifact, or another kind's or author's first record.
     IdHeld,
+    /// Estiva: a first record on an id a file holds that is no new form of
+    /// that file (§6.15); the refusal is in
+    /// [`ParameterizedReplaceResult::refusal`].
+    FormMismatch,
 }
 
 /// Structural precondition for a parameterized-replaceable write.
@@ -47,6 +51,9 @@ pub struct ParameterizedReplaceResult {
     pub event: StoredEvent,
     /// Whether and why the coordinate accepted the event.
     pub status: ParameterizedReplaceStatus,
+    /// Estiva: with [`ParameterizedReplaceStatus::FormMismatch`], the
+    /// refusal, `invalid: form-mismatch: …` (§6.15).
+    pub refusal: Option<String>,
 }
 
 impl ParameterizedReplaceResult {
@@ -64,6 +71,7 @@ impl ParameterizedReplaceResult {
                 status == ParameterizedReplaceStatus::Inserted,
             ),
             status,
+            refusal: None,
         }
     }
 }
@@ -296,12 +304,29 @@ async fn replace_parameterized_event_in_transaction_impl(
         && crate::store::artifact::OLD_FILE_KINDS.contains(&kind_i32)
         && new_first_record_on_held_id(tx, kind_i32, pubkey_bytes.as_slice(), d_tag).await?
     {
-        return Ok(ParameterizedReplaceResult::new(
-            event,
-            received_at,
-            channel_id,
-            ParameterizedReplaceStatus::IdHeld,
-        ));
+        // A file that converts into another type gets a first record of that
+        // type on its own id: a new form, under the id's lock (§6.15).
+        match crate::store::forms::check_new_form(tx, event, d_tag).await? {
+            crate::store::forms::NewForm::Accepted => {}
+            crate::store::forms::NewForm::Refused(refusal) => {
+                let mut result = ParameterizedReplaceResult::new(
+                    event,
+                    received_at,
+                    channel_id,
+                    ParameterizedReplaceStatus::FormMismatch,
+                );
+                result.refusal = Some(refusal);
+                return Ok(result);
+            }
+            crate::store::forms::NewForm::NotAForm => {
+                return Ok(ParameterizedReplaceResult::new(
+                    event,
+                    received_at,
+                    channel_id,
+                    ParameterizedReplaceStatus::IdHeld,
+                ));
+            }
+        }
     }
 
     // Everything from the supersede through the mention index runs under one

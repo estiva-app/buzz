@@ -100,6 +100,10 @@ async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
         lock_file(tx, &file).await?;
     }
     let community = tx.community();
+    // A converted file's lines are kept under its first form, and its changes
+    // name any of its forms (§6.15).
+    let (kept_under, named) = crate::store::forms::every_form(tx.conn(), community, files).await?;
+    let (files, named) = (kept_under.as_slice(), named.as_slice());
     sqlx::query("DELETE FROM file_field_heads WHERE community_id = $1 AND file = ANY($2)")
         .bind(community.as_uuid())
         .bind(files)
@@ -119,10 +123,11 @@ async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
     .bind(community.as_uuid())
     .bind(KIND_LL_CHANGE as i32)
     .bind(file_address_regex())
-    .bind(crate::event::exact_tag_jsonpath("a", files))
+    .bind(crate::event::exact_tag_jsonpath("a", named))
     .bind(files)
     .execute(tx.conn())
     .await?;
+    crate::store::forms::refresh_current(tx, files).await?;
     Ok(())
 }
 

@@ -89,6 +89,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "event_mentions",
     "events",
     "file_field_heads",
+    "file_forms",
     "file_search",
     "git_repo_names",
     "join_policy_acceptances",
@@ -152,6 +153,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "artifact_heads",
     "artifact_revisions",
     "file_field_heads",
+    "file_forms",
     "file_search",
     "events",
     "parameterized_event_watermarks",
@@ -4508,12 +4510,13 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
             store.validate_catalog().await.expect("deletion catalog");
             let inventory = store.inventory_schema(community).await.expect("inventory");
             assert_eq!(inventory.scoped_tables.len(), EXPECTED_SCOPED_TABLES.len());
-            // Estiva: `file_search` and `file_field_heads` are the tenant
-            // tables created with no fence (docs/database.md's checklist).
+            // Estiva: `file_search`, `file_field_heads` and `file_forms` are
+            // the tenant tables created with no fence (docs/database.md's
+            // checklist).
             assert_eq!(
                 inventory.fenced_tables.len(),
                 if objects_present {
-                    EXPECTED_SCOPED_TABLES.len() - 2
+                    EXPECTED_SCOPED_TABLES.len() - 3
                 } else {
                     0
                 }
@@ -8538,12 +8541,22 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
         .execute(&db.pool)
         .await
         .expect("seed heads row");
+        // So is `file_forms` (§6.15): written only under an `AdmittedTx`.
+        sqlx::query(
+            "INSERT INTO file_forms (community_id, d, first_form, current_form) \
+             VALUES ($1, 'p1', '30852:k:p1', '30851:k:p1')",
+        )
+        .bind(community)
+        .execute(&db.pool)
+        .await
+        .expect("seed forms row");
         let live = store
             .inventory_schema(request.community_id)
             .await
             .expect("inventory");
         assert_eq!(live.row_counts.get("file_search"), Some(&1));
         assert_eq!(live.row_counts.get("file_field_heads"), Some(&1));
+        assert_eq!(live.row_counts.get("file_forms"), Some(&1));
 
         store
             .approve(request.id, "approver", None)
@@ -8600,6 +8613,7 @@ DROP FUNCTION community_write_fence_excluded_table(NAME);
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("file_search"), Some(&1));
         assert_eq!(deleted.get("file_field_heads"), Some(&1));
+        assert_eq!(deleted.get("file_forms"), Some(&1));
         assert_eq!(file_search_rows(&db, community).await, 0);
 
         store

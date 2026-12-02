@@ -17,6 +17,10 @@ use crate::refusal::Code;
 /// The field whose value is the address of the file's current form.
 pub const FORM_FIELD: &str = "form";
 
+/// File kinds every member of the workspace reads, whatever team they are
+/// filed in (§6.13): a convert takes a file into or out of none of them.
+pub const WORKSPACE_WIDE_KINDS: [u32; 1] = [KIND_LL_PROJECT];
+
 /// What a new form is checked against: the file's first form and the forms it
 /// already has.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,8 +67,10 @@ pub fn new_form_refusal(
     held: &Held,
 ) -> Option<String> {
     let refuse = |why: &str| Some(Code::FormMismatch.refuse(why));
-    if kind == KIND_LL_PROJECT || held.kind == KIND_LL_PROJECT {
-        return refuse("a project takes no other form, and no file becomes a project, since a convert never changes who reads a file");
+    // A convert never changes who reads a file: a kind the whole workspace
+    // reads is on neither side of one, however the file is filed.
+    if WORKSPACE_WIDE_KINDS.contains(&kind) || WORKSPACE_WIDE_KINDS.contains(&held.kind) {
+        return refuse("a convert never changes who reads a file: a kind the whole workspace reads (a project) takes no other form, and no file becomes one");
     }
     if held.deleted {
         return refuse("the file is deleted; it takes no new form");

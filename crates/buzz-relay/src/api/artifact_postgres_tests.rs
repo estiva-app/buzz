@@ -663,7 +663,7 @@ async fn a_file_change_goes_through_ingest_in_order() {
                 vec![vec!["d".into(), d.clone()], vec!["h".into(), home.clone()]],
                 now,
             ),
-            "form-mismatch: a project takes no other form",
+            "form-mismatch: a convert never changes who reads a file",
         ),
     ] {
         let (status, body) = f.try_publish(&held).await;
@@ -2747,6 +2747,18 @@ async fn a_to_do_converts_into_an_issue_and_back() {
         "search finds the issue: {found}"
     );
 
+    // A form named with its key in capitals is no address the relay writes:
+    // accepted, it would hide the file from every list.
+    let upper = format!("30852:{}:{d}", owner.to_uppercase());
+    let shouting = change(
+        &issue_a,
+        "osnova.issue",
+        &[("form", &upper, &convert)],
+        now + 8,
+    );
+    let (_, body) = f.try_publish(&shouting).await;
+    assert!(refused(&body, "one of its first records"), "{body}");
+
     // Turned back, then converted again: the assignee set as an issue stays.
     let back = change(
         &issue_a,
@@ -2810,4 +2822,21 @@ async fn a_to_do_converts_into_an_issue_and_back() {
         .request("/query", json!([{"kinds": [1111], "#O": [d.clone()]}]))
         .await;
     assert_eq!(ids_of(&comments), vec![comment.id.to_hex()]);
+
+    // A deleted file converts no more.
+    let deleted = change(
+        &issue_a,
+        "osnova.issue",
+        &[("deleted", "true", &todo)],
+        now + 12,
+    );
+    f.publish(&deleted).await;
+    let revived = change(
+        &issue_a,
+        "osnova.issue",
+        &[("form", &todo_a, &again)],
+        now + 13,
+    );
+    let (_, body) = f.try_publish(&revived).await;
+    assert!(refused(&body, "the file is deleted"), "{body}");
 }

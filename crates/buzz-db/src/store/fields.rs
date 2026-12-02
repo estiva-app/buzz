@@ -327,9 +327,18 @@ async fn form_change_refusal(
         return Ok(None);
     }
     let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    // Its address as the relay writes one (a lowercase key), so lists and the
+    // stale-tab check, which compare addresses as text, find the form.
     let target = fields::value_of(&tags, buzz_core::forms::FORM_FIELD)
         .and_then(fields::parse_file_address)
-        .filter(|target| target.d == change.file.d);
+        .filter(|target| {
+            target.d == change.file.d
+                && target.pubkey.len() == 64
+                && target
+                    .pubkey
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        });
     let community = tx.community();
     let stored = match &target {
         Some(target) => form_stored(tx.conn(), community, target).await?,

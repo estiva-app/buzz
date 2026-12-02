@@ -216,6 +216,15 @@ pub(crate) async fn check_new_form(tx: &mut AdmittedTx, event: &Event, d: &str) 
     let Some(first_address) = parse_file_address(&first.address) else {
         return Ok(NewForm::NotAForm);
     };
+    // A file filed by an old `buzz-channel` tag alone has no `h` for ingest to
+    // check the signer's membership of: it takes no new form.
+    if !first
+        .tags
+        .iter()
+        .any(|t| t.first().is_some_and(|n| n == "h"))
+    {
+        return Ok(NewForm::NotAForm);
+    }
 
     let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
     let kind = u32::from(event.kind.as_u16());
@@ -319,11 +328,15 @@ pub(crate) async fn set_current(tx: &mut AdmittedTx, d: &str, current: &str) -> 
 pub(crate) async fn refresh_current(tx: &mut AdmittedTx, kept_under: &[String]) -> Result<()> {
     sqlx::query(
         "UPDATE file_forms ff SET current_form = COALESCE(( \
-           SELECT t->>2 FROM file_field_heads h \
+           SELECT COALESCE( \
+             (SELECT t->>2 FROM jsonb_array_elements(e.tags) t \
+              WHERE t->>0 = 'set' AND t->>1 = 'form' LIMIT 1), \
+             (SELECT v->>1 FROM jsonb_array_elements(e.tags) v \
+              WHERE v->>0 = 'value' AND e.tags @> '[[\"field\", \"form\"]]' LIMIT 1)) \
+           FROM file_field_heads h \
            JOIN events e ON e.community_id = h.community_id AND e.id = h.change_id \
-           CROSS JOIN LATERAL jsonb_array_elements(e.tags) t \
            WHERE h.community_id = ff.community_id AND h.file = ff.first_form \
-             AND h.field = 'form' AND t->>0 = 'set' AND t->>1 = 'form' \
+             AND h.field = 'form' \
            ORDER BY h.order_ms DESC, h.change_id DESC LIMIT 1), ff.first_form) \
          WHERE ff.community_id = $1 AND ff.first_form = ANY($2)",
     )
@@ -335,20 +348,40 @@ pub(crate) async fn refresh_current(tx: &mut AdmittedTx, kept_under: &[String]) 
 }
 
 impl crate::Db {
-    /// The ids of every file in `community` that has more than one form: what
-    /// the times read reads again by `#d` to answer each form (§6.15).
-    pub async fn converted_ids(&self, community: CommunityId) -> Result<Vec<String>> {
+    /// The ids of converted files with a form that is not current among the
+    /// first records of `kinds` carrying, for each `(name, values)` in `tags`,
+    /// one of `values`; newest first, at most `limit`. They are what the times
+    /// read answers beyond a list by the same filter (§6.15).
+    pub async fn earlier_forms(
+        &self,
+        community: CommunityId,
+        kinds: &[i32],
+        tags: &[(String, Vec<String>)],
+        limit: i64,
+    ) -> Result<Vec<String>> {
+        let mut sql = String::from(
+            "SELECT e.d_tag FROM file_forms ff \
+             JOIN events e ON e.community_id = ff.community_id AND e.d_tag = ff.d \
+             WHERE ff.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
+             AND ff.current_form <> (e.kind::text || ':' || encode(e.pubkey, 'hex') || ':' || e.d_tag)",
+        );
+        for n in 0..tags.len() {
+            sql.push_str(&format!(" AND e.tags @? ${}::jsonpath", n + 4));
+        }
+        sql.push_str(" ORDER BY e.created_at DESC, e.d_tag LIMIT $3");
         let mut conn = crate::observability::acquire_writer(
             &self.pool,
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        Ok(
-            sqlx::query_scalar("SELECT d FROM file_forms WHERE community_id = $1 ORDER BY d")
-                .bind(community.as_uuid())
-                .fetch_all(&mut *conn)
-                .await?,
-        )
+        let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(community.as_uuid())
+            .bind(kinds)
+            .bind(limit);
+        for (name, values) in tags {
+            query = query.bind(crate::event::exact_tag_jsonpath(name, values));
+        }
+        Ok(query.fetch_all(&mut *conn).await?)
     }
 }
 

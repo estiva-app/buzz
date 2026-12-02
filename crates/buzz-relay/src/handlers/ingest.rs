@@ -4034,6 +4034,12 @@ async fn ingest_event_inner(
                 buzz_db::channel::CHANNEL_ID_HELD_BY_FILE
             )));
         }
+        // A first record on a file's id that is no new form of it (§6.15).
+        if result.status == buzz_db::replaceable::ParameterizedReplaceStatus::FormMismatch {
+            return Err(IngestError::Rejected(result.refusal.unwrap_or_else(|| {
+                buzz_core::refusal::Code::FormMismatch.refuse("this is no new form of the file")
+            })));
+        }
         let inserted = result.status == buzz_db::replaceable::ParameterizedReplaceStatus::Inserted;
         (result.event, inserted)
     } else if let Some(change) = file_change.as_ref() {

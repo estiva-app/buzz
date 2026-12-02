@@ -90,6 +90,7 @@ pub mod file_search;
 
 /// Estiva: each file field's current change, kept as it is written.
 pub mod field_heads;
+pub mod forms;
 
 /// Estiva: the workspace's Company Folder.
 pub mod company_folder;

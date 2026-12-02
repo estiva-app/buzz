@@ -127,6 +127,42 @@ pub(crate) fn catch_up_refusal(filter: &Value) -> Option<String> {
 /// Changes a list's catch-up reads by id at a time, as the list read does.
 pub(crate) const CATCH_UP_IDS_PER_READ: usize = IDS_PER_READ;
 
+/// The first records the times read answers beyond a list's: every form of a
+/// converted file that is not its current one, which a read by kind leaves
+/// out, so a reader can tell the file has become something else and a `ref`
+/// it held stays taken (§6.15). Read again by `#d`, which returns every form,
+/// for the converted files only; a filter that names `#d` already has them.
+async fn other_forms(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    pubkey: nostr::PublicKey,
+    raw_filters: &[Value],
+    listed: &[Value],
+) -> Result<Vec<Value>, QueryError> {
+    let converted = state
+        .db
+        .converted_ids(tenant.community())
+        .await
+        .map_err(|e| internal_error(&format!("fields: converted files: {e}")))?;
+    let filters: Vec<Value> = root_filters(raw_filters)
+        .into_iter()
+        .filter(|f| f.get("#d").is_none())
+        .filter_map(|mut f| {
+            f.as_object_mut()?.insert("#d".into(), json!(converted));
+            Some(f)
+        })
+        .collect();
+    if converted.is_empty() || filters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let have: HashSet<&str> = listed.iter().filter_map(|e| str_of(e, "id")).collect();
+    let more = read(state, tenant, pubkey, filters).await?;
+    Ok(more
+        .into_iter()
+        .filter(|e| str_of(e, "id").is_some_and(|id| !have.contains(id)))
+        .collect())
+}
+
 /// Run filters through `/query`'s own read path.
 fn read<'a>(
     state: &'a Arc<AppState>,
@@ -216,7 +252,10 @@ async fn answer(
     if let Some(search) = search_request(raw_filters)? {
         return search_answer(state, tenant, pubkey, search).await;
     }
-    let roots = read(state, tenant, pubkey, root_filters(raw_filters)).await?;
+    let mut roots = read(state, tenant, pubkey, root_filters(raw_filters)).await?;
+    if mode == Mode::Times {
+        roots.extend(other_forms(state, tenant, pubkey, raw_filters, &roots).await?);
+    }
     let listed: Vec<(Value, ListedRoot)> = roots
         .into_iter()
         .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))

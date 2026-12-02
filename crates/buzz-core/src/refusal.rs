@@ -52,6 +52,11 @@ pub enum Code {
     /// uuid, or a change or move that names a file by such an id (§6.1, §9.2
     /// R10).
     BadFileId,
+    /// A first record on an id a file holds that is no new form of it: another
+    /// team, other tags than `d`, `h`, `k` and `writers`, a time not after the
+    /// file's first form, a type the file already has, or a file that takes no
+    /// other form (§6.15).
+    FormMismatch,
 }
 
 impl Code {
@@ -74,6 +79,7 @@ impl Code {
             Self::DeleteByField => "delete-by-field",
             Self::TypeMismatch => "type-mismatch",
             Self::BadFileId => "bad-file-id",
+            Self::FormMismatch => "form-mismatch",
         }
     }
 
@@ -111,6 +117,7 @@ impl Code {
             Self::DeleteByField,
             Self::TypeMismatch,
             Self::BadFileId,
+            Self::FormMismatch,
         ]
         .into_iter()
         .find(|code| {

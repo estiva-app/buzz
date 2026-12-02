@@ -144,6 +144,10 @@ pub struct EventQuery {
     /// post-filter would leave a gap in the page that tells the reader when the
     /// hidden event was written. `None` (internal callers) excludes nothing.
     pub read_state_viewer: Option<Vec<u8>>,
+    /// Estiva: leave out a first record of a converted file that is not its
+    /// file's current form, as a read by kind, `#k` or `#h` does (§6.15). A
+    /// read by `#d` or `ids` leaves it unset and returns every form.
+    pub current_forms_only: bool,
 }
 
 /// Append the read-state exclusion for `viewer`, if the query names one.
@@ -198,6 +202,7 @@ impl EventQuery {
             shared_gated_reader: None,
             notice_channel_types: None,
             read_state_viewer: None,
+            current_forms_only: false,
         }
     }
 }
@@ -839,6 +844,17 @@ fn build_query_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     }
 
     push_read_state_exclusion(&mut qb, col_prefix, q.read_state_viewer.as_ref());
+    if q.current_forms_only {
+        let table = if q.p_tag_hex.is_some() {
+            "e."
+        } else {
+            "events."
+        };
+        qb.push(format!(
+            " AND {}",
+            crate::store::forms::current_form_only(table)
+        ));
+    }
 
     // Composite ordering for deterministic pagination across ALL callers of
     // query_events (WebSocket REQ, REST endpoints, canvas, notes, etc.).
@@ -1319,6 +1335,17 @@ fn count_events_sql(q: &EventQuery) -> QueryBuilder<sqlx::Postgres> {
     }
 
     push_read_state_exclusion(&mut qb, col_prefix, q.read_state_viewer.as_ref());
+    if q.current_forms_only {
+        let table = if q.p_tag_hex.is_some() {
+            "e."
+        } else {
+            "events."
+        };
+        qb.push(format!(
+            " AND {}",
+            crate::store::forms::current_form_only(table)
+        ));
+    }
 
     qb
 }

@@ -89,6 +89,11 @@ pub struct BackfillCount {
     pub missing: i64,
 }
 
+/// `file`'s author as bytes, when its address names a key.
+fn pubkey_of(file: &FileAddress) -> Option<Vec<u8>> {
+    hex::decode(&file.pubkey).ok().filter(|key| key.len() == 32)
+}
+
 fn first<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
     tags.iter()
         .find(|t| t.first().is_some_and(|n| n == name))
@@ -98,25 +103,44 @@ fn first<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
 
 /// Rewrite `file`'s row from what `tx` sees stored, under the file's lock.
 /// A file of a kind that is not indexed is left alone; one with no live first
-/// record loses its row.
+/// record loses its row. A converted file is found as its current form only,
+/// whichever form `file` names (§6.15).
 pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
+    lock_file(tx, file).await?;
+    let community = tx.community();
+    let forms = crate::store::forms::forms_of(tx.conn(), community, &file.d).await?;
+    let file = forms.as_ref().map_or(file, |forms| &forms.current);
+    let Some(pubkey) = pubkey_of(file) else {
+        return Ok(());
+    };
+    if forms.is_some() {
+        sqlx::query(
+            "DELETE FROM file_search WHERE community_id = $1 AND file_d = $4 \
+             AND NOT (file_kind = $2 AND file_pubkey = $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(file.kind as i32)
+        .bind(&pubkey)
+        .bind(&file.d)
+        .execute(tx.conn())
+        .await?;
+    }
     if !words::is_indexed_kind(file.kind) {
         return Ok(());
     }
-    let pubkey = match hex::decode(&file.pubkey) {
-        Ok(pubkey) if pubkey.len() == 32 => pubkey,
-        _ => return Ok(()),
+    // Its fields set at its birth are on its first form's first record.
+    let born = forms.as_ref().map_or(file, |forms| &forms.first);
+    let Some(born_pubkey) = pubkey_of(born) else {
+        return Ok(());
     };
-    lock_file(tx, file).await?;
-    let community = tx.community();
     let root: Option<(Vec<u8>, DateTime<Utc>, serde_json::Value, String)> = sqlx::query_as(
         "SELECT id, created_at, tags, content FROM events \
          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
          AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
     )
     .bind(community.as_uuid())
-    .bind(file.kind as i32)
-    .bind(&pubkey)
+    .bind(born.kind as i32)
+    .bind(&born_pubkey)
     .bind(&file.d)
     .fetch_optional(tx.conn())
     .await?;
@@ -142,8 +166,10 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
 
     // Each field's current change, as a reader folds it (§6.2, §6.3): only
     // changes filed in the file's home count, and a removed one drops out.
+    // A converted file has the fields it has as a whole, whichever form set
+    // them (§6.15).
     let changes = load_changes(tx.conn(), community, &[file.to_tag_value()], false).await?;
-    let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file == *file));
+    let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file.d == file.d));
     let [title, summary, key, text_field] = words::word_fields(file.kind);
     let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind)
         .iter()
@@ -181,7 +207,9 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
                     "title" => first(&root_tags, "name").or_else(|| first(&root_tags, "title")),
                     TEXT_FIELD => first(&root_tags, TEXT_FIELD).or(Some(root_content.as_str())),
                     other => first(&root_tags, other),
-                }?;
+                }
+                // A named first record sets its fields (§6.1).
+                .or_else(|| fields::value_of(&root_tags, field))?;
                 Some((value, first(&root_tags, "content-format")))
             }
         }

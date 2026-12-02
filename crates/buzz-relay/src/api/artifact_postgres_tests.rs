@@ -648,20 +648,28 @@ async fn a_file_change_goes_through_ingest_in_order() {
     }
     assert_eq!(seen[0], seen[1], "right and stale prev answer alike");
 
-    for held in [
-        sign(&f.peer, 30850, vec![vec!["d".into(), d.clone()]], now),
-        sign(
-            &f.owner,
-            30851,
-            vec![vec!["d".into(), d.clone()], vec!["h".into(), home.clone()]],
-            now,
+    // A non-member learns only that the id is held; a member, that a
+    // project takes no other form (§6.15).
+    let held_by_file = format!("invalid: {}", buzz_db::channel::CHANNEL_ID_HELD_BY_FILE);
+    for (held, expected) in [
+        (
+            sign(&f.peer, 30850, vec![vec!["d".into(), d.clone()]], now),
+            held_by_file.as_str(),
+        ),
+        (
+            sign(
+                &f.owner,
+                30851,
+                vec![vec!["d".into(), d.clone()], vec!["h".into(), home.clone()]],
+                now,
+            ),
+            "form-mismatch: a project takes no other form",
         ),
     ] {
         let (status, body) = f.try_publish(&held).await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
         assert_ne!(body["accepted"], true, "{body}");
-        let expected = format!("invalid: {}", buzz_db::channel::CHANNEL_ID_HELD_BY_FILE);
-        assert!(body.to_string().contains(&expected), "{body}");
+        assert!(body.to_string().contains(expected), "{body}");
     }
 }
 
@@ -1553,9 +1561,16 @@ async fn a_named_first_record_lands_and_is_kept_in_order() {
         assert!(body.to_string().contains("not kind 5"), "{body}");
     }
 
-    let issue = sign(30851, vec![t(&["d", &d]), t(&["h", &h])], "", now);
+    // Another type on its id is a form (§6.15) only in a form's shape.
+    let issue = sign(
+        30851,
+        vec![t(&["d", &d]), t(&["h", &h]), t(&["title", "I"])],
+        "",
+        now,
+    );
     let (_, body) = f.try_publish(&issue).await;
     assert_ne!(body["accepted"], true, "one id, one file: {body}");
+    assert!(body.to_string().contains("form-mismatch"), "{body}");
 }
 
 /// ISS-2, SPEC §6.13: with no switch (from the close), a new issue or project
@@ -2518,4 +2533,281 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
         .request("/query", search(json!([30840]), "potoroov"))
         .await;
     assert!(status.is_success() && found(&body).is_empty(), "{body}");
+}
+
+/// ATO-2, SPEC §6.15: a To-do converts into an issue in place and back. The
+/// issue form's empty first record lands on the To-do's id; one change sets
+/// `form`, its first `prev` the To-do's first record; the issue's next change
+/// follows the convert (one line per file); a change on the To-do's address
+/// after the convert is refused `form follows`, while a comment there lands;
+/// a form in another team, with a title, of a type the file has, or from a
+/// non-member is refused; a turn-back and a second convert keep what was set
+/// in between. Lists by kind show the current form only, reads by `#d` every
+/// form, the times read every form, and search finds it as its current type.
+/// Mutations: drop `check_new_form`'s Accepted → RED (the form is refused
+/// "a file already has this id"); key heads by `a` again (drop the
+/// `kept_under` join) → RED (the issue's change is refused `status follows`);
+/// drop `stale_form_conflict` → RED (the stale tab lands); drop
+/// `current_forms_only` → RED (the highlight list has the issue).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_to_do_converts_into_an_issue_and_back() {
+    let f = Fixture::new().await;
+    f.state.file_search_ready.mark(30851);
+    let now = nostr::Timestamp::now().as_secs() - 100;
+    let h = f.private.to_string();
+    let other = f.home.to_string();
+    let t = tag_of;
+    let owner = f.owner.public_key().to_hex();
+    let d = Uuid::new_v4().to_string();
+    let todo_a = format!("30852:{owner}:{d}");
+    let issue_a = format!("30851:{owner}:{d}");
+    let sign = |kind: u16, tags: Vec<Vec<String>>, at: u64| signed(&f.owner, kind, tags, "", at);
+    let change = |a: &str, k: &str, sets: &[(&str, &str, &Event)], at: u64| {
+        let mut tags = vec![t(&["a", a]), t(&["O", &d]), t(&["K", k]), t(&["h", &h])];
+        for (field, value, prev) in sets {
+            tags.push(t(&["set", field, value, &prev.id.to_hex()]));
+        }
+        sign(1851, tags, at)
+    };
+    let refused =
+        |body: &Value, want: &str| body["accepted"] != true && body.to_string().contains(want);
+
+    let todo = sign(
+        30852,
+        vec![
+            t(&["d", &d]),
+            t(&["k", "osnova.highlight"]),
+            t(&["h", &h]),
+            t(&["set", "title", "Zanzibar empty state"]),
+            t(&["set", "word", "todo"]),
+        ],
+        now,
+    );
+    f.publish(&todo).await;
+    let text = change(
+        &todo_a,
+        "osnova.highlight",
+        &[("description", "Draw it.", &todo)],
+        now + 1,
+    );
+    f.publish(&text).await;
+
+    // Not a form: other tags, another team, a project.
+    for (tags, kind, want) in [
+        (
+            vec![t(&["d", &d]), t(&["h", &h]), t(&["title", "x"])],
+            30851,
+            "form-mismatch",
+        ),
+        (
+            vec![t(&["d", &d]), t(&["h", &other])],
+            30851,
+            "form-mismatch",
+        ),
+        (vec![t(&["d", &d]), t(&["h", &h])], 30850, "form-mismatch"),
+    ] {
+        let (_, body) = f.try_publish(&sign(kind, tags, now + 2)).await;
+        assert!(refused(&body, want), "{want}: {body}");
+    }
+    let form = sign(30851, vec![t(&["d", &d]), t(&["h", &h])], now + 3);
+    f.publish(&form).await;
+
+    // The convert: its first `prev`s are the To-do's first record.
+    let convert = change(
+        &todo_a,
+        "osnova.highlight",
+        &[
+            ("form", &issue_a, &todo),
+            ("status", "todo", &todo),
+            ("ref", "ZAN-1", &todo),
+        ],
+        now + 4,
+    );
+    f.publish(&convert).await;
+    let started = change(
+        &issue_a,
+        "osnova.issue",
+        &[("status", "in_progress", &convert)],
+        now + 5,
+    );
+    f.publish(&started).await;
+    let assigned = change(
+        &issue_a,
+        "osnova.issue",
+        &[("assignee", &owner, &todo)],
+        now + 6,
+    );
+    f.publish(&assigned).await;
+
+    let stale = change(
+        &todo_a,
+        "osnova.highlight",
+        &[("title", "old tab", &todo)],
+        now + 7,
+    );
+    let (status, body) = f.try_publish(&stale).await;
+    assert!(
+        refused(
+            &body,
+            &format!("conflict: form follows {}", convert.id.to_hex())
+        ),
+        "{status}: {body}"
+    );
+    let comment = sign(
+        1111,
+        vec![
+            t(&["A", &todo_a]),
+            t(&["K", "30852"]),
+            t(&["P", &owner]),
+            t(&["O", &d]),
+            t(&["a", &todo_a]),
+            t(&["k", "30852"]),
+            t(&["h", &h]),
+        ],
+        now + 7,
+    );
+    f.publish(&comment).await;
+
+    let peer_back = signed(
+        &f.peer,
+        1851,
+        vec![
+            t(&["a", &issue_a]),
+            t(&["O", &d]),
+            t(&["K", "osnova.issue"]),
+            t(&["h", &h]),
+            t(&["set", "form", &todo_a, &convert.id.to_hex()]),
+        ],
+        "",
+        now + 8,
+    );
+    let (_, body) = f.try_publish(&peer_back).await;
+    assert_ne!(body["accepted"], true, "a non-member: {body}");
+    let nowhere = change(
+        &issue_a,
+        "osnova.issue",
+        &[("form", &format!("30842:{owner}:{d}"), &convert)],
+        now + 8,
+    );
+    let (_, body) = f.try_publish(&nowhere).await;
+    assert!(refused(&body, "one of its first records"), "{body}");
+
+    let ids_of = |body: &Value| -> Vec<String> {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let lists = || async {
+        let (_, issues) = f
+            .request("/query", json!([{"kinds": [30851], "#h": [h.clone()]}]))
+            .await;
+        let (_, highlights) = f
+            .request(
+                "/query",
+                json!([{"kinds": [30852], "#k": ["osnova.highlight"], "#h": [h.clone()]}]),
+            )
+            .await;
+        (ids_of(&issues), ids_of(&highlights))
+    };
+    let (issues, highlights) = lists().await;
+    assert_eq!(issues, vec![form.id.to_hex()], "the issue list has it");
+    assert!(
+        highlights.is_empty(),
+        "the highlight list leaves it out: {highlights:?}"
+    );
+    let (_, both) = f
+        .request(
+            "/query",
+            json!([{"kinds": [30851, 30852], "#d": [d.clone()]}]),
+        )
+        .await;
+    assert_eq!(ids_of(&both).len(), 2, "by #d, every form: {both}");
+    let (_, listed) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "#h": [h.clone()]}]),
+        )
+        .await;
+    // A list leaves the text out; the lines set before and after the convert
+    // are one line.
+    for kept in [&convert, &started, &assigned] {
+        assert!(listed.to_string().contains(&kept.id.to_hex()), "{listed}");
+    }
+    let (_, found) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "search": "zanzibar"}]),
+        )
+        .await;
+    assert!(
+        found.to_string().contains(&form.id.to_hex()),
+        "search finds the issue: {found}"
+    );
+
+    // Turned back, then converted again: the assignee set as an issue stays.
+    let back = change(
+        &issue_a,
+        "osnova.issue",
+        &[
+            ("form", &todo_a, &convert),
+            ("status", "proposed", &started),
+        ],
+        now + 9,
+    );
+    f.publish(&back).await;
+    let race = change(
+        &issue_a,
+        "osnova.issue",
+        &[("form", &todo_a, &convert)],
+        now + 10,
+    );
+    let (_, body) = f.try_publish(&race).await;
+    assert!(refused(&body, "conflict: form follows"), "{body}");
+    let (issues, highlights) = lists().await;
+    assert!(
+        issues.is_empty() && highlights == vec![todo.id.to_hex()],
+        "{issues:?} {highlights:?}"
+    );
+    let (_, times) = f
+        .request(
+            "/query",
+            json!([{"fields": "times", "kinds": [30851], "#h": [h.clone()]}]),
+        )
+        .await;
+    assert!(
+        times.to_string().contains(&issue_a),
+        "the times read answers the issue form: {times}"
+    );
+    let (_, found) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "search": "zanzibar"}]),
+        )
+        .await;
+    assert!(!found.to_string().contains(&form.id.to_hex()), "{found}");
+
+    let again = change(
+        &todo_a,
+        "osnova.highlight",
+        &[("form", &issue_a, &back), ("status", "todo", &back)],
+        now + 11,
+    );
+    f.publish(&again).await;
+    let (_, listed) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "#h": [h.clone()]}]),
+        )
+        .await;
+    assert!(
+        listed.to_string().contains(&assigned.id.to_hex()),
+        "{listed}"
+    );
+    let (_, comments) = f
+        .request("/query", json!([{"kinds": [1111], "#O": [d.clone()]}]))
+        .await;
+    assert_eq!(ids_of(&comments), vec![comment.id.to_hex()]);
 }

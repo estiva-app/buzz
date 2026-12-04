@@ -130,6 +130,12 @@ pub const KIND_NAMED_FILE: u32 = 30852;
 /// rewrites anyone else's. Same shape as NIP-34's git statuses (1630–1633) and
 /// Buzz's own kind:9000, which is an event rather than an edit to a channel.
 pub const KIND_LL_CHANGE: u32 = 1851;
+/// Estiva: a suggestion — its signer's statement that a file should change,
+/// and why (SPEC §6.16). Named like a change (`a`, `O`, `K`, `h`) and checked
+/// like one against the file it names, but never folded into the file: a
+/// person's own `1851` accepts it. Regular, so none replaces another.
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-suggestion-is-a-signed-statement-beside-the-item-and-an-accept-is-one-change-that-names-it.md
+pub const KIND_ESTIVA_SUGGESTION: u32 = 1853;
 /// Estiva Folder: command — a client asking the relay to change a Folder.
 ///
 /// User-signed, regular, and it MUST carry an `h` naming the Folder's channel:
@@ -918,6 +924,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_LL_ISSUE,
     KIND_NAMED_FILE,
     KIND_LL_CHANGE,
+    KIND_ESTIVA_SUGGESTION,
     KIND_FOLDER_COMMAND,
     KIND_FOLDER_STATE,
     KIND_FORUM_COMMENT,

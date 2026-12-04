@@ -553,14 +553,13 @@ pub(crate) async fn insert_suggestion_checked(
         _ => load_root(tx.conn(), community, kept_under).await?,
     };
     // A file with no home has no team a suggestion could be filed in.
-    let Some(root) = root.filter(|root| {
-        root.folder.is_some() && fields::folds_into(suggestion, root)
-    }) else {
+    let Some(root) =
+        root.filter(|root| root.folder.is_some() && fields::folds_into(suggestion, root))
+    else {
         tx.rollback().await?;
         return Ok(refused(ABSENT.to_owned()));
     };
-    let changes =
-        load_changes(tx.conn(), community, &[kept_under.to_tag_value()], kept).await?;
+    let changes = load_changes(tx.conn(), community, &[kept_under.to_tag_value()], kept).await?;
     let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file == *kept_under));
     let current = forms.as_ref().map_or(&suggestion.file, |f| &f.current);
     if suggestion.file != *current {
@@ -863,6 +862,36 @@ impl Db {
             }
         }
         Ok(folders)
+    }
+
+    /// The team of each stored suggestion (`kind:1853`) a deletion names by
+    /// `e`. The relay refuses a `kind:5` naming one: a suggestion is kept, and
+    /// its signer takes it back with a signed statement (SPEC §6.16).
+    pub async fn suggestion_teams_named(
+        &self,
+        community: CommunityId,
+        event_ids: &[Vec<u8>],
+    ) -> Result<Vec<Option<String>>> {
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT tags FROM events WHERE community_id = $1 AND id = ANY($2) AND kind = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(event_ids)
+        .bind(buzz_core::kind::KIND_ESTIVA_SUGGESTION as i32)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(tags,)| Root::folder_of(&tags_of(tags)))
+            .collect())
     }
 
     /// How many first records of `kinds` were ever filed in `channel`, the

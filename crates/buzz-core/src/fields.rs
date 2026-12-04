@@ -618,6 +618,13 @@ pub fn delete_by_field_refusal(kind: u32) -> String {
     ))
 }
 
+/// The refusal of a `kind:5` naming a suggestion, and of a suggestion that
+/// carries a NIP-40 `expiration`: either would remove what a person's answer
+/// names (SPEC §6.16).
+pub fn suggestion_kept_refusal() -> String {
+    invalid("a suggestion is kept for good: its signer takes it back with a signed statement, not kind 5 or an expiration")
+}
+
 /// The refusal of a file's first record or change that carries a NIP-40
 /// `expiration` tag (§9.2 R7): it would remove the file, or a field's line,
 /// for good.
@@ -1512,16 +1519,30 @@ mod tests {
         ] {
             let without: Vec<&[&str]> = whole.iter().copied().filter(|t| t[0] != drop).collect();
             let err = parse_suggestion(&id(1), 100, &tags(&without)).unwrap_err();
-            assert!(err.starts_with("invalid: ") && err.contains(needle), "{drop}: {err}");
+            assert!(
+                err.starts_with("invalid: ") && err.contains(needle),
+                "{drop}: {err}"
+            );
         }
         let other: Vec<&[&str]> = whole
             .iter()
-            .map(|t| if t[0] == "O" { &["O", "another"][..] } else { *t })
+            .map(|t| {
+                if t[0] == "O" {
+                    &["O", "another"][..]
+                } else {
+                    *t
+                }
+            })
             .collect();
         let err = parse_suggestion(&id(1), 100, &tags(&other)).unwrap_err();
         assert!(err.contains("different files"), "{err}");
         // A kind that is no file's is not something to suggest about.
-        let team = tags(&[&["a", "39000:pk:x"], &["O", "x"], &["K", "t"], &["h", "team"]]);
+        let team = tags(&[
+            &["a", "39000:pk:x"],
+            &["O", "x"],
+            &["K", "t"],
+            &["h", "team"],
+        ]);
         assert!(parse_suggestion(&id(1), 100, &team).is_err());
     }
 }

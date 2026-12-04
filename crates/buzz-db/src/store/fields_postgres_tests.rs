@@ -813,23 +813,59 @@ async fn a_suggestion_is_checked_against_its_file_and_changes_nothing() {
     assert!(f.stored(&stored).await);
     assert_eq!(f.newest(&root, &d).await, before);
     // A change still follows the first record, not the suggestion.
-    let title = Fixture::change(&f.qa1, &root, &d, T0 + 2, FOLDER, &[("title", "A", Some(&root))]);
+    let title = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 2,
+        FOLDER,
+        &[("title", "A", Some(&root))],
+    );
     assert_eq!(f.write(&title).await, ChangeWriteStatus::Inserted);
+
+    // A deletion naming it is refused by what this finds: the suggestion's
+    // team, and nothing for a change, which the file's own fence covers.
+    let named = |e: &Event| vec![e.id.to_bytes().to_vec()];
+    assert_eq!(
+        f.db.suggestion_teams_named(f.community, &named(&stored))
+            .await
+            .unwrap(),
+        vec![Some(FOLDER.to_owned())]
+    );
+    assert!(f
+        .db
+        .suggestion_teams_named(f.community, &named(&title))
+        .await
+        .unwrap()
+        .is_empty());
 
     // Filed in another team, it is answered as one about an absent file.
     let elsewhere = suggestion(&f.qa2, &root, &d, T0 + 3, &Uuid::new_v4().to_string());
     let status = suggest(&f, &elsewhere).await;
-    assert!(invalid(&status, "first record is not on this relay"), "{status:?}");
+    assert!(
+        invalid(&status, "first record is not on this relay"),
+        "{status:?}"
+    );
     assert!(!f.stored(&elsewhere).await);
 
     // About a file that is not stored: the same words.
     let absent_d = Uuid::new_v4().to_string();
     let absent = suggestion(&f.qa2, &root, &absent_d, T0 + 3, FOLDER);
     let status = suggest(&f, &absent).await;
-    assert!(invalid(&status, "first record is not on this relay"), "{status:?}");
+    assert!(
+        invalid(&status, "first record is not on this relay"),
+        "{status:?}"
+    );
 
     // About a deleted file: refused, and it says why.
-    let deleted = Fixture::change(&f.qa1, &root, &d, T0 + 4, FOLDER, &[("deleted", "true", Some(&root))]);
+    let deleted = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 4,
+        FOLDER,
+        &[("deleted", "true", Some(&root))],
+    );
     assert_eq!(f.write(&deleted).await, ChangeWriteStatus::Inserted);
     let late = suggestion(&f.qa2, &root, &d, T0 + 5, FOLDER);
     let status = suggest(&f, &late).await;

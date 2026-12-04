@@ -3912,6 +3912,16 @@ async fn ingest_event_inner(
     let suggestion = if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION {
         let tags = tag_lists(&event);
         buzz_core::fields::check_said_type(&tags).map_err(IngestError::Rejected)?;
+        // Kept for good, as a change is: an expiring one would vanish from
+        // under the answer that names it.
+        if tags
+            .iter()
+            .any(|t| t.first().is_some_and(|n| n == "expiration"))
+        {
+            return Err(IngestError::Rejected(
+                buzz_core::fields::suggestion_kept_refusal(),
+            ));
+        }
         Some(
             buzz_core::fields::parse_suggestion(
                 &event.id.to_hex(),
@@ -4474,8 +4484,23 @@ async fn kind5_fence_refusal(
         .ordered_file_folders_named(community, &ids, &[])
         .await
         .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
-    let Some((kind, folder)) = folders.into_iter().next() else {
-        return Ok(None);
+    // A suggestion is kept as a change is: its signer takes it back with a
+    // signed statement, so what a person answered still names something
+    // (SPEC §6.16; Miky, 2026-12-04).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-suggestion-is-a-signed-statement-beside-the-item-and-an-accept-is-one-change-that-names-it.md
+    let (refusal, folder) = match folders.into_iter().next() {
+        Some((kind, folder)) => (buzz_core::fields::delete_by_field_refusal(kind), folder),
+        None => {
+            let teams = state
+                .db
+                .suggestion_teams_named(community, &ids)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+            let Some(team) = teams.into_iter().next() else {
+                return Ok(None);
+            };
+            (buzz_core::fields::suggestion_kept_refusal(), team)
+        }
     };
     // A file with no team hides nothing; one whose team is not a UUID is
     // readable by nobody.
@@ -4489,7 +4514,7 @@ async fn kind5_fence_refusal(
         Some(Err(_)) => false,
     };
     Ok(Some(if readable {
-        buzz_core::fields::delete_by_field_refusal(kind)
+        refusal
     } else {
         format!(
             "invalid: {}",

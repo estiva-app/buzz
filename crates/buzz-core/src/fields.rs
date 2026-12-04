@@ -381,6 +381,36 @@ pub fn parse_change(
     }))
 }
 
+/// Parse a `kind:1853` suggestion about a file (SPEC §6.16) into the file it
+/// names and the team it is filed in, as a [`Change`] that sets no field: the
+/// relay checks it against its file as it checks a change, and reads nothing
+/// of what it proposes. `Err` carries an `invalid:` refusal for one that names
+/// no file, no `O` or another file's, no `K`, or no team.
+pub fn parse_suggestion(id: &str, created_at: i64, tags: &[Vec<String>]) -> Result<Change, String> {
+    let Some(file) = first_value(tags, "a").and_then(parse_file_address) else {
+        return Err(invalid("a suggestion names the file it is about in a"));
+    };
+    match first_value(tags, "O") {
+        Some(o) if o == file.d => {}
+        Some(_) => return Err(invalid("a and O name different files")),
+        None => return Err(invalid("a suggestion names its file by id in O")),
+    }
+    if said_type(tags).is_none() {
+        return Err(invalid("a suggestion says its file's type in K"));
+    }
+    let Some(folder) = first_value(tags, "h").filter(|h| !h.is_empty()) else {
+        return Err(invalid("a suggestion is filed in its file's team"));
+    };
+    Ok(Change {
+        id: id.to_owned(),
+        file,
+        folder: Some(folder.to_owned()),
+        ms: trusted_ms(first_value(tags, "ts"), created_at),
+        fields: Vec::new(),
+        several: false,
+    })
+}
+
 /// The value a whole change sets for `field`, in either form.
 pub fn value_of<'a>(tags: &'a [Vec<String>], field: &str) -> Option<&'a str> {
     if first_value(tags, "field") == Some(field) {
@@ -586,6 +616,13 @@ pub fn delete_by_field_refusal(kind: u32) -> String {
         "{} is deleted by its deleted field, not kind 5",
         file_noun(kind)
     ))
+}
+
+/// The refusal of a `kind:5` naming a suggestion, and of a suggestion that
+/// carries a NIP-40 `expiration`: either would remove what a person's answer
+/// names (SPEC §6.16).
+pub fn suggestion_kept_refusal() -> String {
+    invalid("a suggestion is kept for good: its signer takes it back with a signed statement, not kind 5 or an expiration")
 }
 
 /// The refusal of a file's first record or change that carries a NIP-40
@@ -1454,5 +1491,58 @@ mod tests {
         ] {
             assert_eq!(membership_change_refusal(&me, &t), want, "{t:?}");
         }
+    }
+
+    #[test]
+    fn a_suggestion_names_its_file_its_type_and_its_team() {
+        let a = addr();
+        let whole: &[&[&str]] = &[
+            &["a", &a],
+            &["O", D],
+            &["K", "osnova.project"],
+            &["h", "team"],
+            &["set", "status", "done", ""],
+        ];
+        let parsed = parse_suggestion(&id(1), 100, &tags(whole)).unwrap();
+        assert_eq!(parsed.file.d, D);
+        assert_eq!(parsed.folder.as_deref(), Some("team"));
+        // The relay reads nothing of what it proposes.
+        assert!(parsed.fields.is_empty());
+
+        // Each of these is what the relay checks a suggestion's file by:
+        // without one, or with another file's id, it is refused.
+        for (drop, needle) in [
+            ("a", "names the file"),
+            ("O", "by id in O"),
+            ("K", "type in K"),
+            ("h", "its file's team"),
+        ] {
+            let without: Vec<&[&str]> = whole.iter().copied().filter(|t| t[0] != drop).collect();
+            let err = parse_suggestion(&id(1), 100, &tags(&without)).unwrap_err();
+            assert!(
+                err.starts_with("invalid: ") && err.contains(needle),
+                "{drop}: {err}"
+            );
+        }
+        let other: Vec<&[&str]> = whole
+            .iter()
+            .map(|t| {
+                if t[0] == "O" {
+                    &["O", "another"][..]
+                } else {
+                    *t
+                }
+            })
+            .collect();
+        let err = parse_suggestion(&id(1), 100, &tags(&other)).unwrap_err();
+        assert!(err.contains("different files"), "{err}");
+        // A kind that is no file's is not something to suggest about.
+        let team = tags(&[
+            &["a", "39000:pk:x"],
+            &["O", "x"],
+            &["K", "t"],
+            &["h", "team"],
+        ]);
+        assert!(parse_suggestion(&id(1), 100, &team).is_err());
     }
 }

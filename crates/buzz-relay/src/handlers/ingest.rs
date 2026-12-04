@@ -622,6 +622,9 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_LL_PROJECT
         | KIND_LL_ISSUE
         | KIND_LL_CHANGE
+        // A suggestion about a file (SPEC §6.16) is the same member write as a
+        // change to it: whoever may change the file may suggest a change.
+        | buzz_core::kind::KIND_ESTIVA_SUGGESTION
         // Every other type's named first record (SPEC §6.1) is the same member
         // write into a Folder as an issue.
         | KIND_NAMED_FILE
@@ -928,6 +931,9 @@ pub(crate) fn requires_h_channel_scope(kind: u32) -> bool {
             // `is_global_only_kind`, which would have forced the other reading.
             | KIND_LL_ISSUE
             | KIND_LL_CHANGE
+            // A suggestion is read by those who read its file's changes, so
+            // it is never stored without its file's team (SPEC §6.16).
+            | buzz_core::kind::KIND_ESTIVA_SUGGESTION
             // An Estiva document lives in a Folder for the same reason an
             // issue does: the Folder is its access. The bare file (30840) is
             // deliberately left out — its `h` is only SHOULD, and tightening
@@ -3901,6 +3907,32 @@ async fn ingest_event_inner(
     // under the file's lock below; its shape is refused here.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
     let file_change = parse_file_change(&event)?;
+    // Estiva: a suggestion names its file as a change does and is checked
+    // against it under the same lock below (SPEC §6.16).
+    let suggestion = if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION {
+        let tags = tag_lists(&event);
+        buzz_core::fields::check_said_type(&tags).map_err(IngestError::Rejected)?;
+        // Kept for good, as a change is: an expiring one would vanish from
+        // under the answer that names it.
+        if tags
+            .iter()
+            .any(|t| t.first().is_some_and(|n| n == "expiration"))
+        {
+            return Err(IngestError::Rejected(
+                buzz_core::fields::suggestion_kept_refusal(),
+            ));
+        }
+        Some(
+            buzz_core::fields::parse_suggestion(
+                &event.id.to_hex(),
+                event.created_at.as_secs() as i64,
+                &tags,
+            )
+            .map_err(IngestError::Rejected)?,
+        )
+    } else {
+        None
+    };
     if kind_u32 == KIND_LL_CHANGE {
         if let Some(reason) =
             buzz_core::fields::membership_change_refusal(&event.pubkey.to_hex(), &tag_lists(&event))
@@ -4052,6 +4084,35 @@ async fn ingest_event_inner(
                 change,
                 channel_id,
                 thread_params,
+                state
+                    .field_heads_ready
+                    .load(std::sync::atomic::Ordering::Acquire),
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+        match status {
+            buzz_db::fields::ChangeWriteStatus::Inserted => (stored_event, true),
+            buzz_db::fields::ChangeWriteStatus::Duplicate => (stored_event, false),
+            buzz_db::fields::ChangeWriteStatus::Refused(reason)
+                if reason.starts_with("conflict:") =>
+            {
+                return Err(IngestError::CanvasConflict(
+                    conflict_for_signer(state, tenant.community(), &event, channel_id, reason)
+                        .await?,
+                ));
+            }
+            buzz_db::fields::ChangeWriteStatus::Refused(reason) => {
+                return Err(IngestError::Rejected(reason));
+            }
+        }
+    } else if let Some(suggestion) = suggestion.as_ref() {
+        let (stored_event, status) = state
+            .db
+            .insert_suggestion_checked(
+                tenant.community(),
+                &event,
+                suggestion,
+                channel_id,
                 state
                     .field_heads_ready
                     .load(std::sync::atomic::Ordering::Acquire),
@@ -4423,8 +4484,23 @@ async fn kind5_fence_refusal(
         .ordered_file_folders_named(community, &ids, &[])
         .await
         .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
-    let Some((kind, folder)) = folders.into_iter().next() else {
-        return Ok(None);
+    // A suggestion is kept as a change is: its signer takes it back with a
+    // signed statement, so what a person answered still names something
+    // (SPEC §6.16; Miky, 2026-12-04).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-suggestion-is-a-signed-statement-beside-the-item-and-an-accept-is-one-change-that-names-it.md
+    let (refusal, folder) = match folders.into_iter().next() {
+        Some((kind, folder)) => (buzz_core::fields::delete_by_field_refusal(kind), folder),
+        None => {
+            let teams = state
+                .db
+                .suggestion_teams_named(community, &ids)
+                .await
+                .map_err(|e| IngestError::Internal(format!("error: {e}")))?;
+            let Some(team) = teams.into_iter().next() else {
+                return Ok(None);
+            };
+            (buzz_core::fields::suggestion_kept_refusal(), team)
+        }
     };
     // A file with no team hides nothing; one whose team is not a UUID is
     // readable by nobody.
@@ -4438,7 +4514,7 @@ async fn kind5_fence_refusal(
         Some(Err(_)) => false,
     };
     Ok(Some(if readable {
-        buzz_core::fields::delete_by_field_refusal(kind)
+        refusal
     } else {
         format!(
             "invalid: {}",
@@ -5094,6 +5170,21 @@ mod postgres_tests {
         // healthy and the relay simply holds nothing.
         let dummy = make_dummy_event();
         assert!(required_scope_for_kind(KIND_ESTIVA_ASSERTION, &dummy).is_ok());
+    }
+
+    #[test]
+    fn a_suggestion_is_a_member_write_filed_in_its_files_team() {
+        // An unregistered kind is refused "restricted: unknown event kind"
+        // after signing succeeded; one not channel-scoped would be stored with
+        // no team and read by anyone (SPEC §6.16).
+        let dummy = make_dummy_event();
+        let kind = buzz_core::kind::KIND_ESTIVA_SUGGESTION;
+        assert_eq!(
+            required_scope_for_kind(kind, &dummy).unwrap(),
+            Scope::MessagesWrite
+        );
+        assert!(requires_h_channel_scope(kind));
+        assert!(buzz_core::kind::ALL_KINDS.contains(&kind));
     }
 
     #[test]

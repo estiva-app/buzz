@@ -515,6 +515,103 @@ pub(crate) async fn insert_change_checked(
     Ok((stored, ChangeWriteStatus::Inserted))
 }
 
+/// Store a suggestion about a file (SPEC §6.16) after checking it under the
+/// file's lock as a change is checked, apart from `prev`: the file's first
+/// record is on this relay and in the suggestion's team, the form it names is
+/// current, it says the file's type, and the file is not deleted. A
+/// suggestion filed in another team is answered as one about an absent file,
+/// so it learns nothing. Nothing of the file changes: no field's current
+/// change, no search words.
+pub(crate) async fn insert_suggestion_checked(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    event: &Event,
+    suggestion: &Change,
+    channel_id: Option<Uuid>,
+    kept: bool,
+) -> Result<(StoredEvent, ChangeWriteStatus)> {
+    let received_at = Utc::now();
+    let mut tx = crate::begin_community_event_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    lock_file(&mut tx, &suggestion.file).await?;
+    let refused = |reason: String| {
+        (
+            StoredEvent::with_received_at(event.clone(), received_at, channel_id, false),
+            ChangeWriteStatus::Refused(reason),
+        )
+    };
+    const ABSENT: &str = "invalid: the file's first record is not on this relay";
+
+    let forms = crate::store::forms::forms_of(tx.conn(), community, &suggestion.file.d).await?;
+    let kept_under = forms.as_ref().map_or(&suggestion.file, |f| &f.first);
+    let root = match &forms {
+        Some(_) if !form_stored(tx.conn(), community, &suggestion.file).await? => None,
+        _ => load_root(tx.conn(), community, kept_under).await?,
+    };
+    // A file with no home has no team a suggestion could be filed in.
+    let Some(root) =
+        root.filter(|root| root.folder.is_some() && fields::folds_into(suggestion, root))
+    else {
+        tx.rollback().await?;
+        return Ok(refused(ABSENT.to_owned()));
+    };
+    let changes = load_changes(tx.conn(), community, &[kept_under.to_tag_value()], kept).await?;
+    let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file == *kept_under));
+    let current = forms.as_ref().map_or(&suggestion.file, |f| &f.current);
+    if suggestion.file != *current {
+        let form_head = fields::head_of(&heads, &root, buzz_core::forms::FORM_FIELD).id;
+        tx.rollback().await?;
+        return Ok(refused(format!(
+            "conflict: {} follows {form_head}",
+            buzz_core::forms::FORM_FIELD
+        )));
+    }
+    if let Some(id) = heads
+        .get(fields::DELETED_FIELD)
+        .and_then(|head| hex::decode(&head.id).ok())
+    {
+        let deleted: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT tags FROM events WHERE community_id = $1 AND id = $2")
+                .bind(community.as_uuid())
+                .bind(id)
+                .fetch_optional(tx.conn())
+                .await?;
+        if deleted.is_some_and(|tags| {
+            fields::value_of(&tags_of(tags), fields::DELETED_FIELD) == Some("true")
+        }) {
+            tx.rollback().await?;
+            return Ok(refused(
+                "invalid: the file is deleted; nothing is suggested about it".to_owned(),
+            ));
+        }
+    }
+    let event_tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    if suggestion.file.kind == KIND_NAMED_FILE {
+        if let Some(said) = fields::said_type(&event_tags) {
+            let is = named_type(tx.conn(), community, &suggestion.file).await?;
+            if let Some(is) = is.filter(|is| is != said) {
+                tx.rollback().await?;
+                return Ok(refused(fields::type_mismatch(said, &is)));
+            }
+        }
+    }
+
+    let (stored, inserted) =
+        crate::event::insert_event_with_thread_metadata_tx(&mut tx, event, channel_id, None)
+            .await?;
+    if !inserted {
+        tx.rollback().await?;
+        return Ok((stored, ChangeWriteStatus::Duplicate));
+    }
+    crate::insert_mentions_in_transaction(&mut tx, event, channel_id).await?;
+    tx.commit().await?;
+    Ok((stored, ChangeWriteStatus::Inserted))
+}
+
 /// A first record a list picked, as [`Db::newest_changes`] needs it.
 #[derive(Clone, Debug)]
 pub struct ListedRoot {
@@ -564,6 +661,19 @@ impl Db {
             self.push_enqueue.clone(),
         )
         .await
+    }
+
+    /// Store a suggestion about a file after checking it against that file
+    /// under its lock (SPEC §6.16). Refusals write nothing.
+    pub async fn insert_suggestion_checked(
+        &self,
+        community: CommunityId,
+        event: &Event,
+        suggestion: &Change,
+        channel_id: Option<Uuid>,
+        kept: bool,
+    ) -> Result<(StoredEvent, ChangeWriteStatus)> {
+        insert_suggestion_checked(&self.pool, community, event, suggestion, channel_id, kept).await
     }
 
     /// For each root, the ids of the changes a list returns with it (§6.13):
@@ -752,6 +862,36 @@ impl Db {
             }
         }
         Ok(folders)
+    }
+
+    /// The team of each stored suggestion (`kind:1853`) a deletion names by
+    /// `e`. The relay refuses a `kind:5` naming one: a suggestion is kept, and
+    /// its signer takes it back with a signed statement (SPEC §6.16).
+    pub async fn suggestion_teams_named(
+        &self,
+        community: CommunityId,
+        event_ids: &[Vec<u8>],
+    ) -> Result<Vec<Option<String>>> {
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT tags FROM events WHERE community_id = $1 AND id = ANY($2) AND kind = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(event_ids)
+        .bind(buzz_core::kind::KIND_ESTIVA_SUGGESTION as i32)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(tags,)| Root::folder_of(&tags_of(tags)))
+            .collect())
     }
 
     /// How many first records of `kinds` were ever filed in `channel`, the

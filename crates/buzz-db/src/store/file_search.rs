@@ -84,8 +84,9 @@ pub struct BackfillCount {
     pub files: usize,
     /// Rows after it ran.
     pub rows_after: i64,
-    /// Live first records of an indexed kind with no row afterwards; the
-    /// backfill is complete only at zero.
+    /// Live first records of an indexed kind with no row afterwards, counting
+    /// only a file's current form (a record of a file now in another form is
+    /// indexed under that form); the backfill is complete only at zero.
     pub missing: i64,
 }
 
@@ -440,8 +441,8 @@ impl Db {
     /// record is gone. Idempotent, in batches of [`BACKFILL_BATCH`] files,
     /// each its own admitted transaction; a community whose deletion has
     /// started is skipped. Writes after it are indexed by their own
-    /// transactions, so once `missing` is zero every file of `kind` is
-    /// indexed. A kind that is not indexed counts nothing.
+    /// transactions, so once `missing` is zero every file whose current form
+    /// is `kind` is indexed. A kind that is not indexed counts nothing.
     #[datastore_span(name = "backfill_file_search", system = "postgresql")]
     pub async fn backfill_file_search(
         &self,

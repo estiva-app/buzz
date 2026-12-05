@@ -497,13 +497,16 @@ impl Db {
             tx.commit().await?;
         }
         let rows_after = count_rows(self.pool.clone()).await?;
-        let missing: i64 = sqlx::query_scalar(
+        // A record of a file whose current form is another one is not this
+        // kind's to index: `reindex_file` indexes the current form instead.
+        let missing: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(DISTINCT (e.kind, e.pubkey, e.d_tag)) FROM events e \
              WHERE e.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
-             AND e.d_tag IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_search s \
+             AND e.d_tag IS NOT NULL AND {} AND NOT EXISTS (SELECT 1 FROM file_search s \
                WHERE s.community_id = e.community_id AND s.file_kind = e.kind \
                AND s.file_pubkey = e.pubkey AND s.file_d = e.d_tag)",
-        )
+            crate::store::forms::current_form_only("e."),
+        )))
         .bind(community.as_uuid())
         .bind(&kinds)
         .fetch_one(&self.pool)

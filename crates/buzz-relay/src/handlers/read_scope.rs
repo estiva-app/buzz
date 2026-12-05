@@ -24,6 +24,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use buzz_core::filter::filters_match;
+use buzz_core::kind::KIND_LL_CHANGE;
 use buzz_core::tenant::CommunityId;
 use buzz_core::StoredEvent;
 use buzz_db::EventQuery;
@@ -409,6 +410,65 @@ impl ReadScope {
         .await
     }
 
+    /// The changes among `ids` this reader may read, as `readable_as` with
+    /// `{"kinds":[1851],"ids":ids}` would admit them: each one's
+    /// `(created_at, id)`, with its tags when it sets `deleted` (else none).
+    /// Read as rows, never rebuilt as events: a list's NIP-77 set needs no
+    /// more of a change (§6.13). A change is none of the kinds an event-level
+    /// gate reads (author-only, shared-gated, result-gated, read state), so
+    /// its team is the whole rule; a read the team rule alone cannot settle
+    /// goes through `readable_as`.
+    pub(crate) async fn readable_changes(
+        &self,
+        state: &AppState,
+        community: CommunityId,
+        ids: &[nostr::EventId],
+    ) -> Result<Vec<ReadableChange>, ReadableError> {
+        let by_id = Filter::new()
+            .kind(nostr::Kind::from(KIND_LL_CHANGE as u16))
+            .ids(ids.iter().copied());
+        let one = std::slice::from_ref(&by_id);
+        if let Some(refused) = refusal(one, &self.reader_hex) {
+            return Err(ReadableError::Refused(refused));
+        }
+        let Some(read) = self.read(&by_id, community) else {
+            return Ok(Vec::new());
+        };
+        if !change_rows_settle(&by_id, &read) {
+            return self
+                .readable_as(state, &by_id, community, ids.len(), |stored| {
+                    let tags: Vec<Vec<String>> = stored
+                        .event
+                        .tags
+                        .iter()
+                        .map(|t| t.as_slice().to_vec())
+                        .collect();
+                    (
+                        (stored.event.created_at.as_secs(), stored.event.id),
+                        deleted_tags(tags),
+                    )
+                })
+                .await;
+        }
+        let raw: Vec<Vec<u8>> = ids.iter().map(|id| id.as_bytes().to_vec()).collect();
+        let rows = state
+            .db
+            .change_rows(community, &raw)
+            .await
+            .map_err(ReadableError::Db)?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| change_in_scope(&read, row.channel_id))
+            .filter_map(|row| {
+                let id = nostr::EventId::from_slice(&row.id).ok()?;
+                Some((
+                    (row.created_at, id),
+                    deleted_tags(row.deleted_tags.unwrap_or_default()),
+                ))
+            })
+            .collect())
+    }
+
     /// [`Self::readable`], keeping what `take` makes of each admitted event: a
     /// list's catch-up reads its first records' address and its changes'
     /// `deleted` value through the same rule, and keeps only those.
@@ -512,5 +572,106 @@ impl ReadScope {
             && !(filter_can_match_result_gated_kinds(filter)
                 && !result_gated_count_safe_for_pushdown(filter, &self.reader_hex))
             && !filter_can_match_shared_gated_kinds(filter)
+    }
+}
+
+/// One change a list's NIP-77 set holds: its `(created_at, id)`, and its tags
+/// when it sets `deleted` (empty otherwise), which is all `keep_listed` reads.
+pub(crate) type ReadableChange = ((u64, nostr::EventId), Vec<Vec<String>>);
+
+/// Whether a by-id read of changes is settled by each row's team alone: no
+/// event-level gate can apply to its kind, and its scope is a team list in
+/// SQL, which [`change_in_scope`] reads.
+fn change_rows_settle(filter: &Filter, read: &FilterRead) -> bool {
+    read.channel.is_none()
+        && !read.query.global_only
+        && read.query.shared_gated_reader.is_none()
+        && !filter_can_match_author_only_kinds(filter)
+        && !filter_can_match_result_gated_kinds(filter)
+        && !filter_can_match_shared_gated_kinds(filter)
+}
+
+/// The row filter `read`'s SQL applies by team, then `admits`' own check.
+fn change_in_scope(read: &FilterRead, channel_id: Option<Uuid>) -> bool {
+    let in_sql = match (&read.query.channel_ids, channel_id) {
+        (None, _) => true,
+        (Some(_), None) => read.query.channel_ids_include_global,
+        (Some(ids), Some(channel_id)) => ids.contains(&channel_id),
+    };
+    in_sql && channel_id.is_none_or(|channel_id| read.scope.contains(&channel_id))
+}
+
+/// A change's tags as a list's set keeps them: only when it sets `deleted`.
+fn deleted_tags(tags: Vec<Vec<String>>) -> Vec<Vec<String>> {
+    if buzz_core::fields::value_of(&tags, buzz_core::fields::DELETED_FIELD).is_some() {
+        tags
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_of(
+        channel_ids: Option<Vec<Uuid>>,
+        include_global: bool,
+        scope: Vec<Uuid>,
+    ) -> FilterRead {
+        let mut query = EventQuery::for_community(CommunityId::from_uuid(Uuid::nil()));
+        query.channel_ids = channel_ids;
+        query.channel_ids_include_global = include_global;
+        FilterRead {
+            query,
+            channel: None,
+            scope,
+        }
+    }
+
+    /// A list's set keeps a change exactly where a by-id read of it would:
+    /// in a team the reader reads, or in none when the read takes those.
+    #[test]
+    fn a_change_is_in_a_list_set_only_where_its_by_id_read_admits_it() {
+        let (mine, theirs) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let read = read_of(Some(vec![mine]), true, vec![mine]);
+        assert!(change_in_scope(&read, Some(mine)));
+        assert!(
+            !change_in_scope(&read, Some(theirs)),
+            "a team the reader does not read"
+        );
+        assert!(
+            change_in_scope(&read, None),
+            "no team, and the read takes those"
+        );
+        let named = read_of(Some(vec![mine]), false, vec![mine]);
+        assert!(
+            !change_in_scope(&named, None),
+            "no team, and the read does not take those"
+        );
+        let unscoped_sql = read_of(None, true, vec![mine]);
+        assert!(
+            !change_in_scope(&unscoped_sql, Some(theirs)),
+            "admits' own team check still holds"
+        );
+    }
+
+    /// Only a change that sets `deleted` keeps its tags, in either form.
+    #[test]
+    fn a_change_keeps_its_tags_only_when_it_sets_deleted() {
+        let t = |rows: &[&[&str]]| -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|r| r.iter().map(|s| (*s).to_owned()).collect())
+                .collect()
+        };
+        let one = t(&[&["a", "x"], &["field", "deleted"], &["value", "true"]]);
+        assert_eq!(deleted_tags(one.clone()), one);
+        let several = t(&[
+            &["a", "x"],
+            &["set", "title", "T"],
+            &["set", "deleted", "true"],
+        ]);
+        assert_eq!(deleted_tags(several.clone()), several);
+        assert!(deleted_tags(t(&[&["a", "x"], &["field", "title"], &["value", "T"]])).is_empty());
     }
 }

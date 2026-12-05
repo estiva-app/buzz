@@ -84,8 +84,9 @@ pub struct BackfillCount {
     pub files: usize,
     /// Rows after it ran.
     pub rows_after: i64,
-    /// Live first records of an indexed kind with no row afterwards; the
-    /// backfill is complete only at zero.
+    /// Live first records of an indexed kind with no row afterwards, counting
+    /// only a file's current form (a record of a file now in another form is
+    /// indexed under that form); the backfill is complete only at zero.
     pub missing: i64,
 }
 
@@ -440,8 +441,8 @@ impl Db {
     /// record is gone. Idempotent, in batches of [`BACKFILL_BATCH`] files,
     /// each its own admitted transaction; a community whose deletion has
     /// started is skipped. Writes after it are indexed by their own
-    /// transactions, so once `missing` is zero every file of `kind` is
-    /// indexed. A kind that is not indexed counts nothing.
+    /// transactions, so once `missing` is zero every file whose current form
+    /// is `kind` is indexed. A kind that is not indexed counts nothing.
     #[datastore_span(name = "backfill_file_search", system = "postgresql")]
     pub async fn backfill_file_search(
         &self,
@@ -497,13 +498,16 @@ impl Db {
             tx.commit().await?;
         }
         let rows_after = count_rows(self.pool.clone()).await?;
-        let missing: i64 = sqlx::query_scalar(
+        // A record of a file whose current form is another one is not this
+        // kind's to index: `reindex_file` indexes the current form instead.
+        let missing: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(DISTINCT (e.kind, e.pubkey, e.d_tag)) FROM events e \
              WHERE e.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
-             AND e.d_tag IS NOT NULL AND NOT EXISTS (SELECT 1 FROM file_search s \
+             AND e.d_tag IS NOT NULL AND {} AND NOT EXISTS (SELECT 1 FROM file_search s \
                WHERE s.community_id = e.community_id AND s.file_kind = e.kind \
                AND s.file_pubkey = e.pubkey AND s.file_d = e.d_tag)",
-        )
+            crate::store::forms::current_form_only("e."),
+        )))
         .bind(community.as_uuid())
         .bind(&kinds)
         .fetch_one(&self.pool)

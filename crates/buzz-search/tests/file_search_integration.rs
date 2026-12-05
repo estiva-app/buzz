@@ -544,3 +544,30 @@ async fn an_issue_is_found_by_the_words_of_its_current_fields() {
     assert_eq!((count.files, count.rows_after, count.missing), (1, 1, 0));
     assert_eq!(f.found_issues(vec![f.home], "oxfor").await, vec!["i1"]);
 }
+
+/// An issue record whose file's current form is another one (a To-do) is not
+/// the issue list's to index, so the backfill does not count it missing. It
+/// did on production from 4 Dec: the backfill never finished, rewrote every
+/// issue's row every 75 s, and issue word search stayed unadvertised.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_issue_record_of_a_file_now_in_another_form_is_not_missing() {
+    let f = Fixture::new().await;
+    f.issue("i1", "Sprocket rollout", "", &[]).await;
+    f.issue("i2", "Widget rollout", "", &[]).await;
+    let todo = format!("30852:{}:i2", f.qa1.public_key().to_hex());
+    sqlx::query(
+        "INSERT INTO file_forms (community_id, d, first_form, current_form) \
+         VALUES ($1, 'i2', $2, $2) \
+         ON CONFLICT (community_id, d) DO UPDATE SET current_form = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&todo)
+    .execute(f.db.pool())
+    .await
+    .unwrap();
+
+    let count = f.db.backfill_file_search(f.community, 30851).await.unwrap();
+    assert_eq!((count.rows_after, count.missing), (1, 0));
+    assert_eq!(f.found_issues(vec![f.home], "sprock").await, vec!["i1"]);
+}

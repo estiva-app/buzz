@@ -623,9 +623,9 @@ async fn a_file_list_catches_up_as_the_list_read_answers_it() {
     let (d1, root1) = file_in(&f, &owner, &a, "one", t).await;
     let (d2, root2) = file_in(&f, &owner, &a, "two", t).await;
     let (d3, root3) = file_in(&f, &owner, &a, "three", t).await;
-    let (_, root_b) = file_in(&f, &owner, &b, "in b", t).await;
+    let (d_b, root_b) = file_in(&f, &owner, &b, "in b", t).await;
     let title1 = change(&a, &d1, "title", "one, renamed", &root1, t + 1).await;
-    let text2 = change(
+    let title_b = change(&b, &d_b, "title", "in b, renamed", &root_b, t + 1).await;    let text2 = change(
         &a,
         &d2,
         buzz_core::fields::TEXT_FIELD,
@@ -705,6 +705,25 @@ async fn a_file_list_catches_up_as_the_list_read_answers_it() {
     // A sign-in scoped to team B counts nothing in team A, though its
     // filter names no team; naming A is refused as a REQ is.
     let wide = json!({"fields": "newest", "kinds": [30840]});
+    // Across every team (how Ship asks), the set is the list read's answer:
+    // both teams' files and current changes, the deleted file left out.
+    // Mutation (planted at /land, buzz#77): drop the deleted check on the
+    // row path, or its team check → RED.
+    let everywhere = reconcile(&f, &conn, &mut rx, wide.clone(), &[])
+        .await
+        .expect("reconciles");
+    let answer = list_read(&f, &owner, &wide).await;
+    assert_eq!(
+        answer,
+        sorted(vec![
+            root1.clone(),
+            title1b.clone(),
+            root_b.clone(),
+            title_b.clone()
+        ]),
+        "the list read across teams"
+    );
+    assert_eq!(everywhere.missing, answer, "the set across teams");
     let (scoped, mut scoped_rx) = test_conn(&f.tenant, &owner);
     *scoped.auth_state.lock().expect("lock") =
         crate::connection::AuthState::Authenticated(buzz_auth::AuthContext {
@@ -717,7 +736,11 @@ async fn a_file_list_catches_up_as_the_list_read_answers_it() {
     let only_b = reconcile(&f, &scoped, &mut scoped_rx, wide.clone(), &[])
         .await
         .expect("reconciles");
-    assert_eq!(only_b.missing, vec![root_b.clone()], "team B's file only");
+    assert_eq!(
+        only_b.missing,
+        sorted(vec![root_b.clone(), title_b.clone()]),
+        "team B's file and change only"
+    );
     let named = reconcile(&f, &scoped, &mut scoped_rx, list.clone(), &[]).await;
     assert_eq!(
         named.expect_err("refused")[2],
@@ -730,7 +753,7 @@ async fn a_file_list_catches_up_as_the_list_read_answers_it() {
     let none = reconcile(&f, &out, &mut out_rx, wide, &[])
         .await
         .expect("reconciles");
-    for id in [&root1, &root2, &root_b, &title1b] {
+    for id in [&root1, &root2, &root_b, &title1b, &title_b] {
         assert!(!none.missing.contains(id), "outsider counted {id}");
     }
 }

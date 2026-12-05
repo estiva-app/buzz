@@ -409,24 +409,13 @@ async fn list_set(
     wanted.sort_unstable();
     wanted.dedup();
     // Each change the reader may read: its time and id, and its tags only
-    // when it sets `deleted`, which is all `keep_listed` reads of it.
+    // when it sets `deleted`, which is all `keep_listed` reads of it. Read as
+    // rows, not rebuilt as events: that was most of a big list's comparison.
     let mut changes: HashMap<String, (SetRow, Vec<Vec<String>>)> =
         HashMap::with_capacity(wanted.len());
     for chunk in wanted.chunks(fields::CATCH_UP_IDS_PER_READ) {
-        let by_id = Filter::new()
-            .kind(nostr::Kind::from(buzz_core::kind::KIND_LL_CHANGE as u16))
-            .ids(chunk.iter().copied());
         for (row, tags) in scope
-            .readable_as(state, &by_id, community, chunk.len(), |stored| {
-                let event = &stored.event;
-                let tags = tags_of(event);
-                let sets_deleted =
-                    buzz_core::fields::value_of(&tags, buzz_core::fields::DELETED_FIELD).is_some();
-                (
-                    (event.created_at.as_secs(), event.id),
-                    if sets_deleted { tags } else { Vec::new() },
-                )
-            })
+            .readable_changes(state, community, chunk)
             .await
             .map_err(Refused::from_readable)?
         {

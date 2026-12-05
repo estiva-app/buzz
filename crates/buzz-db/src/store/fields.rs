@@ -634,6 +634,20 @@ pub struct NewestChanges {
     pub text: Option<String>,
 }
 
+/// One stored change, as much as a list's NIP-77 set needs of it
+/// ([`Db::change_rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeRow {
+    /// Its event id, raw bytes.
+    pub id: Vec<u8>,
+    /// Its `created_at`, in seconds.
+    pub created_at: u64,
+    /// The team it is stored in, as a by-id read scopes it.
+    pub channel_id: Option<Uuid>,
+    /// Its tags, only when one of them names the `deleted` field.
+    pub deleted_tags: Option<Vec<Vec<String>>>,
+}
+
 impl Db {
     /// Store a change to a file after checking it under the file's lock: every
     /// `prev` it carries must be its field's current change, and the order's
@@ -674,6 +688,57 @@ impl Db {
         kept: bool,
     ) -> Result<(StoredEvent, ChangeWriteStatus)> {
         insert_suggestion_checked(&self.pool, community, event, suggestion, channel_id, kept).await
+    }
+
+    /// The stored, undeleted changes among `ids`: each one's id, time and
+    /// team, and its tags only when it sets `deleted` (§6.13). A list's
+    /// NIP-77 set needs no more of a change, and rebuilding each one as an
+    /// event cost Miky's issue list (about 3,200 current changes) some 0.5 s
+    /// of a 0.85 s comparison on production (5 Dec 2026). The caller admits
+    /// each row by its team as the same by-id read would.
+    #[datastore_span(name = "change_rows", system = "postgresql")]
+    pub async fn change_rows(
+        &self,
+        community: CommunityId,
+        ids: &[Vec<u8>],
+    ) -> Result<Vec<ChangeRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        type Row = (
+            Vec<u8>,
+            DateTime<Utc>,
+            Option<Uuid>,
+            Option<serde_json::Value>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT e.id, e.created_at, e.channel_id, \
+               CASE WHEN EXISTS (SELECT 1 FROM jsonb_array_elements(e.tags) t \
+                 WHERE jsonb_typeof(t) = 'array' AND t->>0 IN ('field', 'set') AND t->>1 = $4) \
+               THEN e.tags END \
+             FROM events e \
+             WHERE e.community_id = $1 AND e.kind = $2 AND e.id = ANY($3) AND e.deleted_at IS NULL",
+        )
+        .bind(community.as_uuid())
+        .bind(KIND_LL_CHANGE as i32)
+        .bind(ids)
+        .bind(fields::DELETED_FIELD)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, created_at, channel_id, tags)| ChangeRow {
+                id,
+                created_at: created_at.timestamp().max(0) as u64,
+                channel_id,
+                deleted_tags: tags.map(tags_of),
+            })
+            .collect())
     }
 
     /// For each root, the ids of the changes a list returns with it (§6.13):

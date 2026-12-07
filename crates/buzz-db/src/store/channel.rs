@@ -1625,6 +1625,65 @@ impl Db {
         .await
     }
 
+    /// Make a private team's front and pair the two, in one transaction: an
+    /// open stream group, named as its team, with no member list of its own
+    /// (its people are the team's members), `front_of` naming the team and the
+    /// team's `front` naming it. Returns the front, or the team's existing one
+    /// when it is already paired, so a retry pairs nothing twice (SPEC §3).
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    pub async fn pair_private_team_front(
+        &self,
+        community_id: CommunityId,
+        team_id: Uuid,
+    ) -> Result<ChannelRecord> {
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community_id,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let team: (String, Vec<u8>, String, Option<Uuid>) = sqlx::query_as(
+            "SELECT name, created_by, visibility::text, front FROM channels \
+             WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(team_id)
+        .fetch_optional(tx.conn())
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("team {team_id}")))?;
+        let (name, created_by, visibility, existing) = team;
+        if visibility != ChannelVisibility::Private.as_str() {
+            return Err(DbError::InvalidData("only a private team has a front".into()));
+        }
+        let front_id = match existing {
+            Some(front_id) => front_id,
+            None => {
+                let front_id = Uuid::new_v4();
+                refuse_artifact_id(&mut tx, community_id, front_id).await?;
+                sqlx::query(
+                    "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by, front_of) \
+                     VALUES ($1, $2, $3, 'stream'::channel_type, 'open'::channel_visibility, $4, $5)",
+                )
+                .bind(front_id)
+                .bind(community_id.as_uuid())
+                .bind(&name)
+                .bind(&created_by)
+                .bind(team_id)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query("UPDATE channels SET front = $3 WHERE community_id = $1 AND id = $2")
+                    .bind(community_id.as_uuid())
+                    .bind(team_id)
+                    .bind(front_id)
+                    .execute(tx.conn())
+                    .await?;
+                front_id
+            }
+        };
+        tx.commit().await?;
+        self.get_channel(community_id, front_id).await
+    }
+
     /// Creates a channel with a client-supplied UUID.
     ///
     /// Returns `(record, true)` if newly created, `(record, false)` if already exists.

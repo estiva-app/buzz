@@ -819,6 +819,9 @@ async fn reconcile_channels(
         }
 
         let members = db.get_members(tenant.community(), channel.id).await?;
+        // A private team's name, admins and members are stored where the
+        // whole company reads them (SPEC §3); every other group's in it.
+        let place = channel.front.is_none().then_some(channel.id);
 
         // A targeted repair is deliberately roster-only. kind:39000 metadata
         // is richer than this legacy backfill builder, and kind:39001 is not
@@ -836,7 +839,7 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39000: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+                db.replace_addressable_event(tenant.community(), &event, place)
                     .await?;
             }
 
@@ -859,7 +862,7 @@ async fn reconcile_channels(
                     .tags(tags)
                     .sign_with_keys(&relay_keys)
                     .map_err(|e| anyhow::anyhow!("sign kind:39001: {e}"))?;
-                db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+                db.replace_addressable_event(tenant.community(), &event, place)
                     .await?;
             }
         }
@@ -880,7 +883,7 @@ async fn reconcile_channels(
                 .tags(tags)
                 .sign_with_keys(&relay_keys)
                 .map_err(|e| anyhow::anyhow!("sign kind:39002: {e}"))?;
-            db.replace_addressable_event(tenant.community(), &event, Some(channel.id))
+            db.replace_addressable_event(tenant.community(), &event, place)
                 .await?;
         }
 

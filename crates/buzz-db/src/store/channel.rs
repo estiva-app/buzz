@@ -101,6 +101,11 @@ pub struct ChannelRecord {
     /// Whether this is the workspace's Company Folder (SPEC §3.4). Only the
     /// relay sets it, and nothing ever clears it.
     pub company: bool,
+    /// On a private team (its inside group): its front, the open group the
+    /// whole company reads (SPEC §3). Set once by the relay.
+    pub front: Option<Uuid>,
+    /// On a front: the private team it is the front of. Set once by the relay.
+    pub front_of: Option<Uuid>,
 }
 
 impl ChannelRecord {
@@ -195,7 +200,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -258,7 +263,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -523,7 +528,7 @@ async fn get_channel_with_operation(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -612,7 +617,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -632,7 +637,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -705,6 +710,10 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query: the Company Folder's
         // refusals depend on it.
         company: row.try_get("company")?,
+        // Selected by every channel-record query: who reads a private team's
+        // metadata and listing depends on them.
+        front: row.try_get("front")?,
+        front_of: row.try_get("front_of")?,
     })
 }
 
@@ -757,11 +766,24 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if !open || join_role == ChannelJoinRole::Guest {
         tags.push(tag(&["restricted"]));
     }
-    // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and
-    // for private system channels. Not a security boundary — access control
-    // is handled by channel-scoped storage.
-    if channel.channel_type == ChannelType::System.as_str() && !open {
+    // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and for
+    // every private group that is not a private team: a private team's name,
+    // lock and members are read by the whole company, its contents by its
+    // members only (SPEC §3). Not a security boundary — access control is
+    // handled by channel-scoped storage.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    if !open && channel.front.is_none() && channel.channel_type != ChannelType::Dm.as_str() {
         tags.push(tag(&["hidden"]));
+    }
+    // A private team and its front name each other, both ways, so a reader
+    // starting from either finds the other.
+    if let Some(front) = channel.front {
+        tags.push(tag(&["front", &front.to_string()]));
+    }
+    if let Some(team) = channel.front_of {
+        tags.push(tag(&["front-of", &team.to_string()]));
+        // Nobody joins a front: its people are its team's members.
+        tags.push(tag(&["closed"]));
     }
     if channel.channel_type == ChannelType::Dm.as_str() {
         tags.push(tag(&["hidden"]));
@@ -1603,6 +1625,92 @@ impl Db {
         .await
     }
 
+    /// Make a private team's front and pair the two, in one transaction: an
+    /// open stream group, named as its team, with no member list of its own
+    /// (its people are the team's members), `front_of` naming the team and the
+    /// team's `front` naming it. Returns the front, or the team's existing one
+    /// when it is already paired, so a retry pairs nothing twice (SPEC §3).
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    pub async fn pair_private_team_front(
+        &self,
+        community_id: CommunityId,
+        team_id: Uuid,
+    ) -> Result<ChannelRecord> {
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community_id,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let team: (String, Vec<u8>, String, Option<Uuid>) = sqlx::query_as(
+            "SELECT name, created_by, visibility::text, front FROM channels \
+             WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(community_id.as_uuid())
+        .bind(team_id)
+        .fetch_optional(tx.conn())
+        .await?
+        .ok_or_else(|| DbError::NotFound(format!("team {team_id}")))?;
+        let (name, created_by, visibility, existing) = team;
+        if visibility != ChannelVisibility::Private.as_str() {
+            return Err(DbError::InvalidData(
+                "only a private team has a front".into(),
+            ));
+        }
+        let front_id = match existing {
+            Some(front_id) => front_id,
+            None => {
+                let front_id = Uuid::new_v4();
+                refuse_artifact_id(&mut tx, community_id, front_id).await?;
+                sqlx::query(
+                    "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by, front_of) \
+                     VALUES ($1, $2, $3, 'stream'::channel_type, 'open'::channel_visibility, $4, $5)",
+                )
+                .bind(front_id)
+                .bind(community_id.as_uuid())
+                .bind(&name)
+                .bind(&created_by)
+                .bind(team_id)
+                .execute(tx.conn())
+                .await?;
+                sqlx::query("UPDATE channels SET front = $3 WHERE community_id = $1 AND id = $2")
+                    .bind(community_id.as_uuid())
+                    .bind(team_id)
+                    .bind(front_id)
+                    .execute(tx.conn())
+                    .await?;
+                front_id
+            }
+        };
+        tx.commit().await?;
+        self.get_channel(community_id, front_id).await
+    }
+
+    /// Bring a private team's front in line with its team: the same name, and
+    /// archived or deleted with it (SPEC §3.3: rename, archive and delete act
+    /// on both rooms). Returns whether the front changed.
+    pub async fn follow_team_on_front(
+        &self,
+        community_id: CommunityId,
+        front_id: Uuid,
+    ) -> Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE channels AS f SET name = t.name, archived_at = t.archived_at, \
+                 deleted_at = t.deleted_at, updated_at = NOW() \
+             FROM channels AS t \
+             WHERE f.community_id = $1 AND f.id = $2 AND t.community_id = f.community_id \
+               AND t.id = f.front_of \
+               AND (f.name IS DISTINCT FROM t.name \
+                    OR (f.archived_at IS NULL) <> (t.archived_at IS NULL) \
+                    OR (f.deleted_at IS NULL) <> (t.deleted_at IS NULL))",
+        )
+        .bind(community_id.as_uuid())
+        .bind(front_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(changed.rows_affected() > 0)
+    }
+
     /// Creates a channel with a client-supplied UUID.
     ///
     /// Returns `(record, true)` if newly created, `(record, false)` if already exists.
@@ -1900,6 +2008,8 @@ mod group_metadata_tag_tests {
             join_role: join_role.into(),
             unlisted: false,
             company: false,
+            front: None,
+            front_of: None,
         }
     }
 
@@ -1995,20 +2105,46 @@ mod group_metadata_tag_tests {
     }
 
     /// `unlisted` is a bare flag, published as stored for either visibility,
-    /// and absent for a listed channel. It never adds NIP-29 `hidden`: an
-    /// unlisted channel's metadata stays readable by id.
+    /// and absent for a listed channel. It never changes NIP-29 `hidden`,
+    /// which only a private group that is not a team with a front carries.
     #[test]
     fn publishes_the_unlisted_flag_as_stored() {
         let unlisted = vec!["unlisted".to_string()];
         let hidden = vec!["hidden".to_string()];
         for visibility in ["open", "private"] {
             let mut channel = channel(visibility, "member");
-            assert!(!group_metadata_tags(&channel, &[]).contains(&unlisted));
+            let listed = group_metadata_tags(&channel, &[]);
+            assert!(!listed.contains(&unlisted));
             channel.unlisted = true;
             let tags = group_metadata_tags(&channel, &[]);
             assert!(tags.contains(&unlisted), "{visibility}");
-            assert!(!tags.contains(&hidden), "{visibility}");
+            assert_eq!(
+                tags.contains(&hidden),
+                listed.contains(&hidden),
+                "{visibility}"
+            );
+            assert_eq!(tags.contains(&hidden), visibility == "private");
         }
+    }
+
+    /// A private team is not hidden: everyone reads its name, lock and
+    /// members, and its metadata points at its front. The front points back
+    /// and is closed (SPEC §3).
+    #[test]
+    fn a_private_team_and_its_front_point_at_each_other_and_neither_is_hidden() {
+        let hidden = vec!["hidden".to_string()];
+        let mut team = channel("private", "member");
+        let front_id = Uuid::new_v4();
+        team.front = Some(front_id);
+        let tags = group_metadata_tags(&team, &[]);
+        assert!(!tags.contains(&hidden), "{tags:?}");
+        assert!(tags.contains(&vec!["front".to_string(), front_id.to_string()]));
+        let mut front = channel("open", "member");
+        front.front_of = Some(team.id);
+        let tags = group_metadata_tags(&front, &[]);
+        assert!(tags.contains(&vec!["front-of".to_string(), team.id.to_string()]));
+        assert!(tags.contains(&vec!["closed".to_string()]));
+        assert!(!tags.contains(&hidden));
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.

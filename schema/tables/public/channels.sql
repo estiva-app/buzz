@@ -44,6 +44,11 @@ CREATE TABLE channels (
     -- Estiva: the workspace's Company Folder (SPEC §3.4), marked by the relay
     -- alone and never cleared. One per community (idx_channels_one_company).
     company         BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Estiva: a private team's two rooms (SPEC §3; migrations/1009_private_team_front.sql).
+    -- On the team (its inside group): its front. On the front: the team it is
+    -- the front of. Set once, together, by the relay alone.
+    front           UUID,
+    front_of        UUID,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
@@ -55,6 +60,8 @@ CREATE UNIQUE INDEX idx_channels_dm_hash ON channels (community_id, participant_
     WHERE participant_hash IS NOT NULL;
 CREATE UNIQUE INDEX idx_channels_one_company ON channels (community_id)
     WHERE company;
+CREATE UNIQUE INDEX idx_channels_front_of ON channels (community_id, front_of)
+    WHERE front_of IS NOT NULL;
 CREATE INDEX idx_channels_community_type ON channels (community_id, channel_type);
 CREATE INDEX idx_channels_community_visibility ON channels (community_id, visibility);
 CREATE INDEX idx_channels_created_by ON channels (community_id, created_by);

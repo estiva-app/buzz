@@ -57,6 +57,18 @@ pub enum Code {
     /// file's first form, a type the file already has, or a file that takes no
     /// other form (§6.15).
     FormMismatch,
+    /// A file listed or placed in the other room of a private team: an inside
+    /// file on its front or on any team the whole company reads, a file
+    /// everyone reads on a private team's inside, a move into or out of either
+    /// room, or a project placed by `buzz-channel` on a team that is not open
+    /// (SPEC §3.1, §3.3).
+    OtherRoom,
+    /// A join, add or remove on a private team's front: its people are its
+    /// team's members (SPEC §3.3).
+    FrontOfTeam,
+    /// A change to a team's visibility: an open team stays open and a private
+    /// team private (SPEC §3.3).
+    VisibilityKept,
 }
 
 impl Code {
@@ -80,6 +92,9 @@ impl Code {
             Self::TypeMismatch => "type-mismatch",
             Self::BadFileId => "bad-file-id",
             Self::FormMismatch => "form-mismatch",
+            Self::OtherRoom => "other-room",
+            Self::FrontOfTeam => "front-of-team",
+            Self::VisibilityKept => "visibility-kept",
         }
     }
 
@@ -118,6 +133,9 @@ impl Code {
             Self::TypeMismatch,
             Self::BadFileId,
             Self::FormMismatch,
+            Self::OtherRoom,
+            Self::FrontOfTeam,
+            Self::VisibilityKept,
         ]
         .into_iter()
         .find(|code| {

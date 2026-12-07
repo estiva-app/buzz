@@ -750,6 +750,59 @@ async fn flag_archived(
     })
 }
 
+/// Refuse what a private team's rooms never take (SPEC §3.3): a member added
+/// to or removed from its front (its people are the team's members), the
+/// front's own settings changed or the front deleted (it follows its team),
+/// and a change of who may read a team (an open team stays open and a private
+/// team private, until turning one into the other is shaped). A group that is
+/// not found is left to the handler's own check; any other failed read
+/// refuses.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+pub(crate) async fn refuse_private_team_change(
+    tenant: &TenantContext,
+    kind: u32,
+    event: &Event,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    let membership = matches!(kind, 9000 | 9001 | 9021 | 9022);
+    if !membership && !matches!(kind, 9002 | 9008) {
+        return Ok(());
+    }
+    let channel = match state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await
+    {
+        Ok(channel) => channel,
+        Err(buzz_db::DbError::ChannelNotFound(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if membership && channel.front_of.is_some() {
+        anyhow::bail!(Code::FrontOfTeam.refuse("add them to the team itself"));
+    }
+    if channel.front_of.is_some() {
+        anyhow::bail!(Code::FrontOfTeam.refuse("change the team itself"));
+    }
+    if kind == 9002 {
+        // Every `visibility` tag, since the edit keeps the last one.
+        let changes = event.tags.iter().any(|t| {
+            let t = t.as_slice();
+            t.first().map(String::as_str) == Some("visibility")
+                && t.get(1).is_some_and(|v| *v != channel.visibility)
+        });
+        if changes
+            && (channel.front.is_some()
+                || channel.front_of.is_some()
+                || holds_folder_state(tenant, state, channel_id).await?)
+        {
+            anyhow::bail!(Code::VisibilityKept
+                .refuse("an open team stays open and a private team stays private"));
+        }
+    }
+    Ok(())
+}
+
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
     tenant: &TenantContext,
@@ -792,6 +845,8 @@ pub async fn validate_admin_event(
     // Extract channel from h tag
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing or invalid h tag"))?;
+
+    refuse_private_team_change(tenant, kind, event, state, channel_id).await?;
 
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
@@ -1542,7 +1597,11 @@ async fn emit_addressable_discovery_event(
     kind: u32,
     tags: Vec<Tag>,
     relay_pubkey_hex: &str,
+    global: bool,
 ) -> anyhow::Result<()> {
+    // `global`: a private team's name and admins are read by the whole company
+    // (SPEC §3), so they are stored where every reader reads, and the
+    // members-only copy a group had before it became a private team is removed.
     // Ensure the new event's created_at is strictly greater than any existing event
     // of the same (kind, pubkey, channel_id). Without this, rapid successive updates
     // (e.g. set topic then set purpose in the same second) can produce events with
@@ -1557,7 +1616,11 @@ async fn emit_addressable_discovery_event(
             .db
             .query_events_for_event_write(&buzz_db::event::EventQuery {
                 kinds: Some(vec![kind as i32]),
-                channel_id: Some(channel_id),
+                // Either place: `channel_id: None` reads every channel and
+                // the global events, narrowed to this group by `d`.
+                channel_id: None,
+                d_tags: Some(vec![channel_id.to_string()]),
+                authors: Some(vec![state.relay_keypair.public_key().to_bytes().to_vec()]),
                 limit: Some(1),
                 ..buzz_db::event::EventQuery::for_community(tenant.community())
             })
@@ -1578,8 +1641,20 @@ async fn emit_addressable_discovery_event(
 
     let (stored, was_inserted) = state
         .db
-        .replace_addressable_event(tenant.community(), &event, Some(channel_id))
+        .replace_addressable_event(tenant.community(), &event, (!global).then_some(channel_id))
         .await?;
+    if global {
+        state
+            .db
+            .soft_delete_group_state_copy(
+                tenant.community(),
+                kind,
+                channel_id,
+                &state.relay_keypair.public_key().to_bytes(),
+                true,
+            )
+            .await?;
+    }
     if was_inserted {
         let kind_u32 = event_kind_u32(&stored.event);
         dispatch_persistent_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, None).await;
@@ -1666,6 +1741,11 @@ pub(crate) async fn validate_folder_command(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     ensure_folder_channel(tenant, state, channel_id).await?;
     if let Some(source) = move_source(event)? {
+        for team in [source, channel_id] {
+            if room_of(tenant, state, team).await? != Room::Open {
+                anyhow::bail!(Code::OtherRoom.refuse("nothing moves into or out of a private team"));
+            }
+        }
         return validate_move(tenant, event, state, source, channel_id).await;
     }
     let listing = read_folder_state(tenant, state, channel_id).await?;
@@ -1683,12 +1763,125 @@ pub(crate) async fn validate_folder_command(
     {
         anyhow::bail!(Code::NotMember.refuse(ONLY_MEMBERS_MARK));
     }
+    // Only what the command puts on the list: taking a file off is never
+    // refused, and one already listed stays as it is.
+    let added: Vec<FolderEntry> = if op == "remove" {
+        Vec::new()
+    } else {
+        named
+            .iter()
+            .filter(|e| !current.iter().any(|c| c.is(e, &holders)))
+            .cloned()
+            .collect()
+    };
+    if let Some(reason) = other_room_refusal(tenant, state, channel_id, &added).await? {
+        anyhow::bail!("{reason}");
+    }
     if let Some(reason) =
         list_change_refusal(tenant, state, event, channel_id, &current, &holders).await?
     {
         anyhow::bail!("{reason}");
     }
     Ok(())
+}
+
+/// Which room of which kind of team a group is (SPEC §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// A team the whole company reads and anyone may join, or any open group.
+    Open,
+    /// A private team, or a private group that becomes one at its first list.
+    Inside,
+    /// A private team's front.
+    Front,
+}
+
+/// The room `channel_id` is.
+pub(crate) async fn room_of(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<Room> {
+    let channel = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?;
+    Ok(if channel.front_of.is_some() {
+        Room::Front
+    } else if channel.visibility != buzz_core::channel::ChannelVisibility::Open.as_str() {
+        Room::Inside
+    } else {
+        Room::Open
+    })
+}
+
+/// Why `entries` cannot go on `channel_id`'s list: a private team's inside or
+/// front lists only the files stored in that room, and no other team lists a
+/// file stored in a private team's inside. Until Publish has its own record, a
+/// thing is made in one room and stays there, and a list never makes it look
+/// readable by people who cannot read it (SPEC §3.1, §3.3).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-team-has-a-front-room-and-an-inside-room.md
+async fn other_room_refusal(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    entries: &[FolderEntry],
+) -> anyhow::Result<Option<String>> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let room = room_of(tenant, state, channel_id).await?;
+    let holders = holders_of_every_id(tenant, state, entries.iter()).await?;
+    for entry in entries {
+        let address = match entry.tag.as_str() {
+            "a" => Some(entry.value.as_str()),
+            _ => holders.address_of(&entry.value),
+        };
+        let home = match address {
+            Some(address) => stored_home_of(tenant, state, address).await?,
+            None => None,
+        };
+        let Some(home) = home else {
+            continue;
+        };
+        let refused = match room {
+            Room::Inside | Room::Front => home != channel_id,
+            Room::Open => room_of(tenant, state, home).await? == Room::Inside,
+        };
+        if refused {
+            return Ok(Some(Code::OtherRoom.refuse(
+                "a file stays where it was made: inside the team, or shared with everyone",
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// The group the file at `address` (`<kind>:<pubkey>:<d>`) is stored in, if
+/// this relay holds it in one.
+async fn stored_home_of(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+) -> anyhow::Result<Option<Uuid>> {
+    let mut parts = address.splitn(3, ':');
+    let (Some(kind), Some(author), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let (Ok(kind), Ok(author)) = (kind.parse::<i32>(), hex::decode(author)) else {
+        return Ok(None);
+    };
+    let found = state
+        .db
+        .query_events_for_event_write(&buzz_db::event::EventQuery {
+            kinds: Some(vec![kind]),
+            authors: Some(vec![author]),
+            d_tags: Some(vec![d.to_string()]),
+            limit: Some(1),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await?;
+    Ok(found.first().and_then(|stored| stored.channel_id))
 }
 
 /// Refuse a group that is never a Folder: a DM, a workflow or system channel.
@@ -2161,19 +2354,21 @@ async fn archive_keeps(
 
 /// Whether the team is archived (SPEC §3.2 `archived`, §6.5): its `kind:9002`
 /// archived it, or the newest `archived` change on its address that carries
-/// its own `h`, from one of its owners or admins, is `true`.
+/// its own `h`, from one of its owners or admins, is `true`. A private team's
+/// front is archived exactly when its team is (SPEC §3).
 async fn team_is_archived(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     team: Uuid,
 ) -> anyhow::Result<bool> {
-    if state
+    let channel = state
         .db
-        .get_channel(tenant.community(), team)
-        .await?
-        .archived_at
-        .is_some()
-    {
+        .get_channel_for_event_write(tenant.community(), team)
+        .await?;
+    if let Some(of) = channel.front_of {
+        return Box::pin(team_is_archived(tenant, state, of)).await;
+    }
+    if channel.archived_at.is_some() {
         return Ok(true);
     }
     let members = state.db.get_members(tenant.community(), team).await?;
@@ -2363,14 +2558,23 @@ async fn another_team_lists(
 }
 
 /// Whether `actor` is on the team's roster with a role that may write, the
-/// same test `decide_member_put` applies to adding someone.
+/// same test `decide_member_put` applies to adding someone. A private team's
+/// front has no roster of its own: its owners are the team's members (SPEC
+/// §3), so the team's roster answers for it.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
 async fn is_posting_member(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
     actor: &[u8],
 ) -> anyhow::Result<bool> {
-    let members = state.db.get_members(tenant.community(), channel_id).await?;
+    let roster = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?
+        .front_of
+        .unwrap_or(channel_id);
+    let members = state.db.get_members(tenant.community(), roster).await?;
     Ok(members.iter().any(|m| {
         m.pubkey == actor
             && m.role
@@ -2550,9 +2754,43 @@ async fn apply_folder_command(
     // state keeps the name it has: moving a file must not blank it.
     let name = existing.as_ref().and_then(folder_name_of);
 
+    // The list that makes a private group a team also makes its front, before
+    // the team's own list is stored, so that list is stored where only its
+    // members read it (SPEC §3). A private team listed before fronts existed
+    // is paired by its next list change the same way.
+    let channel = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?;
+    if channel.front.is_none() && room_of(tenant, state, channel_id).await? == Room::Inside {
+        pair_front(tenant, state, channel_id).await?;
+    }
     emit_folder_state(tenant, state, channel_id, &next, name.as_deref()).await?;
     info!(channel = %channel_id, op = %op, contents = next.len(), "folder command processed");
     Ok(())
+}
+
+/// Give the private team `team_id` its front (or find the one it has), then
+/// publish both: the team's name, admins and members move to where the whole
+/// company reads them, each pointing at the other, and the front gets an empty
+/// list of its own.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+pub(crate) async fn pair_front(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    team_id: Uuid,
+) -> anyhow::Result<Uuid> {
+    let front = state
+        .db
+        .pair_private_team_front(tenant.community(), team_id)
+        .await?;
+    emit_group_discovery_events(tenant, state, front.id).await?;
+    emit_group_discovery_events(tenant, state, team_id).await?;
+    if read_folder_state(tenant, state, front.id).await?.is_none() {
+        emit_folder_state(tenant, state, front.id, &[], None).await?;
+    }
+    info!(team = %team_id, front = %front.id, "private team paired with its front");
+    Ok(front.id)
 }
 
 /// One entry of a Folder's listing: `a` names an old-shape file by its
@@ -2684,10 +2922,32 @@ pub(crate) async fn emit_folder_state(
     name: Option<&str>,
 ) -> anyhow::Result<()> {
     let event = signed_folder_state(tenant, state, channel_id, contents, name).await?;
+    // A private team's list of files is its members' alone: stored in the
+    // team, and the global copy it had before it was paired is removed. Every
+    // other team's list stays global (SPEC §3.1).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    let inside = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?
+        .front
+        .is_some();
     let (stored, was_inserted) = state
         .db
-        .replace_addressable_event(tenant.community(), &event, None)
+        .replace_addressable_event(tenant.community(), &event, inside.then_some(channel_id))
         .await?;
+    if inside {
+        state
+            .db
+            .soft_delete_group_state_copy(
+                tenant.community(),
+                KIND_FOLDER_STATE,
+                channel_id,
+                &state.relay_keypair.public_key().to_bytes(),
+                false,
+            )
+            .await?;
+    }
     if was_inserted {
         dispatch_folder_state(tenant, state, &stored).await;
     }
@@ -2827,6 +3087,7 @@ fn group_members_tags(
 async fn store_group_members_event(
     state: &Arc<AppState>,
     member_snapshot: &mut buzz_db::channel::LockedMemberSnapshot,
+    global: bool,
 ) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
     let group_id = member_snapshot.channel_id().to_string();
     let tags = group_members_tags(
@@ -2857,7 +3118,9 @@ async fn store_group_members_event(
         .custom_created_at(nostr::Timestamp::from(ts))
         .sign_with_keys(&state.relay_keypair)
         .map_err(|error| anyhow::anyhow!("failed to sign member snapshot: {error}"))?;
-    let (stored, inserted) = member_snapshot.replace_member_event(&event).await?;
+    let (stored, inserted) = member_snapshot
+        .replace_member_event_stored(&event, global)
+        .await?;
     Ok(inserted.then_some(stored))
 }
 
@@ -2904,6 +3167,10 @@ pub async fn emit_group_discovery_events(
 
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
+    // A private team's name, lock, admins and members are read by the whole
+    // company; what is stored in it, by its members (SPEC §3).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    let global = channel.front.is_some();
 
     {
         let tags = buzz_db::channel::group_metadata_tags(&channel, &members)
@@ -2917,6 +3184,7 @@ pub async fn emit_group_discovery_events(
             KIND_NIP29_GROUP_METADATA,
             tags,
             &relay_pubkey_hex,
+            global,
         )
         .await?;
     }
@@ -2938,6 +3206,7 @@ pub async fn emit_group_discovery_events(
             KIND_NIP29_GROUP_ADMINS,
             tags,
             &relay_pubkey_hex,
+            global,
         )
         .await?;
     }
@@ -2950,9 +3219,20 @@ pub async fn emit_group_discovery_events(
         .db
         .lock_member_snapshot(tenant.community(), channel_id, &relay_pubkey)
         .await?;
-    let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+    let stored_members = store_group_members_event(state, &mut member_snapshot, global).await?;
     member_snapshot.release().await?;
     dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
+
+    // A private team's rename or archive is its front's too (SPEC §3.3).
+    if let Some(front) = channel.front {
+        if state
+            .db
+            .follow_team_on_front(tenant.community(), front)
+            .await?
+        {
+            Box::pin(emit_group_discovery_events(tenant, state, front)).await?;
+        }
+    }
 
     Ok(())
 }
@@ -4154,12 +4434,65 @@ async fn handle_delete_group(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
+    // A private team's front goes with it, and so do its name, admins and
+    // members, which are stored where the whole company reads them and which
+    // the per-channel sweep below cannot reach (SPEC §3.3).
+    let front = match state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await
+    {
+        Ok(channel) => channel.front,
+        Err(buzz_db::DbError::ChannelNotFound(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
+
     // Soft-delete the channel.
     let deleted = state
         .db
         .soft_delete_channel(tenant.community(), channel_id)
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
+
+    // The team is already deleted: a failure here is logged and the sweep
+    // and cache flush below still run, as they do for their own failures.
+    if let Some(front) = front {
+        let relay = state.relay_keypair.public_key().to_bytes();
+        let cleanup = async {
+            for kind in [
+                KIND_NIP29_GROUP_METADATA,
+                KIND_NIP29_GROUP_ADMINS,
+                KIND_NIP29_GROUP_MEMBERS,
+            ] {
+                state
+                    .db
+                    .soft_delete_group_state_copy(
+                        tenant.community(),
+                        kind,
+                        channel_id,
+                        &relay,
+                        false,
+                    )
+                    .await?;
+            }
+            state
+                .db
+                .soft_delete_channel(tenant.community(), front)
+                .await?;
+            state
+                .db
+                .soft_delete_discovery_events(tenant.community(), front, &relay)
+                .await?;
+            state
+                .db
+                .soft_delete_folder_state(tenant.community(), front, &relay)
+                .await?;
+            Ok::<(), buzz_db::DbError>(())
+        };
+        if let Err(e) = cleanup.await {
+            warn!(channel = %channel_id, front = %front, "removing a private team's front failed: {e}");
+        }
+    }
 
     if !deleted {
         warn!(channel = %channel_id, "channel already deleted or not found");
@@ -5480,6 +5813,13 @@ pub async fn reconcile_large_channel_member_snapshots(
     for candidate in candidates {
         let result = async {
             let channel_id = candidate.channel_id;
+            // A private team's roster is stored where the whole company reads it.
+            let global = state
+                .db
+                .get_channel_for_event_write(candidate.community_id, channel_id)
+                .await?
+                .front
+                .is_some();
             // Hold the membership-writer lock from roster capture through
             // replacement. Otherwise a rolling deployment can publish stale
             // roster A after another relay commits and publishes roster B.
@@ -5488,7 +5828,8 @@ pub async fn reconcile_large_channel_member_snapshots(
                 .lock_member_snapshot(candidate.community_id, channel_id, &relay_pubkey.to_bytes())
                 .await?;
             let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
-            let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+            let stored_members =
+                store_group_members_event(state, &mut member_snapshot, global).await?;
             member_snapshot.release().await?;
             dispatch_group_members_event(&tenant, state, stored_members, &relay_pubkey_hex).await;
             Ok::<bool, anyhow::Error>(true)

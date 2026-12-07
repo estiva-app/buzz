@@ -76,7 +76,7 @@ pub async fn find_dm_by_participants(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, company
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, company, front, front_of
         FROM channels
         WHERE community_id = $1
           AND participant_hash = $2
@@ -142,7 +142,7 @@ pub async fn create_dm(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, company
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, company, front, front_of
         FROM channels
         WHERE community_id = $1
           AND participant_hash = $2
@@ -212,7 +212,7 @@ pub async fn create_dm(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, company
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -536,6 +536,8 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
         join_role: row.try_get("join_role")?,
         unlisted: row.try_get("unlisted")?,
         company: row.try_get("company")?,
+        front: row.try_get("front")?,
+        front_of: row.try_get("front_of")?,
     })
 }
 

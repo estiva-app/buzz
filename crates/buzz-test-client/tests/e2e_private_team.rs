@@ -279,6 +279,36 @@ async fn a_private_teams_rooms_refuse_what_would_show_inside_outside() {
         "other-room",
     )
     .await;
+    // The same file named by its id rather than its address.
+    for room in [&front, &open] {
+        refused_with(
+            &member,
+            1852,
+            &[&["h", room], &["op", "add"], &["o", &topic]],
+            "other-room",
+        )
+        .await;
+    }
+    // A private group with no list yet, and so no front, is not open either.
+    let unlisted = Uuid::new_v4().to_string();
+    accepted(
+        &member,
+        9007,
+        &[
+            &["h", &unlisted],
+            &["name", "pri2-unlisted"],
+            &["visibility", "private"],
+        ],
+    )
+    .await;
+    let q = Uuid::new_v4().to_string();
+    refused_with(
+        &member,
+        30850,
+        &[&["d", &q], &["name", "x"], &["buzz-channel", &unlisted]],
+        "other-room",
+    )
+    .await;
     // A project placed by `buzz-channel` on the private team.
     let p = Uuid::new_v4().to_string();
     refused_with(
@@ -297,11 +327,95 @@ async fn a_private_teams_rooms_refuse_what_would_show_inside_outside() {
         "front-of-team",
     )
     .await;
+    for kind in [9001, 9022] {
+        refused_with(
+            &member,
+            kind,
+            &[&["h", &front], &["p", &member.public_key().to_hex()]],
+            "front-of-team",
+        )
+        .await;
+    }
+    // The front follows its team: nobody renames or deletes it on its own.
+    refused_with(
+        &member,
+        9002,
+        &[&["h", &front], &["name", "elsewhere"]],
+        "front-of-team",
+    )
+    .await;
+    refused_with(&member, 9008, &[&["h", &front]], "front-of-team").await;
+    // A project placed by `buzz-channel` on a private team, wherever the tag
+    // sits among others (an issue always carries `h`).
+    let i = Uuid::new_v4().to_string();
+    refused_with(
+        &member,
+        30850,
+        &[
+            &["d", &i],
+            &["name", "x"],
+            &["buzz-channel", &open],
+            &["buzz-channel", &t],
+        ],
+        "other-room",
+    )
+    .await;
+    // Someone outside writes nothing on the front.
+    let theirs = Uuid::new_v4().to_string();
+    refused_with(
+        &outsider,
+        30840,
+        &[&["d", &theirs], &["h", &front], &["title", "Not theirs"]],
+        "not-member",
+    )
+    .await;
+    refused_with(
+        &outsider,
+        1852,
+        &[&["h", &front], &["op", "set"]],
+        "not-member",
+    )
+    .await;
+    // The front's owners are the team's members: a member marks a topic on
+    // the front, and someone outside may not.
+    let shared = Uuid::new_v4().to_string();
+    accepted(
+        &member,
+        30840,
+        &[&["d", &shared], &["h", &front], &["title", "Shared topic"]],
+    )
+    .await;
+    let shared = format!("30840:{}:{shared}", member.public_key().to_hex());
+    refused_with(
+        &outsider,
+        1852,
+        &[&["h", &front], &["op", "add"], &["a", &shared, "", "space"]],
+        "not-member",
+    )
+    .await;
+    accepted(
+        &member,
+        1852,
+        &[&["h", &front], &["op", "add"], &["a", &shared, "", "space"]],
+    )
+    .await;
     // An open team stays open, a private team private.
     refused_with(
         &member,
         9002,
         &[&["h", &t], &["visibility", "open"]],
+        "visibility-kept",
+    )
+    .await;
+    // The edit keeps the last tag, so every one is read.
+    refused_with(
+        &member,
+        9002,
+        &[
+            &["h", &t],
+            &["visibility", "private"],
+            &["visibility", "open"],
+        ],
         "visibility-kept",
     )
     .await;
@@ -322,4 +436,22 @@ async fn a_private_teams_rooms_refuse_what_would_show_inside_outside() {
     // And someone outside still cannot join the team itself.
     let (status, body) = publish(&outsider, 9021, &[&["h", &t]], "").await;
     assert_ne!(status, 200, "{body}");
+    // Deleting a team that never held a file takes its front, name and
+    // members with it.
+    let empty = team(&member, "private").await;
+    let its_front =
+        has_tag(&one(&member, 39000, &empty).await.expect("team"), "front").expect("front");
+    accepted(&member, 9008, &[&["h", &empty]]).await;
+    assert!(
+        one(&outsider, 39000, &its_front).await.is_none(),
+        "the front is gone"
+    );
+    assert!(
+        one(&outsider, 39000, &empty).await.is_none(),
+        "the team's name is gone"
+    );
+    assert!(
+        one(&outsider, 39002, &empty).await.is_none(),
+        "its members are gone"
+    );
 }

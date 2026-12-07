@@ -1715,14 +1715,15 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
     let rows = sqlx::query(
         r#"
         WITH large_rosters AS (
-            SELECT cm.community_id, cm.channel_id, COUNT(*) AS member_count
+            SELECT cm.community_id, cm.channel_id,
+                   (ch.front IS NOT NULL) AS global_roster, COUNT(*) AS member_count
             FROM channel_members cm
             JOIN channels ch
               ON ch.community_id = cm.community_id
              AND ch.id = cm.channel_id
              AND ch.deleted_at IS NULL
             WHERE cm.removed_at IS NULL
-            GROUP BY cm.community_id, cm.channel_id
+            GROUP BY cm.community_id, cm.channel_id, ch.front
             HAVING COUNT(*) > $1
         )
         SELECT lr.community_id, community.host, lr.channel_id, lr.member_count
@@ -1736,7 +1737,10 @@ pub async fn list_large_channel_rosters_needing_reconciliation(
             SELECT roster.tags
             FROM events roster
             WHERE roster.community_id = lr.community_id
-              AND roster.channel_id = lr.channel_id
+              -- A private team's roster is stored where everyone reads it.
+              AND CASE WHEN lr.global_roster
+                       THEN roster.channel_id IS NULL AND roster.d_tag = lr.channel_id::text
+                       ELSE roster.channel_id = lr.channel_id END
               AND roster.kind = 39002
               AND roster.pubkey = $2
               AND roster.deleted_at IS NULL
@@ -3440,15 +3444,29 @@ mod postgres_tests {
     }
 
     /// Seed a channel whose roster (owner + one member) has diverged from its
-    /// live relay-authored kind-39002 snapshot (owner only).
+    /// live relay-authored kind-39002 snapshot (owner only). A private team's
+    /// snapshot is stored where everyone reads it, with no channel.
     async fn seed_divergent_roster(pool: &PgPool, community_id: Uuid, relay_pubkey: &[u8]) -> Uuid {
+        seed_divergent_roster_of(pool, community_id, relay_pubkey, false).await
+    }
+
+    async fn seed_divergent_roster_of(
+        pool: &PgPool,
+        community_id: Uuid,
+        relay_pubkey: &[u8],
+        private_team: bool,
+    ) -> Uuid {
         let creator = random_pubkey();
         let channel = create_test_channel(
             pool,
             community_id,
             "divergent-roster",
             ChannelType::Stream,
-            ChannelVisibility::Open,
+            if private_team {
+                ChannelVisibility::Private
+            } else {
+                ChannelVisibility::Open
+            },
             None,
             &creator,
             None,
@@ -3471,11 +3489,19 @@ mod postgres_tests {
         .bind(relay_pubkey)
         .bind(tags)
         .bind(vec![0u8; 64])
-        .bind(channel.id)
+        .bind((!private_team).then_some(channel.id))
         .bind(channel.id.to_string())
         .execute(pool)
         .await
         .expect("insert roster snapshot");
+        if private_team {
+            sqlx::query("UPDATE channels SET front = $2 WHERE id = $1")
+                .bind(channel.id)
+                .bind(Uuid::new_v4())
+                .execute(pool)
+                .await
+                .expect("pair the team");
+        }
         sqlx::query(
             "INSERT INTO channel_members (community_id, channel_id, pubkey, role, joined_at) \
              VALUES ($1, $2, $3, 'member', NOW())",
@@ -3529,6 +3555,27 @@ mod postgres_tests {
             found,
             vec![(CommunityId::from_uuid(active_community), active_channel)],
             "only the active community's divergent roster may be reconciled"
+        );
+    }
+
+    /// A private team's roster is stored where everyone reads it, so a stale
+    /// one is found there and reconciled like any other.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_private_teams_stale_roster_is_reconciled_where_everyone_reads_it() {
+        let pool = setup_pool().await;
+        let relay_pubkey = random_pubkey();
+        let community_id = make_test_community(&pool).await;
+        let team = seed_divergent_roster_of(&pool, community_id, &relay_pubkey, true).await;
+        let candidates = list_large_channel_rosters_needing_reconciliation(&pool, 1, &relay_pubkey)
+            .await
+            .expect("list candidates");
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.community_id == CommunityId::from_uuid(community_id)
+                    && c.channel_id == team),
+            "the private team's stale roster is a candidate"
         );
     }
 

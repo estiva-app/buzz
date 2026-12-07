@@ -751,10 +751,12 @@ async fn flag_archived(
 }
 
 /// Refuse what a private team's rooms never take (SPEC §3.3): a member added
-/// to or removed from its front (its people are the team's members), a
-/// change of who may read a team (an open team stays open and a private team
-/// private, until turning one into the other is shaped), and either for a
-/// front's own visibility.
+/// to or removed from its front (its people are the team's members), the
+/// front's own settings changed or the front deleted (it follows its team),
+/// and a change of who may read a team (an open team stays open and a private
+/// team private, until turning one into the other is shaped). A group that is
+/// not found is left to the handler's own check; any other failed read
+/// refuses.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
 pub(crate) async fn refuse_private_team_change(
     tenant: &TenantContext,
@@ -764,23 +766,31 @@ pub(crate) async fn refuse_private_team_change(
     channel_id: Uuid,
 ) -> anyhow::Result<()> {
     let membership = matches!(kind, 9000 | 9001 | 9021 | 9022);
-    if !membership && kind != 9002 {
+    if !membership && !matches!(kind, 9002 | 9008) {
         return Ok(());
     }
-    let Ok(channel) = state
+    let channel = match state
         .db
         .get_channel_for_event_write(tenant.community(), channel_id)
         .await
-    else {
-        return Ok(());
+    {
+        Ok(channel) => channel,
+        Err(buzz_db::DbError::ChannelNotFound(_)) => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
     if membership && channel.front_of.is_some() {
-        anyhow::bail!(Code::FrontOfTeam
-            .refuse("a private team's front has no members of its own: add people to the team"));
+        anyhow::bail!(Code::FrontOfTeam.refuse("add them to the team itself"));
+    }
+    if channel.front_of.is_some() {
+        anyhow::bail!(Code::FrontOfTeam.refuse("change the team itself"));
     }
     if kind == 9002 {
-        let asked = extract_tag_value(event, "visibility");
-        let changes = asked.is_some_and(|v| v != channel.visibility);
+        // Every `visibility` tag, since the edit keeps the last one.
+        let changes = event.tags.iter().any(|t| {
+            let t = t.as_slice();
+            t.first().map(String::as_str) == Some("visibility")
+                && t.get(1).is_some_and(|v| *v != channel.visibility)
+        });
         if changes
             && (channel.front.is_some()
                 || channel.front_of.is_some()
@@ -1733,16 +1743,10 @@ pub(crate) async fn validate_folder_command(
     if let Some(source) = move_source(event)? {
         for team in [source, channel_id] {
             if room_of(tenant, state, team).await? != Room::Open {
-                anyhow::bail!(Code::OtherRoom
-                    .refuse("nothing moves into or out of a private team or its front"));
+                anyhow::bail!(Code::OtherRoom.refuse("nothing moves into or out of a private team"));
             }
         }
         return validate_move(tenant, event, state, source, channel_id).await;
-    }
-    if let Some(reason) =
-        other_room_refusal(tenant, state, channel_id, &folder_entries(event)).await?
-    {
-        anyhow::bail!("{reason}");
     }
     let listing = read_folder_state(tenant, state, channel_id).await?;
     if listing.is_none()
@@ -1758,6 +1762,20 @@ pub(crate) async fn validate_folder_command(
         && !is_posting_member(tenant, state, channel_id, &event.pubkey.to_bytes()).await?
     {
         anyhow::bail!(Code::NotMember.refuse(ONLY_MEMBERS_MARK));
+    }
+    // Only what the command puts on the list: taking a file off is never
+    // refused, and one already listed stays as it is.
+    let added: Vec<FolderEntry> = if op == "remove" {
+        Vec::new()
+    } else {
+        named
+            .iter()
+            .filter(|e| !current.iter().any(|c| c.is(e, &holders)))
+            .cloned()
+            .collect()
+    };
+    if let Some(reason) = other_room_refusal(tenant, state, channel_id, &added).await? {
+        anyhow::bail!("{reason}");
     }
     if let Some(reason) =
         list_change_refusal(tenant, state, event, channel_id, &current, &holders).await?
@@ -1832,7 +1850,7 @@ async fn other_room_refusal(
         };
         if refused {
             return Ok(Some(Code::OtherRoom.refuse(
-                "a private team's file is listed only in the room it is stored in",
+                "a file stays where it was made: inside the team, or shared with everyone",
             )));
         }
     }
@@ -2336,19 +2354,21 @@ async fn archive_keeps(
 
 /// Whether the team is archived (SPEC §3.2 `archived`, §6.5): its `kind:9002`
 /// archived it, or the newest `archived` change on its address that carries
-/// its own `h`, from one of its owners or admins, is `true`.
+/// its own `h`, from one of its owners or admins, is `true`. A private team's
+/// front is archived exactly when its team is (SPEC §3).
 async fn team_is_archived(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     team: Uuid,
 ) -> anyhow::Result<bool> {
-    if state
+    let channel = state
         .db
         .get_channel_for_event_write(tenant.community(), team)
-        .await?
-        .archived_at
-        .is_some()
-    {
+        .await?;
+    if let Some(of) = channel.front_of {
+        return Box::pin(team_is_archived(tenant, state, of)).await;
+    }
+    if channel.archived_at.is_some() {
         return Ok(true);
     }
     let members = state.db.get_members(tenant.community(), team).await?;
@@ -2538,14 +2558,23 @@ async fn another_team_lists(
 }
 
 /// Whether `actor` is on the team's roster with a role that may write, the
-/// same test `decide_member_put` applies to adding someone.
+/// same test `decide_member_put` applies to adding someone. A private team's
+/// front has no roster of its own: its owners are the team's members (SPEC
+/// §3), so the team's roster answers for it.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
 async fn is_posting_member(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
     actor: &[u8],
 ) -> anyhow::Result<bool> {
-    let members = state.db.get_members(tenant.community(), channel_id).await?;
+    let roster = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?
+        .front_of
+        .unwrap_or(channel_id);
+    let members = state.db.get_members(tenant.community(), roster).await?;
     Ok(members.iter().any(|m| {
         m.pubkey == actor
             && m.role
@@ -4408,12 +4437,15 @@ async fn handle_delete_group(
     // A private team's front goes with it, and so do its name, admins and
     // members, which are stored where the whole company reads them and which
     // the per-channel sweep below cannot reach (SPEC §3.3).
-    let front = state
+    let front = match state
         .db
         .get_channel_for_event_write(tenant.community(), channel_id)
         .await
-        .ok()
-        .and_then(|channel| channel.front);
+    {
+        Ok(channel) => channel.front,
+        Err(buzz_db::DbError::ChannelNotFound(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
 
     // Soft-delete the channel.
     let deleted = state
@@ -4422,30 +4454,44 @@ async fn handle_delete_group(
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
 
+    // The team is already deleted: a failure here is logged and the sweep
+    // and cache flush below still run, as they do for their own failures.
     if let Some(front) = front {
         let relay = state.relay_keypair.public_key().to_bytes();
-        for kind in [
-            KIND_NIP29_GROUP_METADATA,
-            KIND_NIP29_GROUP_ADMINS,
-            KIND_NIP29_GROUP_MEMBERS,
-        ] {
+        let cleanup = async {
+            for kind in [
+                KIND_NIP29_GROUP_METADATA,
+                KIND_NIP29_GROUP_ADMINS,
+                KIND_NIP29_GROUP_MEMBERS,
+            ] {
+                state
+                    .db
+                    .soft_delete_group_state_copy(
+                        tenant.community(),
+                        kind,
+                        channel_id,
+                        &relay,
+                        false,
+                    )
+                    .await?;
+            }
             state
                 .db
-                .soft_delete_group_state_copy(tenant.community(), kind, channel_id, &relay, false)
+                .soft_delete_channel(tenant.community(), front)
                 .await?;
+            state
+                .db
+                .soft_delete_discovery_events(tenant.community(), front, &relay)
+                .await?;
+            state
+                .db
+                .soft_delete_folder_state(tenant.community(), front, &relay)
+                .await?;
+            Ok::<(), buzz_db::DbError>(())
+        };
+        if let Err(e) = cleanup.await {
+            warn!(channel = %channel_id, front = %front, "removing a private team's front failed: {e}");
         }
-        state
-            .db
-            .soft_delete_channel(tenant.community(), front)
-            .await?;
-        state
-            .db
-            .soft_delete_discovery_events(tenant.community(), front, &relay)
-            .await?;
-        state
-            .db
-            .soft_delete_folder_state(tenant.community(), front, &relay)
-            .await?;
     }
 
     if !deleted {

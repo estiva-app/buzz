@@ -1117,6 +1117,22 @@ pub(crate) async fn check_channel_membership(
             Err(e) => return Err(format!("error: database error: {e}")),
         },
     };
+    // A private team's front has no roster: its owners are the team's
+    // members, so whoever may write in the team writes on its front, and
+    // nobody else does (SPEC §3). Anyone opens it, as any open group; a
+    // membership change on it is refused by its own check.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    if let (Some(team), ChannelWrite::Post) = (channel.front_of, write) {
+        return Box::pin(check_channel_membership(
+            community_id,
+            state,
+            team,
+            pubkey_bytes,
+            None,
+            write,
+        ))
+        .await;
+    }
     if !is_member && channel.visibility != "open" {
         return Err(Code::NotMember.refuse(NOT_A_CHANNEL_MEMBER));
     }
@@ -3580,31 +3596,37 @@ async fn ingest_event_inner(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
-    // A project placed by `buzz-channel` (no `h`) is stored where the whole
-    // company reads it, so it may name only a team the whole company reads.
-    // A private team's project is stored in it with `h` (SPEC §3.1, §7.3).
+    // A file placed by `buzz-channel` is read by whoever reads where it is
+    // stored, so each `buzz-channel` may name only a team the whole company
+    // reads, or the team the file is stored in by `h`. A private team's
+    // project is stored in it with `h` (SPEC §3.1, §7.3).
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-team-has-a-front-room-and-an-inside-room.md
-    if kind_u32 == KIND_LL_PROJECT && channel_id.is_none() {
-        let placed = event
-            .tags
-            .iter()
-            .find(|t| t.kind().to_string() == "buzz-channel")
-            .and_then(|t| t.content())
-            .and_then(|v| Uuid::parse_str(v).ok());
-        if let Some(team) = placed {
-            if let Ok(channel) = state
-                .db
-                .get_channel_for_event_write(tenant.community(), team)
-                .await
-            {
-                if channel.visibility != "open" {
-                    return Err(IngestError::Rejected(
-                        buzz_core::refusal::Code::OtherRoom.refuse(
-                            "a private team's project is stored in the team: place it with h",
-                        ),
-                    ));
-                }
+    for team in event
+        .tags
+        .iter()
+        .filter(|t| t.kind().to_string() == "buzz-channel")
+        .filter_map(|t| t.content())
+        .filter_map(|v| Uuid::parse_str(v).ok())
+        .filter(|team| Some(*team) != channel_id)
+    {
+        let visibility = match state
+            .db
+            .get_channel_for_event_write(tenant.community(), team)
+            .await
+        {
+            Ok(channel) => channel.visibility,
+            Err(buzz_db::DbError::ChannelNotFound(_)) => continue,
+            Err(e) => {
+                return Err(IngestError::Internal(format!(
+                    "error: reading the team a file names: {e}"
+                )))
             }
+        };
+        if visibility != "open" {
+            return Err(IngestError::Rejected(
+                buzz_core::refusal::Code::OtherRoom
+                    .refuse("a private team keeps its projects inside the team"),
+            ));
         }
     }
 

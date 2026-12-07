@@ -3592,11 +3592,17 @@ async fn ingest_event_inner(
             .and_then(|t| t.content())
             .and_then(|v| Uuid::parse_str(v).ok());
         if let Some(team) = placed {
-            if let Ok(channel) = state.db.get_channel(tenant.community(), team).await {
+            if let Ok(channel) = state
+                .db
+                .get_channel_for_event_write(tenant.community(), team)
+                .await
+            {
                 if channel.visibility != "open" {
-                    return Err(IngestError::Rejected(buzz_core::refusal::Code::OtherRoom.refuse(
-                        "a private team's project is stored in the team: place it with h",
-                    )));
+                    return Err(IngestError::Rejected(
+                        buzz_core::refusal::Code::OtherRoom.refuse(
+                            "a private team's project is stored in the team: place it with h",
+                        ),
+                    ));
                 }
             }
         }

@@ -1653,7 +1653,9 @@ impl Db {
         .ok_or_else(|| DbError::NotFound(format!("team {team_id}")))?;
         let (name, created_by, visibility, existing) = team;
         if visibility != ChannelVisibility::Private.as_str() {
-            return Err(DbError::InvalidData("only a private team has a front".into()));
+            return Err(DbError::InvalidData(
+                "only a private team has a front".into(),
+            ));
         }
         let front_id = match existing {
             Some(front_id) => front_id,
@@ -2103,20 +2105,46 @@ mod group_metadata_tag_tests {
     }
 
     /// `unlisted` is a bare flag, published as stored for either visibility,
-    /// and absent for a listed channel. It never adds NIP-29 `hidden`: an
-    /// unlisted channel's metadata stays readable by id.
+    /// and absent for a listed channel. It never changes NIP-29 `hidden`,
+    /// which only a private group that is not a team with a front carries.
     #[test]
     fn publishes_the_unlisted_flag_as_stored() {
         let unlisted = vec!["unlisted".to_string()];
         let hidden = vec!["hidden".to_string()];
         for visibility in ["open", "private"] {
             let mut channel = channel(visibility, "member");
-            assert!(!group_metadata_tags(&channel, &[]).contains(&unlisted));
+            let listed = group_metadata_tags(&channel, &[]);
+            assert!(!listed.contains(&unlisted));
             channel.unlisted = true;
             let tags = group_metadata_tags(&channel, &[]);
             assert!(tags.contains(&unlisted), "{visibility}");
-            assert!(!tags.contains(&hidden), "{visibility}");
+            assert_eq!(
+                tags.contains(&hidden),
+                listed.contains(&hidden),
+                "{visibility}"
+            );
+            assert_eq!(tags.contains(&hidden), visibility == "private");
         }
+    }
+
+    /// A private team is not hidden: everyone reads its name, lock and
+    /// members, and its metadata points at its front. The front points back
+    /// and is closed (SPEC §3).
+    #[test]
+    fn a_private_team_and_its_front_point_at_each_other_and_neither_is_hidden() {
+        let hidden = vec!["hidden".to_string()];
+        let mut team = channel("private", "member");
+        let front_id = Uuid::new_v4();
+        team.front = Some(front_id);
+        let tags = group_metadata_tags(&team, &[]);
+        assert!(!tags.contains(&hidden), "{tags:?}");
+        assert!(tags.contains(&vec!["front".to_string(), front_id.to_string()]));
+        let mut front = channel("open", "member");
+        front.front_of = Some(team.id);
+        let tags = group_metadata_tags(&front, &[]);
+        assert!(tags.contains(&vec!["front-of".to_string(), team.id.to_string()]));
+        assert!(tags.contains(&vec!["closed".to_string()]));
+        assert!(!tags.contains(&hidden));
     }
 
     /// Private system channels are hidden, like DMs; open ones are not.

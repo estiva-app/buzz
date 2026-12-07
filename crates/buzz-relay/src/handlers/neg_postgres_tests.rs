@@ -625,7 +625,8 @@ async fn a_file_list_catches_up_as_the_list_read_answers_it() {
     let (d3, root3) = file_in(&f, &owner, &a, "three", t).await;
     let (d_b, root_b) = file_in(&f, &owner, &b, "in b", t).await;
     let title1 = change(&a, &d1, "title", "one, renamed", &root1, t + 1).await;
-    let title_b = change(&b, &d_b, "title", "in b, renamed", &root_b, t + 1).await;    let text2 = change(
+    let title_b = change(&b, &d_b, "title", "in b, renamed", &root_b, t + 1).await;
+    let text2 = change(
         &a,
         &d2,
         buzz_core::fields::TEXT_FIELD,

@@ -889,10 +889,16 @@ const GUARDED_WRITE_FUNCTION_EXCEPTIONS: [&str; 2] = [
     "pub async fn verify_channel_roster_fence_behavior(",
 ];
 
-const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
-    "pub async fn replace_member_event(",
-    "pub async fn lock_member_snapshot(",
-)];
+const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 2] = [
+    (
+        "pub async fn replace_member_event(",
+        "pub async fn lock_member_snapshot(",
+    ),
+    (
+        "pub async fn replace_member_event_stored(",
+        "pub async fn lock_member_snapshot(",
+    ),
+];
 
 fn production_contains_guarded_write(production_source: &str) -> bool {
     GUARDED_TABLE_WRITE_MARKERS

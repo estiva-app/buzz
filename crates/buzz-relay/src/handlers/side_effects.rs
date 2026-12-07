@@ -767,13 +767,16 @@ pub(crate) async fn refuse_private_team_change(
     if !membership && kind != 9002 {
         return Ok(());
     }
-    let Ok(channel) = state.db.get_channel(tenant.community(), channel_id).await else {
+    let Ok(channel) = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await
+    else {
         return Ok(());
     };
     if membership && channel.front_of.is_some() {
-        anyhow::bail!(Code::FrontOfTeam.refuse(
-            "a private team's front has no members of its own: add people to the team"
-        ));
+        anyhow::bail!(Code::FrontOfTeam
+            .refuse("a private team's front has no members of its own: add people to the team"));
     }
     if kind == 9002 {
         let asked = extract_tag_value(event, "visibility");
@@ -783,9 +786,8 @@ pub(crate) async fn refuse_private_team_change(
                 || channel.front_of.is_some()
                 || holds_folder_state(tenant, state, channel_id).await?)
         {
-            anyhow::bail!(Code::VisibilityKept.refuse(
-                "an open team stays open and a private team stays private"
-            ));
+            anyhow::bail!(Code::VisibilityKept
+                .refuse("an open team stays open and a private team stays private"));
         }
     }
     Ok(())
@@ -1731,14 +1733,15 @@ pub(crate) async fn validate_folder_command(
     if let Some(source) = move_source(event)? {
         for team in [source, channel_id] {
             if room_of(tenant, state, team).await? != Room::Open {
-                anyhow::bail!(Code::OtherRoom.refuse(
-                    "nothing moves into or out of a private team or its front"
-                ));
+                anyhow::bail!(Code::OtherRoom
+                    .refuse("nothing moves into or out of a private team or its front"));
             }
         }
         return validate_move(tenant, event, state, source, channel_id).await;
     }
-    if let Some(reason) = other_room_refusal(tenant, state, channel_id, &folder_entries(event)).await? {
+    if let Some(reason) =
+        other_room_refusal(tenant, state, channel_id, &folder_entries(event)).await?
+    {
         anyhow::bail!("{reason}");
     }
     let listing = read_folder_state(tenant, state, channel_id).await?;
@@ -1781,7 +1784,10 @@ pub(crate) async fn room_of(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<Room> {
-    let channel = state.db.get_channel(tenant.community(), channel_id).await?;
+    let channel = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?;
     Ok(if channel.front_of.is_some() {
         Room::Front
     } else if channel.visibility != buzz_core::channel::ChannelVisibility::Open.as_str() {
@@ -2338,7 +2344,7 @@ async fn team_is_archived(
 ) -> anyhow::Result<bool> {
     if state
         .db
-        .get_channel(tenant.community(), team)
+        .get_channel_for_event_write(tenant.community(), team)
         .await?
         .archived_at
         .is_some()
@@ -2723,7 +2729,10 @@ async fn apply_folder_command(
     // the team's own list is stored, so that list is stored where only its
     // members read it (SPEC §3). A private team listed before fronts existed
     // is paired by its next list change the same way.
-    let channel = state.db.get_channel(tenant.community(), channel_id).await?;
+    let channel = state
+        .db
+        .get_channel_for_event_write(tenant.community(), channel_id)
+        .await?;
     if channel.front.is_none() && room_of(tenant, state, channel_id).await? == Room::Inside {
         pair_front(tenant, state, channel_id).await?;
     }
@@ -2890,7 +2899,7 @@ pub(crate) async fn emit_folder_state(
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
     let inside = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel_for_event_write(tenant.community(), channel_id)
         .await?
         .front
         .is_some();
@@ -3187,7 +3196,11 @@ pub async fn emit_group_discovery_events(
 
     // A private team's rename or archive is its front's too (SPEC §3.3).
     if let Some(front) = channel.front {
-        if state.db.follow_team_on_front(tenant.community(), front).await? {
+        if state
+            .db
+            .follow_team_on_front(tenant.community(), front)
+            .await?
+        {
             Box::pin(emit_group_discovery_events(tenant, state, front)).await?;
         }
     }
@@ -4397,7 +4410,7 @@ async fn handle_delete_group(
     // the per-channel sweep below cannot reach (SPEC §3.3).
     let front = state
         .db
-        .get_channel(tenant.community(), channel_id)
+        .get_channel_for_event_write(tenant.community(), channel_id)
         .await
         .ok()
         .and_then(|channel| channel.front);
@@ -4421,7 +4434,10 @@ async fn handle_delete_group(
                 .soft_delete_group_state_copy(tenant.community(), kind, channel_id, &relay, false)
                 .await?;
         }
-        state.db.soft_delete_channel(tenant.community(), front).await?;
+        state
+            .db
+            .soft_delete_channel(tenant.community(), front)
+            .await?;
         state
             .db
             .soft_delete_discovery_events(tenant.community(), front, &relay)
@@ -5754,7 +5770,7 @@ pub async fn reconcile_large_channel_member_snapshots(
             // A private team's roster is stored where the whole company reads it.
             let global = state
                 .db
-                .get_channel(candidate.community_id, channel_id)
+                .get_channel_for_event_write(candidate.community_id, channel_id)
                 .await?
                 .front
                 .is_some();

@@ -624,12 +624,7 @@ impl LockedMemberSnapshot {
         // member's feed should carry it.
         crate::insert_mentions_in_transaction(&mut self.tx, event, Some(channel_id)).await?;
         Ok((
-            buzz_core::StoredEvent::with_received_at(
-                event.clone(),
-                received_at,
-                stored_in,
-                true,
-            ),
+            buzz_core::StoredEvent::with_received_at(event.clone(), received_at, stored_in, true),
             true,
         ))
     }

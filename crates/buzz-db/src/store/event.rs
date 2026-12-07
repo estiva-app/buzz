@@ -3000,6 +3000,49 @@ impl Db {
         Ok(result.rows_affected())
     }
 
+    /// Soft-delete the relay's copies of a group-state event (`kind` with `d` =
+    /// `group_id`) stored in the place a private team no longer keeps it:
+    /// in the group when `in_group`, else globally. A group that becomes a
+    /// private team moves its name, admins and roster to where the whole
+    /// company reads them, and its list of files to where only its members do
+    /// (SPEC §3); the copy left behind would otherwise be read beside the new
+    /// one.
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    #[datastore_span(name = "soft_delete_group_state_copy", system = "postgresql")]
+    pub async fn soft_delete_group_state_copy(
+        &self,
+        community_id: CommunityId,
+        kind: u32,
+        group_id: Uuid,
+        relay_pubkey: &[u8],
+        in_group: bool,
+    ) -> Result<u64> {
+        let mut tx = crate::begin_community_event_write_transaction(
+            &self.pool,
+            community_id,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        // `$6` picks the place: the group's copy (`channel_id = $5`), or the
+        // global one.
+        let result = sqlx::query(
+            "UPDATE events SET deleted_at = NOW() \
+             WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+             AND (($6 AND channel_id = $5) OR (NOT $6 AND channel_id IS NULL)) \
+             AND deleted_at IS NULL",
+        )
+        .bind(community_id.as_uuid())
+        .bind(kind as i32)
+        .bind(relay_pubkey)
+        .bind(group_id.to_string())
+        .bind(group_id)
+        .bind(in_group)
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected())
+    }
+
     /// Conditionally append a canvas write (kind 40100) under an optimistic-concurrency
     /// precondition, rejecting any other kind. Delegates to
     /// [`insert_canvas_head_checked`].

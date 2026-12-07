@@ -1542,7 +1542,11 @@ async fn emit_addressable_discovery_event(
     kind: u32,
     tags: Vec<Tag>,
     relay_pubkey_hex: &str,
+    global: bool,
 ) -> anyhow::Result<()> {
+    // `global`: a private team's name and admins are read by the whole company
+    // (SPEC §3), so they are stored where every reader reads, and the
+    // members-only copy a group had before it became a private team is removed.
     // Ensure the new event's created_at is strictly greater than any existing event
     // of the same (kind, pubkey, channel_id). Without this, rapid successive updates
     // (e.g. set topic then set purpose in the same second) can produce events with
@@ -1557,7 +1561,11 @@ async fn emit_addressable_discovery_event(
             .db
             .query_events_for_event_write(&buzz_db::event::EventQuery {
                 kinds: Some(vec![kind as i32]),
-                channel_id: Some(channel_id),
+                // Either place: `channel_id: None` reads every channel and
+                // the global events, narrowed to this group by `d`.
+                channel_id: None,
+                d_tags: Some(vec![channel_id.to_string()]),
+                authors: Some(vec![state.relay_keypair.public_key().to_bytes().to_vec()]),
                 limit: Some(1),
                 ..buzz_db::event::EventQuery::for_community(tenant.community())
             })
@@ -1578,8 +1586,20 @@ async fn emit_addressable_discovery_event(
 
     let (stored, was_inserted) = state
         .db
-        .replace_addressable_event(tenant.community(), &event, Some(channel_id))
+        .replace_addressable_event(tenant.community(), &event, (!global).then_some(channel_id))
         .await?;
+    if global {
+        state
+            .db
+            .soft_delete_group_state_copy(
+                tenant.community(),
+                kind,
+                channel_id,
+                &state.relay_keypair.public_key().to_bytes(),
+                true,
+            )
+            .await?;
+    }
     if was_inserted {
         let kind_u32 = event_kind_u32(&stored.event);
         dispatch_persistent_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, None).await;
@@ -2827,6 +2847,7 @@ fn group_members_tags(
 async fn store_group_members_event(
     state: &Arc<AppState>,
     member_snapshot: &mut buzz_db::channel::LockedMemberSnapshot,
+    global: bool,
 ) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
     let group_id = member_snapshot.channel_id().to_string();
     let tags = group_members_tags(
@@ -2857,7 +2878,9 @@ async fn store_group_members_event(
         .custom_created_at(nostr::Timestamp::from(ts))
         .sign_with_keys(&state.relay_keypair)
         .map_err(|error| anyhow::anyhow!("failed to sign member snapshot: {error}"))?;
-    let (stored, inserted) = member_snapshot.replace_member_event(&event).await?;
+    let (stored, inserted) = member_snapshot
+        .replace_member_event_stored(&event, global)
+        .await?;
     Ok(inserted.then_some(stored))
 }
 
@@ -2904,6 +2927,10 @@ pub async fn emit_group_discovery_events(
 
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
+    // A private team's name, lock, admins and members are read by the whole
+    // company; what is stored in it, by its members (SPEC §3).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    let global = channel.front.is_some();
 
     {
         let tags = buzz_db::channel::group_metadata_tags(&channel, &members)
@@ -2917,6 +2944,7 @@ pub async fn emit_group_discovery_events(
             KIND_NIP29_GROUP_METADATA,
             tags,
             &relay_pubkey_hex,
+            global,
         )
         .await?;
     }
@@ -2938,6 +2966,7 @@ pub async fn emit_group_discovery_events(
             KIND_NIP29_GROUP_ADMINS,
             tags,
             &relay_pubkey_hex,
+            global,
         )
         .await?;
     }
@@ -2950,7 +2979,7 @@ pub async fn emit_group_discovery_events(
         .db
         .lock_member_snapshot(tenant.community(), channel_id, &relay_pubkey)
         .await?;
-    let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+    let stored_members = store_group_members_event(state, &mut member_snapshot, global).await?;
     member_snapshot.release().await?;
     dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
 
@@ -5480,6 +5509,13 @@ pub async fn reconcile_large_channel_member_snapshots(
     for candidate in candidates {
         let result = async {
             let channel_id = candidate.channel_id;
+            // A private team's roster is stored where the whole company reads it.
+            let global = state
+                .db
+                .get_channel(candidate.community_id, channel_id)
+                .await?
+                .front
+                .is_some();
             // Hold the membership-writer lock from roster capture through
             // replacement. Otherwise a rolling deployment can publish stale
             // roster A after another relay commits and publishes roster B.
@@ -5488,7 +5524,8 @@ pub async fn reconcile_large_channel_member_snapshots(
                 .lock_member_snapshot(candidate.community_id, channel_id, &relay_pubkey.to_bytes())
                 .await?;
             let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
-            let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
+            let stored_members =
+                store_group_members_event(state, &mut member_snapshot, global).await?;
             member_snapshot.release().await?;
             dispatch_group_members_event(&tenant, state, stored_members, &relay_pubkey_hex).await;
             Ok::<bool, anyhow::Error>(true)

@@ -101,6 +101,11 @@ pub struct ChannelRecord {
     /// Whether this is the workspace's Company Folder (SPEC §3.4). Only the
     /// relay sets it, and nothing ever clears it.
     pub company: bool,
+    /// On a private team (its inside group): its front, the open group the
+    /// whole company reads (SPEC §3). Set once by the relay.
+    pub front: Option<Uuid>,
+    /// On a front: the private team it is the front of. Set once by the relay.
+    pub front_of: Option<Uuid>,
 }
 
 impl ChannelRecord {
@@ -195,7 +200,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -258,7 +263,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -523,7 +528,7 @@ async fn get_channel_with_operation(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -612,7 +617,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -632,7 +637,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -705,6 +710,10 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query: the Company Folder's
         // refusals depend on it.
         company: row.try_get("company")?,
+        // Selected by every channel-record query: who reads a private team's
+        // metadata and listing depends on them.
+        front: row.try_get("front")?,
+        front_of: row.try_get("front_of")?,
     })
 }
 
@@ -757,11 +766,24 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if !open || join_role == ChannelJoinRole::Guest {
         tags.push(tag(&["restricted"]));
     }
-    // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and
-    // for private system channels. Not a security boundary — access control
-    // is handled by channel-scoped storage.
-    if channel.channel_type == ChannelType::System.as_str() && !open {
+    // NIP-29 hidden tag: hide metadata from non-members. Set for DMs and for
+    // every private group that is not a private team: a private team's name,
+    // lock and members are read by the whole company, its contents by its
+    // members only (SPEC §3). Not a security boundary — access control is
+    // handled by channel-scoped storage.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    if !open && channel.front.is_none() && channel.channel_type != ChannelType::Dm.as_str() {
         tags.push(tag(&["hidden"]));
+    }
+    // A private team and its front name each other, both ways, so a reader
+    // starting from either finds the other.
+    if let Some(front) = channel.front {
+        tags.push(tag(&["front", &front.to_string()]));
+    }
+    if let Some(team) = channel.front_of {
+        tags.push(tag(&["front-of", &team.to_string()]));
+        // Nobody joins a front: its people are its team's members.
+        tags.push(tag(&["closed"]));
     }
     if channel.channel_type == ChannelType::Dm.as_str() {
         tags.push(tag(&["hidden"]));
@@ -1900,6 +1922,8 @@ mod group_metadata_tag_tests {
             join_role: join_role.into(),
             unlisted: false,
             company: false,
+            front: None,
+            front_of: None,
         }
     }
 

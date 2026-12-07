@@ -515,11 +515,14 @@ impl LockedMemberSnapshot {
     /// locked coordinate, using this guard's existing connection.
     pub async fn latest_member_event_timestamp(&mut self) -> Result<Option<u64>> {
         let value: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-            "SELECT created_at FROM events WHERE community_id = $1 AND kind = 39002 AND pubkey = $2 AND channel_id = $3 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+            // In the channel, or global with the channel as `d`: a private
+            // team's roster is stored where the whole company reads it.
+            "SELECT created_at FROM events WHERE community_id = $1 AND kind = 39002 AND pubkey = $2 AND (channel_id = $3 OR (channel_id IS NULL AND d_tag = $4)) AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
         )
         .bind(self.tx.community().as_uuid())
         .bind(self.relay_pubkey.as_slice())
         .bind(self.channel_id)
+        .bind(self.channel_id.to_string())
         .fetch_optional(self.tx.conn())
         .await?;
         Ok(value.map(|timestamp| timestamp.timestamp() as u64))
@@ -531,6 +534,20 @@ impl LockedMemberSnapshot {
     pub async fn replace_member_event(
         &mut self,
         event: &nostr::Event,
+    ) -> Result<(buzz_core::StoredEvent, bool)> {
+        self.replace_member_event_stored(event, false).await
+    }
+
+    /// [`Self::replace_member_event`], stored globally when `global`: a
+    /// private team's roster is read by the whole company while everything
+    /// stored in the team is read by its members (SPEC §3). The snapshot it
+    /// replaces is found in either place, so a group that becomes a private
+    /// team leaves no members-only copy behind.
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+    pub async fn replace_member_event_stored(
+        &mut self,
+        event: &nostr::Event,
+        global: bool,
     ) -> Result<(buzz_core::StoredEvent, bool)> {
         let community_id = self.tx.community();
         let channel_id = self.channel_id;
@@ -552,14 +569,16 @@ impl LockedMemberSnapshot {
         let created_at = chrono::DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
         let existing: Option<(chrono::DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
-            "SELECT created_at, id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+            "SELECT created_at, id FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND (channel_id = $4 OR (channel_id IS NULL AND d_tag = $5)) AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
         )
         .bind(community_id.as_uuid())
         .bind(kind)
         .bind(pubkey.as_slice())
         .bind(channel_id)
+        .bind(channel_id.to_string())
         .fetch_optional(self.tx.conn())
         .await?;
+        let stored_in = (!global).then_some(channel_id);
         let incoming_id = event.id.as_bytes().as_slice();
         if let Some((existing_ts, existing_id)) = existing {
             if created_at < existing_ts
@@ -569,7 +588,7 @@ impl LockedMemberSnapshot {
                     buzz_core::StoredEvent::with_received_at(
                         event.clone(),
                         Utc::now(),
-                        Some(channel_id),
+                        stored_in,
                         false,
                     ),
                     false,
@@ -578,15 +597,16 @@ impl LockedMemberSnapshot {
         }
         let tags = serde_json::to_value(&event.tags)?;
         validate_channel_roster_snapshot(&mut self.tx, channel_id, &tags).await?;
-        sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 AND deleted_at IS NULL")
+        sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND (channel_id = $4 OR (channel_id IS NULL AND d_tag = $5)) AND deleted_at IS NULL")
             .bind(community_id.as_uuid()).bind(kind).bind(pubkey.as_slice()).bind(channel_id)
+            .bind(channel_id.to_string())
             .execute(self.tx.conn()).await?;
         let received_at = Utc::now();
         let sig = event.sig.serialize();
         let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
             .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
             .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
-            .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
+            .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(stored_in)
             .bind(crate::event::extract_d_tag(event)).execute(self.tx.conn()).await?;
         if inserted.rows_affected() == 0 {
             return Err(DbError::InvalidData(
@@ -597,15 +617,17 @@ impl LockedMemberSnapshot {
             &mut self.tx,
             event.id.as_bytes().as_slice(),
             kind,
-            Some(channel_id),
+            stored_in,
         )
         .await?;
+        // Mentions stay in the team: a roster names each member, and only a
+        // member's feed should carry it.
         crate::insert_mentions_in_transaction(&mut self.tx, event, Some(channel_id)).await?;
         Ok((
             buzz_core::StoredEvent::with_received_at(
                 event.clone(),
                 received_at,
-                Some(channel_id),
+                stored_in,
                 true,
             ),
             true,
@@ -1830,7 +1852,7 @@ async fn get_channel_tx(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, company, front, front_of
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -1941,7 +1963,7 @@ pub async fn get_accessible_channels(
                c.nip29_group_id, c.topic_required, c.max_members,
                c.topic, c.topic_set_by, c.topic_set_at,
                c.purpose, c.purpose_set_by, c.purpose_set_at,
-               c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.company,
+               c.ttl_seconds, c.ttl_deadline, c.labels, c.join_role, c.unlisted, c.company, c.front, c.front_of,
                (cm.channel_id IS NOT NULL) AS is_member
         FROM channels c
         LEFT JOIN channel_members cm

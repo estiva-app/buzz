@@ -750,6 +750,47 @@ async fn flag_archived(
     })
 }
 
+/// Refuse what a private team's rooms never take (SPEC §3.3): a member added
+/// to or removed from its front (its people are the team's members), a
+/// change of who may read a team (an open team stays open and a private team
+/// private, until turning one into the other is shaped), and either for a
+/// front's own visibility.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
+pub(crate) async fn refuse_private_team_change(
+    tenant: &TenantContext,
+    kind: u32,
+    event: &Event,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<()> {
+    let membership = matches!(kind, 9000 | 9001 | 9021 | 9022);
+    if !membership && kind != 9002 {
+        return Ok(());
+    }
+    let Ok(channel) = state.db.get_channel(tenant.community(), channel_id).await else {
+        return Ok(());
+    };
+    if membership && channel.front_of.is_some() {
+        anyhow::bail!(Code::FrontOfTeam.refuse(
+            "a private team's front has no members of its own: add people to the team"
+        ));
+    }
+    if kind == 9002 {
+        let asked = extract_tag_value(event, "visibility");
+        let changes = asked.is_some_and(|v| v != channel.visibility);
+        if changes
+            && (channel.front.is_some()
+                || channel.front_of.is_some()
+                || holds_folder_state(tenant, state, channel_id).await?)
+        {
+            anyhow::bail!(Code::VisibilityKept.refuse(
+                "an open team stays open and a private team stays private"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validate an admin kind event BEFORE storage.
 pub async fn validate_admin_event(
     tenant: &TenantContext,
@@ -792,6 +833,8 @@ pub async fn validate_admin_event(
     // Extract channel from h tag
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing or invalid h tag"))?;
+
+    refuse_private_team_change(tenant, kind, event, state, channel_id).await?;
 
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
@@ -3142,6 +3185,13 @@ pub async fn emit_group_discovery_events(
     member_snapshot.release().await?;
     dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
 
+    // A private team's rename or archive is its front's too (SPEC §3.3).
+    if let Some(front) = channel.front {
+        if state.db.follow_team_on_front(tenant.community(), front).await? {
+            Box::pin(emit_group_discovery_events(tenant, state, front)).await?;
+        }
+    }
+
     Ok(())
 }
 
@@ -4342,12 +4392,45 @@ async fn handle_delete_group(
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
 
+    // A private team's front goes with it, and so do its name, admins and
+    // members, which are stored where the whole company reads them and which
+    // the per-channel sweep below cannot reach (SPEC §3.3).
+    let front = state
+        .db
+        .get_channel(tenant.community(), channel_id)
+        .await
+        .ok()
+        .and_then(|channel| channel.front);
+
     // Soft-delete the channel.
     let deleted = state
         .db
         .soft_delete_channel(tenant.community(), channel_id)
         .await
         .map_err(|e| anyhow::anyhow!("soft_delete_channel failed: {e}"))?;
+
+    if let Some(front) = front {
+        let relay = state.relay_keypair.public_key().to_bytes();
+        for kind in [
+            KIND_NIP29_GROUP_METADATA,
+            KIND_NIP29_GROUP_ADMINS,
+            KIND_NIP29_GROUP_MEMBERS,
+        ] {
+            state
+                .db
+                .soft_delete_group_state_copy(tenant.community(), kind, channel_id, &relay, false)
+                .await?;
+        }
+        state.db.soft_delete_channel(tenant.community(), front).await?;
+        state
+            .db
+            .soft_delete_discovery_events(tenant.community(), front, &relay)
+            .await?;
+        state
+            .db
+            .soft_delete_folder_state(tenant.community(), front, &relay)
+            .await?;
+    }
 
     if !deleted {
         warn!(channel = %channel_id, "channel already deleted or not found");

@@ -1684,6 +1684,31 @@ impl Db {
         self.get_channel(community_id, front_id).await
     }
 
+    /// Bring a private team's front in line with its team: the same name, and
+    /// archived or deleted with it (SPEC §3.3: rename, archive and delete act
+    /// on both rooms). Returns whether the front changed.
+    pub async fn follow_team_on_front(
+        &self,
+        community_id: CommunityId,
+        front_id: Uuid,
+    ) -> Result<bool> {
+        let changed = sqlx::query(
+            "UPDATE channels AS f SET name = t.name, archived_at = t.archived_at, \
+                 deleted_at = t.deleted_at, updated_at = NOW() \
+             FROM channels AS t \
+             WHERE f.community_id = $1 AND f.id = $2 AND t.community_id = f.community_id \
+               AND t.id = f.front_of \
+               AND (f.name IS DISTINCT FROM t.name \
+                    OR (f.archived_at IS NULL) <> (t.archived_at IS NULL) \
+                    OR (f.deleted_at IS NULL) <> (t.deleted_at IS NULL))",
+        )
+        .bind(community_id.as_uuid())
+        .bind(front_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(changed.rows_affected() > 0)
+    }
+
     /// Creates a channel with a client-supplied UUID.
     ///
     /// Returns `(record, true)` if newly created, `(record, false)` if already exists.

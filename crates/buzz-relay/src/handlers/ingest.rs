@@ -3392,6 +3392,13 @@ async fn ingest_event_inner(
     // and applied in one commit below.
     let mut folder_move: Option<Uuid> = None;
     let put_user = if kind_u32 == KIND_NIP29_PUT_USER {
+        if let Some(channel) = channel_id {
+            crate::handlers::side_effects::refuse_private_team_change(
+                tenant, kind_u32, &event, state, channel,
+            )
+            .await
+            .map_err(validation_error)?;
+        }
         Some(
             crate::handlers::side_effects::validate_put_user(tenant, &event, state)
                 .await
@@ -3571,6 +3578,28 @@ async fn ingest_event_inner(
     if kind_u32 == KIND_FOLDER_COMMAND {
         validate_folder_command(&event)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    }
+
+    // A project placed by `buzz-channel` (no `h`) is stored where the whole
+    // company reads it, so it may name only a team the whole company reads.
+    // A private team's project is stored in it with `h` (SPEC §3.1, §7.3).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-team-has-a-front-room-and-an-inside-room.md
+    if kind_u32 == KIND_LL_PROJECT && channel_id.is_none() {
+        let placed = event
+            .tags
+            .iter()
+            .find(|t| t.kind().to_string() == "buzz-channel")
+            .and_then(|t| t.content())
+            .and_then(|v| Uuid::parse_str(v).ok());
+        if let Some(team) = placed {
+            if let Ok(channel) = state.db.get_channel(tenant.community(), team).await {
+                if channel.visibility != "open" {
+                    return Err(IngestError::Rejected(buzz_core::refusal::Code::OtherRoom.refuse(
+                        "a private team's project is stored in the team: place it with h",
+                    )));
+                }
+            }
+        }
     }
 
     // A kind:9007 with an `h` tag creates its channel when it is stored, in the

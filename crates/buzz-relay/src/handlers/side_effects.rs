@@ -811,7 +811,7 @@ pub async fn validate_admin_event(
         // A team a person's own agent creates is its person's.
         let actor_bytes = creator_of(tenant, state, event)
             .await?
-            .ok_or_else(|| anyhow::anyhow!(Code::NotMember.refuse(AGENTS_PERSON_LEFT)))?;
+            .ok_or_else(|| anyhow::anyhow!(Code::NotInCompany.refuse(AGENTS_PERSON_LEFT)))?;
         for member in members {
             if let Some((policy, owner)) = state
                 .db
@@ -884,9 +884,7 @@ pub async fn validate_admin_event(
                 let keeps_last_owner = keeps_last_owner(tenant, state, &channel).await?;
                 channel_authz::decide_self_departure(&members, &actor_bytes, keeps_last_owner)?;
                 Ok(())
-            } else if !members.iter().any(|m| m.role == "owner")
-                && looks_after_ownerless_team(tenant, state, channel_id, &signer_bytes).await?
-            {
+            } else if looks_after_ownerless_team(tenant, state, channel_id, &signer_bytes).await? {
                 Ok(())
             } else {
                 match channel_authz::classify_remove_other(&members, &actor_bytes) {
@@ -1714,11 +1712,11 @@ async fn standing_key_or_refuse(
 ) -> anyhow::Result<Vec<u8>> {
     standing_key(tenant, state, channel_id, signer)
         .await?
-        .ok_or_else(|| anyhow::anyhow!(Code::NotMember.refuse(AGENTS_PERSON_LEFT)))
+        .ok_or_else(|| anyhow::anyhow!(Code::NotInCompany.refuse(AGENTS_PERSON_LEFT)))
 }
 
 /// Why a person's own agent changes nothing once its person has left.
-const AGENTS_PERSON_LEFT: &str = "the person this agent works for is not in the workspace";
+const AGENTS_PERSON_LEFT: &str = "the person this agent works for is not in the company";
 
 /// Whether `signer` may change a group's owner/admin settings (a kind:9002
 /// name, archive or visibility): an owner or admin of the group, standing as
@@ -1740,8 +1738,8 @@ async fn may_change_group_settings(
         }
     }
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
-    Ok(!members.iter().any(|m| m.role == "owner")
-        && looks_after_ownerless_team(tenant, state, channel_id, signer).await?)
+    // A person's own agent listed as an owner leaves it with none (SPEC §3.3).
+    looks_after_ownerless_team(tenant, state, channel_id, signer).await
 }
 
 /// Whether `actor` looks after `channel_id` as a team with no owner (SPEC
@@ -3556,11 +3554,11 @@ pub(crate) async fn validate_put_user(
     // for the whole event, decided once as `put_members` decides it.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
     // (`is_team` above: this group holds its listing.)
-    let actor_looks_after = !members.iter().any(|m| m.role == "owner")
-        && state
-            .db
-            .acts_as_owner_of_ownerless(tenant.community(), channel_id, &signer_bytes)
-            .await?;
+    // A person's own agent listed as an owner leaves it with none (SPEC §3.3).
+    let actor_looks_after = state
+        .db
+        .acts_as_owner_of_ownerless(tenant.community(), channel_id, &signer_bytes)
+        .await?;
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
         let actor_role: Option<MemberRole> = if actor_looks_after {
@@ -4347,7 +4345,7 @@ async fn handle_create_group(
     // it was stored).
     let actor_bytes = creator_of(tenant, state, event)
         .await?
-        .ok_or_else(|| anyhow::anyhow!(Code::NotMember.refuse(AGENTS_PERSON_LEFT)))?;
+        .ok_or_else(|| anyhow::anyhow!(Code::NotInCompany.refuse(AGENTS_PERSON_LEFT)))?;
     let description = extract_tag_value(event, "about");
     let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
     let labels = channel_labels_from_tags(event)

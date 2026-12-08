@@ -1798,7 +1798,9 @@ const ACTS_AS_OWNER_OF_OWNERLESS: &str = "SELECT \
      EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2 \
              AND c.deleted_at IS NULL AND c.channel_type::text IN ('stream', 'forum')) \
      AND NOT EXISTS (SELECT 1 FROM channel_members cm WHERE cm.community_id = $1 \
-             AND cm.channel_id = $2 AND cm.removed_at IS NULL AND cm.role = 'owner') \
+             AND cm.channel_id = $2 AND cm.removed_at IS NULL AND cm.role = 'owner' \
+             AND NOT EXISTS (SELECT 1 FROM users ag WHERE ag.community_id = $1 \
+                 AND ag.pubkey = cm.pubkey AND ag.agent_owner_pubkey IS NOT NULL)) \
      AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = $1 \
              AND rm.pubkey = encode($3, 'hex') AND rm.role IN ('owner', 'admin')) AS acts";
 
@@ -1806,9 +1808,11 @@ const ACTS_AS_OWNER_OF_OWNERLESS: &str = "SELECT \
 /// stream or forum, never a DM) has no active owner, and `actor` is an owner
 /// or admin of the workspace on the relay's roster — the same people who may
 /// delete a team. They rename it, give its roles and remove its members as its
-/// own owners could, without being on it.
+/// own owners could, without being on it. A person's own agent listed as an
+/// owner is no owner here: its row grants nothing in a team (SPEC §3.3).
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
 pub async fn acts_as_owner_of_ownerless(
     pool: &PgPool,
     community_id: CommunityId,

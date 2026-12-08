@@ -1033,11 +1033,11 @@ pub(crate) const MEMBERS_ONLY_POSTING: &str = "only members can post in this cha
 /// The refusal of a change on a private team's front by somebody outside the
 /// team, after `restricted: members-only: `.
 const FRONT_MEMBERS_ONLY: &str =
-    "on a private team's front, people outside it add and change only their own words; the team's members change the rest";
+    "on a private team's public side, people outside it add and change only their own words; the team's members change the rest";
 /// The refusal of a chat message on a private team's front, after
 /// `invalid: front-of-team: `.
 const FRONT_HAS_NO_CHAT: &str =
-    "a private team's front has no chat: write in one of its topics, or in the team itself";
+    "a private team's public side has no chat: write in one of its topics";
 /// The refusal of a write into an archived channel, after
 /// `invalid: archived: `.
 pub(crate) const CHANNEL_ARCHIVED: &str = "channel is archived";
@@ -1165,7 +1165,8 @@ pub(crate) async fn check_channel_membership(
     if !is_member && channel.visibility != "open" {
         return Err(Code::NotMember.refuse(NOT_A_CHANNEL_MEMBER));
     }
-    if write == ChannelWrite::Post
+    // An add is a post everywhere but a front: a guest still may not.
+    if matches!(write, ChannelWrite::Post | ChannelWrite::Add)
         && !may_post(state, community_id, ch_id, pubkey_bytes, channel, is_member)
             .await
             .map_err(|e| format!("error: database error: {e}"))?
@@ -1255,11 +1256,21 @@ async fn front_write(
         | KIND_STREAM_MESSAGE_EDIT
         | KIND_DELETION
         | buzz_core::kind::KIND_ESTIVA_SUGGESTION => true,
-        KIND_ESTIVA_ASSERTION => named("t").any(|t| t == "resolution"),
-        KIND_LL_ISSUE => tags.iter().all(|t| {
-            t.first()
-                .is_some_and(|n| OUTSIDER_ISSUE_TAGS.contains(&n.as_str()))
-        }),
+        // A resolve and nothing else: one `t`, so it never also answers a
+        // suggestion.
+        KIND_ESTIVA_ASSERTION => named("t").eq(["resolution"]),
+        // A new issue, with its title: a new form of a member's file carries
+        // none (§6.15), so this never claims someone else's file.
+        KIND_LL_ISSUE => {
+            named("title").next().is_some()
+                && tags.iter().all(|t| {
+                    t.first()
+                        .is_some_and(|n| OUTSIDER_ISSUE_TAGS.contains(&n.as_str()))
+                })
+        }
+        // One file named, once: a reader that folds by a second `a` or `O`
+        // never takes this change for a member's file.
+        KIND_LL_CHANGE if named("a").count() != 1 || named("O").count() > 1 => false,
         KIND_LL_CHANGE => {
             let actor_hex = hex::encode(actor);
             let fields: Vec<&str> = named("field").chain(named("set")).collect();

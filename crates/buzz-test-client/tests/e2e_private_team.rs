@@ -593,6 +593,19 @@ async fn on_a_private_teams_front_someone_outside_adds_and_only_a_member_changes
         &[&["h", &front], &["e", &theirs], &["t", "resolution"]],
     )
     .await;
+    // A resolve that is also something else is not only a resolve.
+    refused_with(
+        &outsider,
+        9101,
+        &[
+            &["h", &front],
+            &["e", &theirs],
+            &["t", "resolution"],
+            &["t", "suggestion"],
+        ],
+        "members-only",
+    )
+    .await;
     accepted(
         &outsider,
         1853,
@@ -709,6 +722,32 @@ async fn on_a_private_teams_front_someone_outside_adds_and_only_a_member_changes
     .map(|t| t.iter().map(|s| s.to_string()).collect())
     .collect();
     refused_owned(&outsider, 1851, &both, "members-only").await;
+    // A member's page never becomes their issue: a first record with only
+    // its id (a new form) is the members' to write.
+    refused_with(
+        &outsider,
+        30851,
+        &[&["d", &page], &["h", &front]],
+        "members-only",
+    )
+    .await;
+    // A change naming their issue and a member's is not their own.
+    refused_with(
+        &outsider,
+        1851,
+        &[
+            &["a", &filed_a],
+            &["a", &issue_a],
+            &["O", &filed],
+            &["K", "osnova.issue"],
+            &["h", &front],
+            &["field", &follow],
+            &["value", "all"],
+            &["p", &o],
+        ],
+        "members-only",
+    )
+    .await;
     // Anything of somebody else's.
     let theirs_changes = [
         change(
@@ -841,6 +880,25 @@ async fn on_a_private_teams_front_someone_outside_adds_and_only_a_member_changes
         ),
     )
     .await;
+
+    // Elsewhere an edit of one's own words is still a post: where somebody
+    // may only read (an open team joined as a guest), they edit nothing.
+    let open = team(&member, "open").await;
+    let (ok, body, said) = send(
+        &outsider,
+        1111,
+        &[&["h", &open], &["A", &topic_a], &["K", "30840"]],
+        "Said",
+    )
+    .await;
+    assert!(ok, "a comment in the open team: {body}");
+    sqlx::query("UPDATE channels SET join_role = 'guest' WHERE id = $1")
+        .bind(Uuid::parse_str(&open).expect("uuid"))
+        .execute(&p)
+        .await
+        .unwrap();
+    let (ok, body, _) = send(&outsider, 40003, &[&["h", &open], &["e", &said]], "Edited").await;
+    assert!(!ok, "a guest's edit of their own comment: {body}");
 
     // The member changes what somebody outside may not.
     accepted_owned(&member, 1851, &status).await;

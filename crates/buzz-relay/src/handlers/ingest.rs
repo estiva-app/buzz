@@ -1094,25 +1094,47 @@ pub(crate) async fn check_channel_membership(
     channel: Option<&buzz_db::channel::ChannelRecord>,
     write: ChannelWrite,
 ) -> Result<(), String> {
-    let is_member = state
-        .is_member_cached(community_id, ch_id, pubkey_bytes)
+    // In a team, a person's own agent stands where its person stands, and its
+    // own row counts for nothing (SPEC §3.3).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+    let standing = state
+        .db
+        .team_standing(community_id, ch_id, pubkey_bytes)
         .await
         .map_err(|e| format!("error: database error: {e}"))?;
-    // Estiva fork (buzz#9): an agent that is not itself a member acts as its
-    // proven owner where the owner is.
-    let owner = if is_member {
-        None
-    } else {
-        state
-            .db
-            .inheriting_owner(community_id, ch_id, pubkey_bytes)
-            .await
-            .map_err(|e| format!("error: database error: {e}"))?
+    use buzz_db::channel_members::TeamStanding;
+    let (acting_as, is_member): (Option<Vec<u8>>, bool) = match standing {
+        TeamStanding::Person(person) => {
+            let is_member = state
+                .is_member_cached(community_id, ch_id, &person)
+                .await
+                .map_err(|e| format!("error: database error: {e}"))?;
+            (Some(person), is_member)
+        }
+        TeamStanding::Nobody => (None, false),
+        TeamStanding::Own => {
+            let is_member = state
+                .is_member_cached(community_id, ch_id, pubkey_bytes)
+                .await
+                .map_err(|e| format!("error: database error: {e}"))?;
+            // Estiva fork (buzz#9): outside a team, an agent that is not
+            // itself a member acts as its proven owner where the owner is.
+            if is_member {
+                (None, true)
+            } else {
+                match state
+                    .db
+                    .inheriting_owner(community_id, ch_id, pubkey_bytes)
+                    .await
+                    .map_err(|e| format!("error: database error: {e}"))?
+                {
+                    Some(owner) => (Some(owner), true),
+                    None => (None, false),
+                }
+            }
+        }
     };
-    let (pubkey_bytes, is_member) = match &owner {
-        Some(owner) => (owner.as_slice(), true),
-        None => (pubkey_bytes, is_member),
-    };
+    let pubkey_bytes = acting_as.as_deref().unwrap_or(pubkey_bytes);
     if is_member && write == ChannelWrite::Membership {
         return Ok(());
     }
@@ -4187,7 +4209,17 @@ async fn ingest_event_inner(
 
     let workflow_deletion = crate::handlers::side_effects::is_workflow_deletion(&event);
     let (stored_event, was_inserted) = if let Some(create) = channel_create.as_ref() {
-        let creator = event.pubkey.to_bytes();
+        // A team a person's own agent creates is its person's (SPEC §3.3).
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+        let creator = crate::handlers::side_effects::creator_of(tenant, state, &event)
+            .await
+            .map_err(validation_error)?
+            .ok_or_else(|| {
+                IngestError::Rejected(
+                    Code::NotInCompany
+                        .refuse("the person this agent works for is not in the company"),
+                )
+            })?;
         let channel = buzz_db::channel::NewChannel {
             name: &create.name,
             channel_type: create.channel_type,
@@ -4439,7 +4471,7 @@ async fn ingest_event_inner(
         workflow_deletion || kind_u32 == KIND_NIP29_EDIT_METADATA || folder_move.is_some();
     let mut message = String::new();
     if let Some(plan) = put_user {
-        message = crate::handlers::side_effects::apply_put_user(tenant, &event, state, plan).await;
+        message = crate::handlers::side_effects::apply_put_user(tenant, state, plan).await;
     } else if !persisted_atomically && crate::handlers::side_effects::is_side_effect_kind(kind_u32)
     {
         if let Err(e) =
@@ -8848,7 +8880,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn removing_the_owner_drops_the_agents_cached_folder_at_once() {
-        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        use crate::handlers::group_state_postgres_tests::{create_team, http_auth};
         let state = ingest_state().await;
         let (tenant, owner, agent) = owned_agent_fixture(&state, "owner-removed").await;
         let admin = nostr::Keys::generate();
@@ -8866,7 +8898,7 @@ mod postgres_tests {
         .execute(state.db.pool())
         .await
         .expect("owner is a relay member");
-        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let folder = create_team(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
         let command = |kind: u16| {
             EventBuilder::new(Kind::Custom(kind), "")
                 .tags([
@@ -8912,7 +8944,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn removing_the_owner_from_the_workspace_drops_the_agents_cached_folder() {
-        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        use crate::handlers::group_state_postgres_tests::{create_team, http_auth};
         let state = ingest_state().await;
         let (tenant, owner, agent) = owned_agent_fixture(&state, "owner-left").await;
         let admin = nostr::Keys::generate();
@@ -8929,7 +8961,7 @@ mod postgres_tests {
         .execute(state.db.pool())
         .await
         .expect("owner is a relay member");
-        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let folder = create_team(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
         let add = EventBuilder::new(Kind::Custom(9000), "")
             .tags([
                 nostr::Tag::parse(["h", &folder.to_string()]).unwrap(),
@@ -8968,24 +9000,28 @@ mod postgres_tests {
         );
     }
 
-    /// Removing an agent from a Folder keeps it out even while its owner is
-    /// in, for reads and writes, until it is added back (Decided 2026-10-27,
-    /// Estiva fd9fd483, answer 1). The agent was never added itself, so the
-    /// removal has no row to mark. Mutations: drop the removed-row INSERT from
-    /// `remove_member` → RED (9001 refused, member not found); drop
-    /// `agent_not_removed_sql` from `get_accessible_channel_ids` → RED.
+    /// In a team a person's own agent stands where its person stands, and its
+    /// own row counts for nothing (record
+    /// a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them,
+    /// SPEC §3.3). Mutations: judge `may_change_group_settings` on the signer
+    /// → RED at "renames where its person is an admin"; keep
+    /// `agent_not_removed` → RED after the removal; drop the `owned_agent`
+    /// refusal in `validate_put_user` → RED at "adding the agent"; make the
+    /// creator the signer in `creator_of` → RED at the agent's create.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn removing_an_inheriting_agent_keeps_it_out_until_added_back() {
-        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+    async fn an_agent_changes_a_team_wherever_its_person_may() {
+        use crate::handlers::group_state_postgres_tests::{create_team, http_auth};
         let state = ingest_state().await;
-        let (tenant, owner, agent) = owned_agent_fixture(&state, "agent-removed").await;
-        let admin = nostr::Keys::generate();
-        state
-            .db
-            .ensure_user(tenant.community(), admin.public_key().as_bytes())
-            .await
-            .expect("ensure admin");
+        let (tenant, owner, agent) = owned_agent_fixture(&state, "twins").await;
+        let (admin, stranger) = (nostr::Keys::generate(), nostr::Keys::generate());
+        for keys in [&admin, &stranger] {
+            state
+                .db
+                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
         sqlx::query(
             "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
         )
@@ -8994,76 +9030,155 @@ mod postgres_tests {
         .execute(state.db.pool())
         .await
         .expect("owner is a relay member");
-        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
-        let command = |kind: u16, target: nostr::PublicKey| {
-            EventBuilder::new(Kind::Custom(kind), "")
-                .tags([
-                    nostr::Tag::parse(["h", &folder.to_string()]).unwrap(),
-                    nostr::Tag::public_key(target),
-                ])
-                .sign_with_keys(&admin)
-                .expect("sign command")
-        };
-        let added = ingest_event(
-            &state,
-            &tenant,
-            command(9000, owner.public_key()),
-            http_auth(&admin),
-        )
-        .await
-        .expect("add owner");
-        assert!(added.accepted, "{:?}", added.message);
-        let agent_bytes = agent.public_key().to_bytes();
-        let community = tenant.community();
-        let reaches = || {
-            let state = state.clone();
+        let team = create_team(&state, &tenant, &admin, &[]).await;
+        let elsewhere = create_team(&state, &tenant, &admin, &[]).await;
+        let send = |keys: &nostr::Keys, kind: u16, channel: Uuid, tags: &[&[&str]]| {
+            let mut all = vec![nostr::Tag::parse(["h", &channel.to_string()]).unwrap()];
+            all.extend(
+                tags.iter()
+                    .map(|t| nostr::Tag::parse(t.iter().copied()).unwrap()),
+            );
+            let event = EventBuilder::new(Kind::Custom(kind), "")
+                .tags(all)
+                .sign_with_keys(keys)
+                .expect("sign");
+            let (state, tenant, auth) = (state.clone(), tenant.clone(), http_auth(keys));
             async move {
-                let reads = state
-                    .get_accessible_channel_ids_cached(community, &agent_bytes)
-                    .await
-                    .expect("agent's Folders")
-                    .contains(&folder);
-                let writes = state
-                    .db
-                    .inheriting_owner(community, folder, &agent_bytes)
-                    .await
-                    .expect("inheriting owner")
-                    .is_some()
-                    || state
-                        .db
-                        .is_member(community, folder, &agent_bytes)
-                        .await
-                        .expect("is member");
-                (reads, writes)
+                match ingest_event(&state, &tenant, event, auth).await {
+                    Ok(result) => (result.accepted, result.message),
+                    Err(error) => (false, format!("{error:?}")),
+                }
             }
         };
-        assert_eq!(reaches().await, (true, true), "inherited before");
+        let rename =
+            |channel: Uuid, name: &'static str| send(&agent, 9002, channel, &[&["name", name]]);
+        let members = |channel: Uuid| {
+            let state = state.clone();
+            let community = tenant.community();
+            async move {
+                state
+                    .db
+                    .get_members(community, channel)
+                    .await
+                    .expect("members")
+                    .into_iter()
+                    .map(|m| (hex::encode(m.pubkey), m.role))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let (owner_hex, agent_hex) = (owner.public_key().to_hex(), agent.public_key().to_hex());
 
-        let removed = ingest_event(
-            &state,
-            &tenant,
-            command(9001, agent.public_key()),
-            http_auth(&admin),
-        )
-        .await
-        .expect("remove agent");
-        assert!(removed.accepted, "{:?}", removed.message);
-        assert_eq!(
-            reaches().await,
-            (false, false),
-            "the removed agent stays out while its owner is in"
+        assert!(
+            !rename(team, "before").await.0,
+            "refused before its person is in"
+        );
+        let added = send(&admin, 9000, team, &[&["p", &owner_hex, "admin"]]).await;
+        assert!(added.0, "{}", added.1);
+        let renamed = rename(team, "by the agent").await;
+        assert!(
+            renamed.0,
+            "renames where its person is an admin: {}",
+            renamed.1
+        );
+        assert!(
+            !rename(elsewhere, "nope").await.0,
+            "refused where its person is not"
+        );
+        let post = |channel: Uuid| {
+            let event = EventBuilder::new(Kind::Custom(9), "from the agent")
+                .tags([nostr::Tag::parse(["h", &channel.to_string()]).unwrap()])
+                .sign_with_keys(&agent)
+                .expect("sign");
+            let (state, tenant, auth) = (state.clone(), tenant.clone(), http_auth(&agent));
+            async move {
+                match ingest_event(&state, &tenant, event, auth).await {
+                    Ok(result) => (result.accepted, result.message),
+                    Err(error) => (false, format!("{error:?}")),
+                }
+            }
+        };
+
+        let removed = send(&admin, 9001, team, &[&["p", &agent_hex]]).await;
+        assert!(removed.0, "{}", removed.1);
+        let after = rename(team, "after the removal").await;
+        assert!(
+            after.0,
+            "a team cannot keep a person and shut their agent out: {}",
+            after.1
+        );
+        // An open team takes posts from anyone in the company; a private one
+        // only from its members, so it shows whose row the agent posts on.
+        let private = [&["visibility", "private"][..]];
+        let inside = create_team(&state, &tenant, &admin, &private).await;
+        let shut = create_team(&state, &tenant, &admin, &private).await;
+        let added = send(&admin, 9000, inside, &[&["p", &owner_hex]]).await;
+        assert!(added.0, "{}", added.1);
+        let posted = post(inside).await;
+        assert!(
+            posted.0,
+            "posts in a private team its person is in, unlisted itself: {}",
+            posted.1
+        );
+        assert!(
+            !post(shut).await.0,
+            "never posts in a private team its person is not in"
         );
 
-        let readded = ingest_event(
-            &state,
-            &tenant,
-            command(9000, agent.public_key()),
-            http_auth(&admin),
+        let refused = send(&admin, 9000, team, &[&["p", &agent_hex]]).await;
+        assert!(
+            !refused.0 && refused.1.contains("agent-not-member"),
+            "adding the agent: {}",
+            refused.1
+        );
+
+        let invited = send(
+            &agent,
+            9000,
+            team,
+            &[&["p", &stranger.public_key().to_hex()]],
         )
-        .await
-        .expect("re-add agent");
-        assert!(readded.accepted, "{:?}", readded.message);
-        assert_eq!(reaches().await, (true, true), "adding it back lets it in");
+        .await;
+        assert!(
+            invited.0,
+            "adds someone where its person may: {}",
+            invited.1
+        );
+        assert!(members(team)
+            .await
+            .iter()
+            .any(|(pk, _)| *pk == stranger.public_key().to_hex()));
+
+        let left = send(&agent, 9022, team, &[]).await;
+        assert!(left.0, "takes its person out: {}", left.1);
+        let roster = members(team).await;
+        assert!(
+            !roster.iter().any(|(pk, _)| *pk == owner_hex),
+            "the person left"
+        );
+        assert!(
+            !rename(team, "gone").await.0,
+            "refused once its person left"
+        );
+
+        let joined = send(&agent, 9021, elsewhere, &[]).await;
+        assert!(joined.0, "joins its person to an open team: {}", joined.1);
+        let roster = members(elsewhere).await;
+        assert!(
+            roster.iter().any(|(pk, _)| *pk == owner_hex),
+            "the person joined"
+        );
+        assert!(
+            !roster.iter().any(|(pk, _)| *pk == agent_hex),
+            "the agent is never listed"
+        );
+
+        let made = create_team(&state, &tenant, &agent, &[]).await;
+        let roster = members(made).await;
+        assert_eq!(
+            roster,
+            vec![(owner_hex.clone(), "owner".to_string())],
+            "the agent's team is its person's"
+        );
     }
 
     /// HTTP routes that call `enforce_relay_membership` refuse a banned member

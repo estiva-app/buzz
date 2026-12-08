@@ -1814,3 +1814,56 @@ async fn only_a_team_is_looked_after_a_private_one_too() {
         "not-member",
     );
 }
+
+/// A person's own agent listed as a team's owner is no owner: once its
+/// person, the last real owner, leaves, the team has none and the
+/// workspace's admins look after it (SPEC §3.3). Its row is one from before
+/// the twins rule, which no add can make now.
+/// Mutation: drop the agent-row exclusion from `ACTS_AS_OWNER_OF_OWNERLESS`
+/// → the steward's rename is refused → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_agent_listed_as_owner_leaves_a_team_with_none() {
+    let (state, tenant, owner, _, team) = team("agent-owner-is-no-owner").await;
+    let steward = workspace_admin(&state, &tenant).await;
+    let agent = Keys::generate();
+    for keys in [&owner, &agent] {
+        state
+            .db
+            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .await
+            .expect("user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await
+        .expect("set agent owner"));
+    state
+        .db
+        .add_member(
+            tenant.community(),
+            team,
+            agent.public_key().as_bytes(),
+            buzz_db::channel::MemberRole::Owner,
+            Some(owner.public_key().as_bytes()),
+        )
+        .await
+        .expect("the agent's owner row");
+    let t = team.to_string();
+    accepted(&send(&state, &tenant, &owner, 9022, &[&["h", &t]]).await);
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &steward,
+            9002,
+            &[&["h", &t], &["name", "looked after"]],
+        )
+        .await,
+    );
+}

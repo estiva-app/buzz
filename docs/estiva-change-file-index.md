@@ -5,9 +5,12 @@ file's changes through:
 
 ```sql
 CREATE INDEX idx_events_change_file ON events (community_id,
-    (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2 && @[1] != "")[1]', '{}', true) #>> '{}'))
+    left(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2 && @[1] != "")[1]', '{}', true) #>> '{}', 256))
     WHERE kind = 1851 AND deleted_at IS NULL;
 ```
+
+It keeps a file's first 256 characters, so no change can name a file too long
+for a btree entry; `fields::changes_to_files` compares the full value as well.
 
 Like `0049` (`thread-window-deployment.md`), the migration bounds its lock
 (1 s) and its statement (5 s): it builds the index on a fresh or small
@@ -28,7 +31,7 @@ partition's index `CONCURRENTLY`, attaches it, and prints the parent's flags
 and definition. Expect `t | t | t` and:
 
 ```text
-CREATE INDEX idx_events_change_file ON ONLY public.events USING btree (community_id, ((jsonb_path_query_first(tags, 'strict $[*]?((@[0] == "a" && @.size() >= 2) && @[1] != "")[1]'::jsonpath, '{}'::jsonb, true) #>> '{}'::text[]))) WHERE ((kind = 1851) AND (deleted_at IS NULL))
+CREATE INDEX idx_events_change_file ON ONLY public.events USING btree (community_id, "left"((jsonb_path_query_first(tags, 'strict $[*]?((@[0] == "a" && @.size() >= 2) && @[1] != "")[1]'::jsonpath, '{}'::jsonb, true) #>> '{}'::text[]), 256)) WHERE ((kind = 1851) AND (deleted_at IS NULL))
 ```
 
 Then deploy normally: the migration finds the index, skips the build, checks
@@ -40,7 +43,7 @@ On the Estiva box: `docker exec -i buzz-prod-postgres-1 psql -U buzz -d buzz
 
 ## Recovery
 
-A cancelled concurrent build leaves an invalid partition index. The script
-skips a partition only once its index is attached, so drop the remnant
-(`DROP INDEX CONCURRENTLY IF EXISTS public.<partition>_change_file_idx`) and run
-it again. Never build it without `CONCURRENTLY` on a populated table.
+A cancelled concurrent build leaves an invalid partition index. Run the
+script again: it drops each invalid, unattached `<partition>_change_file_idx`
+concurrently before building. Never build it without `CONCURRENTLY` on a
+populated table.

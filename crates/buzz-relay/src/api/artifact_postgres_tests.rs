@@ -17,15 +17,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        Self::with_state(bridge_handler_test_state().await).await
-    }
-    /// A fixture whose relay reads the database at `database_url`.
-    async fn on(database_url: &str) -> Self {
-        Self::with_state(super::postgres_tests::bridge_handler_test_state_on(database_url).await)
+        let state = bridge_handler_test_state()
             .await
-    }
-    async fn with_state(state: Option<Arc<crate::state::AppState>>) -> Self {
-        let state = state.expect("Postgres and Redis");
+            .expect("Postgres and Redis");
         // A fresh community has no change written before the kept heads, so
         // checks and lists read them, as on a relay whose backfill is done.
         state
@@ -116,8 +110,19 @@ impl Fixture {
         path: &str,
         body: Value,
     ) -> (axum::http::StatusCode, Value) {
+        self.request_through(self.state.clone(), key, path, body)
+            .await
+    }
+    /// A request to another relay on the same database (its own pool).
+    async fn request_through(
+        &self,
+        state: Arc<crate::state::AppState>,
+        key: &Keys,
+        path: &str,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
         use tower::ServiceExt;
-        let response = crate::router::build_router(self.state.clone())
+        let response = crate::router::build_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -775,9 +780,19 @@ async fn a_list_answers_newest_changes_as_a_plain_read() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_field_read_past_its_deadline_answers_query_timed_out() {
+    let f = Fixture::new().await;
+    // Only the request under test goes through a relay whose reads have a
+    // 300 ms deadline; the setup runs without one.
     let base = crate::test_support::database_url();
     let sep = if base.contains('?') { '&' } else { '?' };
-    let f = Fixture::on(&format!("{base}{sep}options=-c%20statement_timeout%3D300")).await;
+    let hurried = super::postgres_tests::bridge_handler_test_state_on(&format!(
+        "{base}{sep}options=-c%20statement_timeout%3D300"
+    ))
+    .await
+    .expect("Postgres and Redis");
+    hurried
+        .field_heads_ready
+        .store(true, std::sync::atomic::Ordering::Release);
     let d = Uuid::new_v4().to_string();
     let root = EventBuilder::new(Kind::Custom(30850), "")
         .tags(
@@ -793,17 +808,20 @@ async fn a_field_read_past_its_deadline_answers_query_timed_out() {
         .unwrap();
     f.publish(&root).await;
     let list = json!([{"fields": "newest", "kinds": [30850], "#d": [d]}]);
-    let (status, body) = f.request("/query", list.clone()).await;
+    let (status, body) = f
+        .request_through(hurried.clone(), &f.owner, "/query", list.clone())
+        .await;
     assert!(status.is_success(), "{status}: {body}");
 
     // The kept heads are what a list reads once the backfill is done; held
-    // locked, the read waits past its 300 ms deadline and is cancelled.
+    // locked (briefly: a parallel test's change write waits on it), the read
+    // waits past its deadline and is cancelled.
     let mut lock = f.pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE file_field_heads IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *lock)
         .await
         .unwrap();
-    let (status, body) = f.request("/query", list).await;
+    let (status, body) = f.request_through(hurried, &f.owner, "/query", list).await;
     lock.rollback().await.unwrap();
     assert_eq!(
         status,
@@ -2789,6 +2807,24 @@ async fn a_to_do_converts_into_an_issue_and_back() {
     for kept in [&convert, &started, &assigned] {
         assert!(listed.to_string().contains(&kept.id.to_hex()), "{listed}");
     }
+    // Before the startup backfill has checked the kept heads, a list folds the
+    // stored changes, found through `idx_events_change_file` by the forms
+    // their file has had; it answers the same, the converted lines included.
+    let ready = &f.state.field_heads_ready;
+    ready.store(false, std::sync::atomic::Ordering::Release);
+    let (_, folded) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "#h": [h.clone()]}]),
+        )
+        .await;
+    ready.store(true, std::sync::atomic::Ordering::Release);
+    let sorted = |v: &Value| {
+        let mut ids = ids_of(v);
+        ids.sort();
+        ids
+    };
+    assert_eq!(sorted(&folded), sorted(&listed), "the fold: {folded}");
     let (_, found) = f
         .request(
             "/query",

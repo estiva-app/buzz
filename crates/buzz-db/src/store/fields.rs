@@ -57,20 +57,27 @@ pub(crate) fn tags_of(value: serde_json::Value) -> Vec<Vec<String>> {
 }
 
 /// A change's file, over `events e`: its first `a` with a value, as
-/// [`fields::parse_change`] reads it. Spelled exactly as the index
-/// `idx_events_change_file` (migrations/1010) keeps it, which the planner
-/// uses only for this expression beside the literals in
-/// [`changes_to_files`]; any other spelling scans every change.
-pub(crate) const CHANGE_FILE: &str = "(jsonb_path_query_first(e.tags, \
+/// [`fields::parse_change`] reads it.
+const CHANGE_FILE: &str = "(jsonb_path_query_first(e.tags, \
      'strict $[*] ? (@[0] == \"a\" && @.size() >= 2 && @[1] != \"\")[1]', '{}', true) #>> '{}')";
+
+/// How many characters of [`CHANGE_FILE`] the index `idx_events_change_file`
+/// (migrations/1010) keeps: a btree entry has a size limit, and a change
+/// naming a longer file must still be stored.
+const CHANGE_FILE_KEY_CHARS: usize = 256;
 
 /// The live changes (over `events e`) in community `$1` to one of the files
 /// the `text[]` parameter `files` names, read through
-/// `idx_events_change_file`. Its kind and `deleted_at` are literals, so the
-/// partial index matches under a generic plan too.
+/// `idx_events_change_file`. The index key is spelled exactly as the index
+/// keeps it, which the planner uses only beside the literal kind and
+/// `deleted_at` (also under a generic plan); any other spelling scans every
+/// change. The full value is then compared, since two files may share the
+/// key's first characters.
 pub(crate) fn changes_to_files(files: &str) -> String {
+    let n = CHANGE_FILE_KEY_CHARS;
     format!(
         "e.community_id = $1 AND e.kind = {KIND_LL_CHANGE} AND e.deleted_at IS NULL \
+         AND left({CHANGE_FILE}, {n}) = ANY(ARRAY(SELECT left(f, {n}) FROM unnest({files}) f)) \
          AND {CHANGE_FILE} = ANY({files})"
     )
 }
@@ -198,14 +205,8 @@ pub(crate) async fn load_changes(
     }
     // Each listed file's changes come by index, so the read grows with those
     // changes alone; a jsonpath OR over every address cost changes × files
-    // (20.7 s for 2,000 files on production, 8 Dec 2026). Memoize would cache
-    // each change's unpacked tags under its tags, which no two changes share:
-    // off, a quarter of the read on production.
-    let mut tx = sqlx::Connection::begin(conn).await?;
-    sqlx::query("SET LOCAL enable_memoize = off")
-        .execute(&mut *tx)
-        .await?;
-    let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+    // (20.7 s for 2,000 files on production, 8 Dec 2026).
+    let sql = format!(
         "WITH {changes}, {CANDIDATES_CTE}, ranked AS ( \
            SELECT DISTINCT ON (c.a, c.folder, c.field) c.id, c.created_at, c.tags, c.a \
            FROM candidates c \
@@ -213,13 +214,36 @@ pub(crate) async fn load_changes(
          ) \
          SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS}, a FROM ranked",
         changes = changes_cte(&changes_to_files("$2")),
-    )))
-    .bind(community.as_uuid())
-    .bind(&named)
-    .fetch_all(&mut *tx)
-    .await?;
+    );
+    if named.len() < MEMOIZE_OFF_FROM {
+        return Ok(parse_rows(fold_rows(conn, &sql, community, &named).await?));
+    }
+    // A list: Memoize would cache each change's unpacked tags under its tags,
+    // which no two changes share; off, it is a quarter faster on production.
+    // Only lists pay the transaction, never a write's one-file fold.
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SET LOCAL enable_memoize = off")
+        .execute(&mut *tx)
+        .await?;
+    let rows = fold_rows(&mut tx, &sql, community, &named).await?;
     tx.commit().await?;
     Ok(parse_rows(rows))
+}
+
+/// From how many listed files [`load_changes`] folds with Memoize off.
+const MEMOIZE_OFF_FROM: usize = 50;
+
+async fn fold_rows(
+    conn: &mut sqlx::PgConnection,
+    sql: &str,
+    community: CommunityId,
+    files: &[String],
+) -> Result<Vec<LightRow>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .bind(community.as_uuid())
+        .bind(files)
+        .fetch_all(conn)
+        .await?)
 }
 
 /// `changes`: the stored changes `filter` keeps (over `events e`), each one's

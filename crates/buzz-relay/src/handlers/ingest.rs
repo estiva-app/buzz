@@ -9084,6 +9084,19 @@ mod postgres_tests {
             !rename(elsewhere, "nope").await.0,
             "refused where its person is not"
         );
+        let post = |channel: Uuid| {
+            let event = EventBuilder::new(Kind::Custom(9), "from the agent")
+                .tags([nostr::Tag::parse(["h", &channel.to_string()]).unwrap()])
+                .sign_with_keys(&agent)
+                .expect("sign");
+            let (state, tenant, auth) = (state.clone(), tenant.clone(), http_auth(&agent));
+            async move {
+                match ingest_event(&state, &tenant, event, auth).await {
+                    Ok(result) => (result.accepted, result.message),
+                    Err(error) => (false, format!("{error:?}")),
+                }
+            }
+        };
 
         let removed = send(&admin, 9001, team, &[&["p", &agent_hex]]).await;
         assert!(removed.0, "{}", removed.1);
@@ -9092,6 +9105,23 @@ mod postgres_tests {
             after.0,
             "a team cannot keep a person and shut their agent out: {}",
             after.1
+        );
+        // An open team takes posts from anyone in the company; a private one
+        // only from its members, so it shows whose row the agent posts on.
+        let private = [&["visibility", "private"][..]];
+        let inside = create_team(&state, &tenant, &admin, &private).await;
+        let shut = create_team(&state, &tenant, &admin, &private).await;
+        let added = send(&admin, 9000, inside, &[&["p", &owner_hex]]).await;
+        assert!(added.0, "{}", added.1);
+        let posted = post(inside).await;
+        assert!(
+            posted.0,
+            "posts in a private team its person is in, unlisted itself: {}",
+            posted.1
+        );
+        assert!(
+            !post(shut).await.0,
+            "never posts in a private team its person is not in"
         );
 
         let refused = send(&admin, 9000, team, &[&["p", &agent_hex]]).await;

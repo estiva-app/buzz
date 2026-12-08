@@ -17,9 +17,15 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        let state = bridge_handler_test_state()
+        Self::with_state(bridge_handler_test_state().await).await
+    }
+    /// A fixture whose relay reads the database at `database_url`.
+    async fn on(database_url: &str) -> Self {
+        Self::with_state(super::postgres_tests::bridge_handler_test_state_on(database_url).await)
             .await
-            .expect("Postgres and Redis");
+    }
+    async fn with_state(state: Option<Arc<crate::state::AppState>>) -> Self {
+        let state = state.expect("Postgres and Redis");
         // A fresh community has no change written before the kept heads, so
         // checks and lists read them, as on a relay whose backfill is done.
         state
@@ -758,6 +764,53 @@ async fn a_list_answers_newest_changes_as_a_plain_read() {
         body.as_array().unwrap().iter().all(|e| e["kind"] != 1851),
         "no change reaches someone outside the Folder: {body}"
     );
+}
+
+/// Estiva: a list whose field read the database cancels at its statement
+/// deadline answers the relay's 503 `query timed out`, as every other bridge
+/// read does, never a 500. On 8 Dec 2026 lists failed with 500s after ~120 s
+/// for ten minutes after a deploy (Sentry RELAY-4, RELAY-5).
+/// Mutation: map `newest_changes`' error with `internal_error` again → RED
+/// (500).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_field_read_past_its_deadline_answers_query_timed_out() {
+    let base = crate::test_support::database_url();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let f = Fixture::on(&format!("{base}{sep}options=-c%20statement_timeout%3D300")).await;
+    let d = Uuid::new_v4().to_string();
+    let root = EventBuilder::new(Kind::Custom(30850), "")
+        .tags(
+            [
+                vec!["d".to_owned(), d.clone()],
+                vec!["title".into(), "P".into()],
+                vec!["h".into(), f.home.to_string()],
+            ]
+            .into_iter()
+            .map(|t| Tag::parse(t).unwrap()),
+        )
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    f.publish(&root).await;
+    let list = json!([{"fields": "newest", "kinds": [30850], "#d": [d]}]);
+    let (status, body) = f.request("/query", list.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    // The kept heads are what a list reads once the backfill is done; held
+    // locked, the read waits past its 300 ms deadline and is cancelled.
+    let mut lock = f.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE file_field_heads IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let (status, body) = f.request("/query", list).await;
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["error"], crate::api::QUERY_TIMED_OUT, "{body}");
 }
 
 /// Estiva: opening a file (`"text": true` beside `#d`, SPEC §6.13, C40) reads

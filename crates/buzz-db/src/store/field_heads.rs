@@ -114,16 +114,12 @@ async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
          INSERT INTO file_field_heads \
            (community_id, file, folder, field, change_id, change_created_at, order_ms) \
          SELECT $1, file, folder, field, id, created_at, order_ms FROM ranked \
-         WHERE file = ANY($5)",
-        ranked = ranked_cte(
-            "e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
-             AND e.tags @? $4::jsonpath"
-        ),
+         WHERE file = ANY($4)",
+        ranked = ranked_cte(&crate::store::fields::changes_to_files("$2")),
     )))
     .bind(community.as_uuid())
-    .bind(KIND_LL_CHANGE as i32)
+    .bind(named)
     .bind(file_address_regex())
-    .bind(crate::event::exact_tag_jsonpath("a", named))
     .bind(files)
     .execute(tx.conn())
     .await?;

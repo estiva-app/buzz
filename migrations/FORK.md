@@ -1,6 +1,6 @@
 # Estiva fork migrations
 
-`estiva-app/buzz` (`nfb-demo-kinds`) carries nine migrations of its own on top
+`estiva-app/buzz` (`nfb-demo-kinds`) carries ten migrations of its own on top
 of upstream `block/buzz`:
 
 | Version | File | What it does |
@@ -14,6 +14,7 @@ of upstream `block/buzz`:
 | 1007 | `1007_file_field_heads.sql` | `file_field_heads`: each file field's current change, so a list costs one row per field (SPEC §6.13) |
 | 1008 | `1008_file_forms.sql` | `file_forms`: a converted file's first and current form (SPEC §6.15) |
 | 1009 | `1009_private_team_front.sql` | `channels.front` / `channels.front_of`: a private team's two rooms (SPEC §3) |
+| 1010 | `1010_events_change_file.sql` | `idx_events_change_file`: each change by its file, so a list folds only its files' changes; prebuild it per partition (`docs/estiva-change-file-index.md`) |
 
 ## Why 1001 and 1002
 
@@ -54,7 +55,7 @@ database dump taken before it.
 
 ## Next fork migration
 
-Number it 1007. Never edit an applied one, even its comments: sqlx checksums the file,
+Number it 1011. Never edit an applied one, even its comments: sqlx checksums the file,
 and an image whose 1002 differs from the recorded one refuses to start. Keep `schema/tables/public/*.sql`,
 `scripts/maintenance/nip_rs_search_allowlist.sql` (for search changes) and the
 migration test in `crates/buzz-db/src/runtime/migration.rs` in step, as

@@ -772,9 +772,14 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // Upstream's 1..=73, then the Estiva fork's 1001..=1009 (see
+        // Upstream's 1..=73, then the Estiva fork's 1001..=1010 (see
         // migrations/FORK.md), which sort last.
-        assert_eq!(migrations.len(), 82);
+        assert_eq!(migrations.len(), 83);
+        assert_eq!(migrations[82].version, 1010);
+        assert!(migrations[82]
+            .sql
+            .as_str()
+            .contains("CREATE INDEX idx_events_change_file"));
         assert_eq!(migrations[81].version, 1009);
         assert!(migrations[81]
             .sql

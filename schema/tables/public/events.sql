@@ -93,3 +93,10 @@ CREATE INDEX idx_events_search_tsv ON events USING GIN (search_tsv);
 -- e-tag containment (`tags @> '[["e","<hex>"]]'`) for the aux closure and #e
 -- reads. Mirrors migrations/0004; jsonb_path_ops supports exactly @>.
 CREATE INDEX idx_events_tags_gin ON events USING GIN (tags jsonb_path_ops);
+
+-- Estiva: each live change (kind:1851) by its file, its first `a` with a
+-- value, so a list folds only the listed files' changes. Mirrors
+-- migrations/1010; a query must spell the expression as `fields::CHANGE_FILE`.
+CREATE INDEX idx_events_change_file ON events (community_id,
+    (jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2 && @[1] != "")[1]', '{}', true) #>> '{}'))
+    WHERE kind = 1851 AND deleted_at IS NULL;

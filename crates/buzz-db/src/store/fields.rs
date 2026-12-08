@@ -56,9 +56,23 @@ pub(crate) fn tags_of(value: serde_json::Value) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// `kind:pubkey:d`, matched exactly on any `a` tag.
-fn a_tag_jsonpath(addresses: &[String]) -> String {
-    crate::event::exact_tag_jsonpath("a", addresses)
+/// A change's file, over `events e`: its first `a` with a value, as
+/// [`fields::parse_change`] reads it. Spelled exactly as the index
+/// `idx_events_change_file` (migrations/1010) keeps it, which the planner
+/// uses only for this expression beside the literals in
+/// [`changes_to_files`]; any other spelling scans every change.
+pub(crate) const CHANGE_FILE: &str = "(jsonb_path_query_first(e.tags, \
+     'strict $[*] ? (@[0] == \"a\" && @.size() >= 2 && @[1] != \"\")[1]', '{}', true) #>> '{}')";
+
+/// The live changes (over `events e`) in community `$1` to one of the files
+/// the `text[]` parameter `files` names, read through
+/// `idx_events_change_file`. Its kind and `deleted_at` are literals, so the
+/// partial index matches under a generic plan too.
+pub(crate) fn changes_to_files(files: &str) -> String {
+    format!(
+        "e.community_id = $1 AND e.kind = {KIND_LL_CHANGE} AND e.deleted_at IS NULL \
+         AND {CHANGE_FILE} = ANY({files})"
+    )
 }
 
 type LightRow = (Vec<u8>, DateTime<Utc>, serde_json::Value, String);
@@ -182,7 +196,15 @@ pub(crate) async fn load_changes(
         .await?;
         return Ok(parse_rows(rows));
     }
-    let addresses = &named;
+    // Each listed file's changes come by index, so the read grows with those
+    // changes alone; a jsonpath OR over every address cost changes × files
+    // (20.7 s for 2,000 files on production, 8 Dec 2026). Memoize would cache
+    // each change's unpacked tags under its tags, which no two changes share:
+    // off, a quarter of the read on production.
+    let mut tx = sqlx::Connection::begin(conn).await?;
+    sqlx::query("SET LOCAL enable_memoize = off")
+        .execute(&mut *tx)
+        .await?;
     let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "WITH {changes}, {CANDIDATES_CTE}, ranked AS ( \
            SELECT DISTINCT ON (c.a, c.folder, c.field) c.id, c.created_at, c.tags, c.a \
@@ -190,16 +212,13 @@ pub(crate) async fn load_changes(
            ORDER BY c.a, c.folder, c.field, {HEAD_ORDER} \
          ) \
          SELECT DISTINCT ON (id) id, created_at, {LIGHT_TAGS}, a FROM ranked",
-        changes = changes_cte(
-            "e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL \
-             AND e.tags @? $3::jsonpath"
-        ),
+        changes = changes_cte(&changes_to_files("$2")),
     )))
     .bind(community.as_uuid())
-    .bind(KIND_LL_CHANGE as i32)
-    .bind(a_tag_jsonpath(addresses))
-    .fetch_all(conn)
+    .bind(&named)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(parse_rows(rows))
 }
 

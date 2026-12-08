@@ -8051,13 +8051,22 @@ mod postgres_tests {
     /// relay's, so the client may retry: never a refusal (TEA-9). The command
     /// goes through the validation ingest runs and the mapping it answers
     /// with (`validation_error`); the ingest gates before it read the same
-    /// table, so they are left out. Only the access check on the topic's own
-    /// team reads `channel_members` here, which fails.
+    /// table, so they are left out. Only the access check on the file's own
+    /// team reads `channel_members` here, which fails: for a topic in
+    /// `may_open_topics`, for a project in `may_read_homes`.
     /// Mutation: map every validation error through `rule_refusal` → the
-    /// client is told `error: database error…` as a refusal → RED.
+    /// client is told `error: database error…` as a refusal → RED; answer a
+    /// failed lookup in `may_read_homes` as `Ok(false)` → the project is
+    /// refused `not-member` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn a_failed_topic_access_lookup_is_internal() {
+        for kind in [30840, 30850] {
+            failed_access_lookup_is_internal(kind).await;
+        }
+    }
+
+    async fn failed_access_lookup_is_internal(kind: u16) {
         use crate::handlers::group_state_postgres_tests as group;
         use nostr::{Keys, Tag};
 
@@ -8081,16 +8090,17 @@ mod postgres_tests {
                 group::create_team(&healthy, &tenant, &stranger, &[&["visibility", "private"]])
                     .await;
             let d = Uuid::new_v4().to_string();
-            let topic = EventBuilder::new(Kind::Custom(30840), "")
+            let file = EventBuilder::new(Kind::Custom(kind), "")
                 .tags([
                     Tag::parse(["d", &d]).unwrap(),
                     Tag::parse(["h", &private.to_string()]).unwrap(),
+                    Tag::parse(["name", "file"]).unwrap(),
                 ])
                 .sign_with_keys(&stranger)
-                .expect("sign topic");
-            let made = ingest_event(&healthy, &tenant, topic, group::http_auth(&stranger))
+                .expect("sign file");
+            let made = ingest_event(&healthy, &tenant, file, group::http_auth(&stranger))
                 .await
-                .expect("topic");
+                .expect("file");
             assert!(made.accepted, "{}", made.message);
 
             let restricted = table_blind_pool(&admin, &db_url, &role, "channel_members").await?;
@@ -8119,8 +8129,8 @@ mod postgres_tests {
             Err(IngestError::Internal(reason)) => {
                 assert!(reason.starts_with("error: database error"), "{reason}")
             }
-            Err(other) => panic!("a failed access lookup must be internal, got {other:?}"),
-            Ok(()) => panic!("a failed access lookup must not pass"),
+            Err(other) => panic!("{kind}: a failed access lookup must be internal, got {other:?}"),
+            Ok(()) => panic!("{kind}: a failed access lookup must not pass"),
         }
     }
 

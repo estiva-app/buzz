@@ -61,8 +61,11 @@ pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(
-        "SELECT 1 FROM relay_members \
-         WHERE community_id = $1 AND role IN ('admin', 'owner') LIMIT 1",
+        "SELECT 1 FROM relay_members rm \
+         WHERE rm.community_id = $1 AND rm.role IN ('admin', 'owner') \
+           AND NOT EXISTS (SELECT 1 FROM users u WHERE u.community_id = rm.community_id \
+               AND u.pubkey = decode(rm.pubkey, 'hex') AND u.agent_owner_pubkey IS NOT NULL) \
+         LIMIT 1",
     )
     .bind(community.as_uuid())
     .fetch_optional(&mut *connection)
@@ -71,6 +74,13 @@ pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result
 }
 
 /// Returns the relay member record for `pubkey` in `community`, or `None`.
+///
+/// A person's own agent (a `users` row with an NIP-OA owner) never holds a
+/// workspace role: whatever its row says, its `role` reads `member`. Every
+/// owner/admin check reads the role here, so the rule is judged when the act
+/// happens, even for a row written before the relay knew the key was an agent.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
 pub async fn get_relay_member(
     pool: &PgPool,
     community: CommunityId,
@@ -79,8 +89,12 @@ pub async fn get_relay_member(
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(
-        "SELECT pubkey, role, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+        "SELECT rm.pubkey, \
+                CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.community_id = rm.community_id \
+                     AND u.pubkey = decode(rm.pubkey, 'hex') AND u.agent_owner_pubkey IS NOT NULL) \
+                THEN 'member' ELSE rm.role END AS role, \
+                rm.added_by, rm.created_at, rm.updated_at \
+         FROM relay_members rm WHERE rm.community_id = $1 AND rm.pubkey = $2",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
@@ -1702,6 +1716,51 @@ mod postgres_tests {
         .fetch_one(pool)
         .await
         .expect("count acceptances")
+    }
+
+    /// An admin row held by a person's own agent is no steward: the agent
+    /// reads as a member, and a workspace whose only admin is an agent has
+    /// nobody running it until a person holds the role.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_persons_agent_is_no_steward() {
+        let pool = setup_pool().await;
+        let community = make_test_community(&pool).await;
+        let (person, agent) = (test_pubkey(), test_pubkey());
+        for (pubkey, owner) in [(&person, None), (&agent, Some(&person))] {
+            sqlx::query(
+                "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) \
+                 VALUES ($1, decode($2, 'hex'), decode($3, 'hex'))",
+            )
+            .bind(community.as_uuid())
+            .bind(pubkey)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .expect("insert user");
+        }
+        let admit = |pubkey: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO relay_members (community_id, pubkey, role, added_by) \
+                     VALUES ($1, $2, 'admin', NULL)",
+                )
+                .bind(community.as_uuid())
+                .bind(pubkey)
+                .execute(&pool)
+                .await
+                .expect("insert admin row");
+            }
+        };
+
+        admit(agent.clone()).await;
+        assert_role(&pool, community, &agent, "member").await;
+        assert!(!has_admin_or_owner(&pool, community).await.expect("steward"));
+
+        admit(person.clone()).await;
+        assert_role(&pool, community, &person, "admin").await;
+        assert!(has_admin_or_owner(&pool, community).await.expect("steward"));
     }
 
     /// Both removal paths delete acceptance evidence themselves: with every

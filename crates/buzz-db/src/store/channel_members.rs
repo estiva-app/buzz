@@ -1802,7 +1802,9 @@ const ACTS_AS_OWNER_OF_OWNERLESS: &str = "SELECT \
              AND NOT EXISTS (SELECT 1 FROM users ag WHERE ag.community_id = $1 \
                  AND ag.pubkey = cm.pubkey AND ag.agent_owner_pubkey IS NOT NULL)) \
      AND EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = $1 \
-             AND rm.pubkey = encode($3, 'hex') AND rm.role IN ('owner', 'admin')) AS acts";
+             AND rm.pubkey = encode($3, 'hex') AND rm.role IN ('owner', 'admin')) \
+     AND NOT EXISTS (SELECT 1 FROM users u WHERE u.community_id = $1 \
+             AND u.pubkey = $3 AND u.agent_owner_pubkey IS NOT NULL) AS acts";
 
 /// Whether `actor` acts as an owner of a team that has none: the team (a
 /// stream or forum, never a DM) has no active owner, and `actor` is an owner

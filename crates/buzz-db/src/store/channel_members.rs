@@ -1488,12 +1488,14 @@ pub async fn get_members_bulk(
 /// `JOIN users` yields nothing when `agent_owner_pubkey` is NULL, so a human —
 /// or an agent that never proved an owner — gets exactly the upstream result
 /// set. The owner must also still be a relay member: someone removed from the
-/// workspace takes their agent's inherited Folders with them at once, while
-/// the agent keeps what it was added to directly (Decided 2026-10-27, Estiva
-/// issue fd9fd483).
+/// workspace takes their agent's inherited Folders with them at once.
 ///
-/// **DMs are excluded, deliberately.** Inheriting somebody's group channels is
-/// delegation; inheriting their private conversations is surveillance.
+/// In a team (a stream or forum) an agent's own row counts for nothing: it
+/// stands where its person stands, a removed row no longer keeps it out, and
+/// a listed one no longer lets it in.
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+///
+/// **DMs are excluded** until the twins rule reaches them (stage 2).
 pub async fn get_accessible_channel_ids(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1511,6 +1513,7 @@ pub async fn get_accessible_channel_ids(
         JOIN channels c ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL
         WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
           AND {member_types}
+          AND NOT {agent_row_in_team}
         UNION
         SELECT id AS channel_id
         FROM channels
@@ -1526,12 +1529,11 @@ pub async fn get_accessible_channel_ids(
           AND c.channel_type <> 'dm'
           AND {member_types}
           AND {owner_is_relay_member}
-          AND {agent_not_removed}
         "#,
         member_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
         open_types = crate::store::channel::legacy_channel_type_sql("channel_type"),
         owner_is_relay_member = owner_is_relay_member_sql("u"),
-        agent_not_removed = agent_not_removed_sql("u", "cm.channel_id"),
+        agent_row_in_team = agent_row_in_team_sql("cm", "c"),
     );
     // Built only from the constant type list.
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -1967,10 +1969,10 @@ pub async fn get_accessible_channels(
         FROM channels c
         LEFT JOIN channel_members cm
             ON c.community_id = cm.community_id AND c.id = cm.channel_id AND cm.pubkey = $2 AND cm.removed_at IS NULL
+           AND NOT {agent_row_in_team}
         LEFT JOIN users au
             ON au.community_id = c.community_id AND au.pubkey = $2
            AND {owner_is_relay_member}
-           AND {agent_not_removed}
         LEFT JOIN channel_members ocm
             ON c.community_id = ocm.community_id AND c.id = ocm.channel_id
            AND ocm.pubkey = au.agent_owner_pubkey AND ocm.removed_at IS NULL
@@ -1981,7 +1983,7 @@ pub async fn get_accessible_channels(
     "#,
         legacy_types = crate::store::channel::legacy_channel_type_sql("c.channel_type"),
         owner_is_relay_member = owner_is_relay_member_sql("au"),
-        agent_not_removed = agent_not_removed_sql("au", "c.id"),
+        agent_row_in_team = agent_row_in_team_sql("cm", "c"),
     );
 
     let sql = if visibility_filter.is_some() {
@@ -2231,23 +2233,12 @@ fn owner_is_relay_member_sql(users_alias: &str) -> String {
     )
 }
 
-/// SQL predicate: the agent `{users_alias}.pubkey` has not been removed from
-/// `{channel_col}`. A removed row outlives the owner's membership, so an agent
-/// taken out of a Folder stays out while its owner is in, until it is added
-/// back (Decided 2026-10-27, Estiva issue fd9fd483).
-fn agent_not_removed_sql(users_alias: &str, channel_col: &str) -> String {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM channel_members ar \
-          WHERE ar.community_id = {users_alias}.community_id \
-            AND ar.channel_id = {channel_col} \
-            AND ar.pubkey = {users_alias}.pubkey AND ar.removed_at IS NOT NULL)"
-    )
-}
-
 /// The proven owner through whom `agent_pubkey` inherits `channel_id`, or
 /// `None` when the pubkey has no owner, the owner is not an active member, the
-/// owner is no longer a relay member, the channel is a DM, or the agent was
-/// removed from the channel and not added back.
+/// owner is no longer a relay member, or the channel is a DM. Removing the
+/// agent from a channel no longer keeps it out while its owner is in (record
+/// a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them,
+/// superseding removing-an-agent-from-a-folder-keeps-it-out).
 ///
 /// The write half of PEEK-173, and the counterpart to the owner arm of
 /// [`get_accessible_channel_ids`] (same predicate). The caller judges the
@@ -2275,10 +2266,8 @@ pub async fn inheriting_owner(
            ON cm.community_id = c.community_id AND cm.channel_id = c.id AND c.deleted_at IS NULL \
          WHERE u.community_id = $1 AND u.pubkey = $3 AND cm.channel_id = $2 \
            AND c.channel_type <> 'dm' \
-           AND {owner_is_relay_member} \
-           AND {agent_not_removed}",
+           AND {owner_is_relay_member}",
         owner_is_relay_member = owner_is_relay_member_sql("u"),
-        agent_not_removed = agent_not_removed_sql("u", "cm.channel_id"),
     );
     // Built only from constants.
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -2288,6 +2277,198 @@ pub async fn inheriting_owner(
         .fetch_optional(&mut *connection)
         .await?;
     Ok(row.map(|r| r.try_get("owner")).transpose()?)
+}
+
+/// SQL predicate: the channel `{channel_alias}` is a team for the twins rule —
+/// a stream or forum, never a DM — the same test the ownerless-team rule reads.
+fn is_team_type_sql(channel_alias: &str) -> String {
+    format!("{channel_alias}.channel_type::text IN ('stream', 'forum')")
+}
+
+/// SQL predicate: the member row `{member_alias}` is a person's own agent's
+/// row in a team `{channel_alias}`. Such a row grants nothing: in a team an
+/// agent stands where its person stands, never on its own place.
+fn agent_row_in_team_sql(member_alias: &str, channel_alias: &str) -> String {
+    format!(
+        "({team} AND EXISTS (SELECT 1 FROM users ag \
+          WHERE ag.community_id = {member_alias}.community_id \
+            AND ag.pubkey = {member_alias}.pubkey AND ag.agent_owner_pubkey IS NOT NULL))",
+        team = is_team_type_sql(channel_alias),
+    )
+}
+
+/// Who stands for a signer in a team (SPEC §3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamStanding {
+    /// Not a person's own agent, or not a team: the signer's own place counts.
+    Own,
+    /// A person's own agent in a team, whose person is still in the workspace:
+    /// the person's place counts, and the agent's own row counts for nothing.
+    Person(Vec<u8>),
+    /// A person's own agent in a team whose person has left the workspace: no
+    /// place counts, its own row included.
+    Nobody,
+}
+
+/// Whose place in `channel_id` answers for `signer`: the person's, when
+/// `signer` is a person's own agent (its NIP-OA owner, `agent_owner_pubkey`)
+/// and the channel is a team; see [`TeamStanding`].
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+pub async fn team_standing(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    signer: &[u8],
+) -> Result<TeamStanding> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let sql = format!(
+        "SELECT u.agent_owner_pubkey AS owner, {owner_is_relay_member} AS present \
+         FROM users u \
+         JOIN channels c ON c.community_id = u.community_id AND c.id = $2 AND c.deleted_at IS NULL \
+         WHERE u.community_id = $1 AND u.pubkey = $3 AND u.agent_owner_pubkey IS NOT NULL \
+           AND {team}",
+        owner_is_relay_member = owner_is_relay_member_sql("u"),
+        team = is_team_type_sql("c"),
+    );
+    // Built only from constants.
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(signer)
+        .fetch_optional(&mut *connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(TeamStanding::Own);
+    };
+    if row.try_get::<bool, _>("present")? {
+        Ok(TeamStanding::Person(row.try_get("owner")?))
+    } else {
+        Ok(TeamStanding::Nobody)
+    }
+}
+
+/// Who `signer` stands as wherever its standing is its person's — a team, or
+/// a team it creates: [`TeamStanding::Person`] for a person's own agent whose
+/// person is still in the workspace, [`TeamStanding::Nobody`] for one whose
+/// person has left, else [`TeamStanding::Own`].
+pub async fn agent_standing(
+    pool: &PgPool,
+    community_id: CommunityId,
+    signer: &[u8],
+) -> Result<TeamStanding> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let sql = format!(
+        "SELECT u.agent_owner_pubkey AS owner, {owner_is_relay_member} AS present \
+         FROM users u \
+         WHERE u.community_id = $1 AND u.pubkey = $2 AND u.agent_owner_pubkey IS NOT NULL",
+        owner_is_relay_member = owner_is_relay_member_sql("u"),
+    );
+    // Built only from constants.
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(signer)
+        .fetch_optional(&mut *connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(TeamStanding::Own);
+    };
+    if row.try_get::<bool, _>("present")? {
+        Ok(TeamStanding::Person(row.try_get("owner")?))
+    } else {
+        Ok(TeamStanding::Nobody)
+    }
+}
+
+/// One team a person's own agent owns while its person does not: `(team,
+/// agent, person)`. Only a person still in the workspace is named.
+pub type AgentOwnedTeam = (Uuid, Vec<u8>, Vec<u8>);
+
+/// Every team (a stream or forum) where a person's own agent holds the owner
+/// role and its person is not an owner, for handing it to the person: what an
+/// agent creates is its person's.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+pub async fn agent_owned_teams(
+    pool: &PgPool,
+    community_id: CommunityId,
+) -> Result<Vec<AgentOwnedTeam>> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let sql = format!(
+        "SELECT cm.channel_id, cm.pubkey AS agent, u.agent_owner_pubkey AS person \
+         FROM channel_members cm \
+         JOIN users u ON u.community_id = cm.community_id AND u.pubkey = cm.pubkey \
+           AND u.agent_owner_pubkey IS NOT NULL \
+         JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
+           AND c.deleted_at IS NULL \
+         WHERE cm.community_id = $1 AND cm.role = 'owner' AND cm.removed_at IS NULL \
+           AND {team} AND {owner_is_relay_member} \
+           AND NOT EXISTS (SELECT 1 FROM channel_members pm \
+             WHERE pm.community_id = cm.community_id AND pm.channel_id = cm.channel_id \
+               AND pm.pubkey = u.agent_owner_pubkey AND pm.role = 'owner' AND pm.removed_at IS NULL) \
+         ORDER BY cm.channel_id",
+        team = is_team_type_sql("c"),
+        owner_is_relay_member = owner_is_relay_member_sql("u"),
+    );
+    // Built only from constants.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .fetch_all(&mut *connection)
+        .await?;
+    rows.into_iter()
+        .map(|r| {
+            Ok((
+                r.try_get("channel_id")?,
+                r.try_get("agent")?,
+                r.try_get("person")?,
+            ))
+        })
+        .collect()
+}
+
+impl Db {
+    /// Teams an owned agent owns and its person does not; see
+    /// [`agent_owned_teams`].
+    #[datastore_span(name = "agent_owned_teams", system = "postgresql")]
+    pub async fn agent_owned_teams(
+        &self,
+        community_id: CommunityId,
+    ) -> Result<Vec<AgentOwnedTeam>> {
+        agent_owned_teams(&self.pool, community_id).await
+    }
+
+    /// Who `signer` stands as in a team it creates; see [`agent_standing`].
+    #[datastore_span(name = "agent_standing", system = "postgresql")]
+    pub async fn agent_standing(
+        &self,
+        community_id: CommunityId,
+        signer: &[u8],
+    ) -> Result<TeamStanding> {
+        agent_standing(&self.pool, community_id, signer).await
+    }
+
+    /// Whose place in a team answers for `signer`; see [`team_standing`].
+    #[datastore_span(name = "team_standing", system = "postgresql")]
+    pub async fn team_standing(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        signer: &[u8],
+    ) -> Result<TeamStanding> {
+        team_standing(&self.pool, community_id, channel_id, signer).await
+    }
 }
 
 impl Db {

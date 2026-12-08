@@ -565,30 +565,6 @@ fn check_deletion_privacy_k_tag(event: &Event, target_kind: u32) -> anyhow::Resu
     Ok(())
 }
 
-/// Returns `true` if `actor_bytes` is the NIP-OA owner of **any** active owner-role
-/// member in `members`. Used by kind:9002 and kind:9008 to authorize the owning
-/// human of a channel's agent-owner(s) even when the human is not a channel member.
-///
-/// Checking all active owners (not just the first) is correct under co-ownership:
-/// an agent may be promoted to owner later, or multiple agents may co-own a channel.
-async fn actor_owns_any_owner_agent(
-    state: &Arc<AppState>,
-    community_id: buzz_core::CommunityId,
-    members: &[buzz_db::channel::MemberRecord],
-    actor_bytes: &[u8],
-) -> anyhow::Result<bool> {
-    for owner in members.iter().filter(|m| m.role == "owner") {
-        if state
-            .db
-            .is_agent_owner(community_id, &owner.pubkey, actor_bytes)
-            .await?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Returns `true` if `actor_bytes` holds the `owner` or `admin` role in the
 /// community's `relay_members` roster — the same authority that lets them
 /// moderate any channel (`moderation_authz.rs`). Used by kind:9008 so a
@@ -651,6 +627,10 @@ pub(crate) const COMPANY_FOLDER_HOLDS_EVERYONE: &str =
 
 /// Why a service key is put on no team (SPEC §3.4).
 pub(crate) const SERVICE_ON_NO_TEAM: &str = "a key that only does a job is on no team";
+
+/// Why a person's own agent is not put on a team.
+pub(crate) const AGENT_NEVER_ON_A_TEAM: &str =
+    "a person's own agent is where its person is and is never added to a team";
 
 /// Why a key not in the company cannot be put on the Company team.
 pub(crate) const COMPANY_FOLDER_ONLY_THE_COMPANY: &str =
@@ -820,22 +800,27 @@ pub async fn validate_admin_event(
         let members = initial_members(event)?;
         // Ingest confirms a resend of a stored create without writing anything,
         // so a policy changed since then must not refuse it.
-        if members.is_empty()
-            || state
-                .db
-                .get_event_by_id_for_event_write(tenant.community(), event.id.as_bytes())
-                .await?
-                .is_some()
+        if state
+            .db
+            .get_event_by_id_for_event_write(tenant.community(), event.id.as_bytes())
+            .await?
+            .is_some()
         {
             return Ok(());
         }
-        let actor_bytes = event.pubkey.to_bytes().to_vec();
+        // A team a person's own agent creates is its person's.
+        let actor_bytes = creator_of(tenant, state, event)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!(Code::NotMember.refuse(AGENTS_PERSON_LEFT)))?;
         for member in members {
             if let Some((policy, owner)) = state
                 .db
                 .get_agent_channel_policy(tenant.community(), &member)
                 .await?
             {
+                if owner.is_some() && creates_a_team(event) {
+                    anyhow::bail!(Code::AgentNotMember.refuse(AGENT_NEVER_ON_A_TEAM));
+                }
                 channel_authz::decide_channel_add_policy(&policy, owner.as_deref(), &actor_bytes)?;
             }
         }
@@ -848,7 +833,11 @@ pub async fn validate_admin_event(
 
     refuse_private_team_change(tenant, kind, event, state, channel_id).await?;
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    // `signer` signed it; `actor_bytes` is whose place in the team answers for
+    // it — its person's, when it is a person's own agent (SPEC §3.3). What
+    // only a workspace owner or admin may do is judged on the signer alone.
+    let signer_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = standing_key_or_refuse(tenant, state, channel_id, &signer_bytes).await?;
 
     // Reject mutations on archived channels, except a member leaving by
     // themselves (still subject to the last-owner rule). kind:9002 is not
@@ -867,7 +856,7 @@ pub async fn validate_admin_event(
     // A self-join is held to the same rules as an add (SPEC §3.4): a service
     // joins no team, and only someone in the company joins the Company team.
     if kind == 9021 {
-        let joiner = event.pubkey.to_hex();
+        let joiner = hex::encode(&actor_bytes);
         if state.db.is_service(tenant.community(), &joiner).await? {
             anyhow::bail!(Code::ServiceKey.refuse(SERVICE_ON_NO_TEAM));
         }
@@ -896,7 +885,7 @@ pub async fn validate_admin_event(
                 channel_authz::decide_self_departure(&members, &actor_bytes, keeps_last_owner)?;
                 Ok(())
             } else if !members.iter().any(|m| m.role == "owner")
-                && looks_after_ownerless_team(tenant, state, channel_id, &actor_bytes).await?
+                && looks_after_ownerless_team(tenant, state, channel_id, &signer_bytes).await?
             {
                 Ok(())
             } else {
@@ -1064,7 +1053,7 @@ pub async fn validate_admin_event(
                     || k == "unlisted"
             });
             if has_privileged_tag {
-                if !may_change_group_settings(tenant, state, channel_id, &actor_bytes).await? {
+                if !may_change_group_settings(tenant, state, channel_id, &signer_bytes).await? {
                     return Err(anyhow::anyhow!(
                         "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted changes"
                     ));
@@ -1155,7 +1144,7 @@ pub async fn validate_admin_event(
                     event,
                     channel_id,
                     &author,
-                    &actor_bytes,
+                    &signer_bytes,
                 )
                 .await?
             {
@@ -1171,8 +1160,8 @@ pub async fn validate_admin_event(
             let actor_is_admin = target_kind == 45010
                 && (actor_is_channel_owner_or_admin(
                     &state.db.get_members(tenant.community(), channel_id).await?,
-                    &actor_bytes,
-                ) || actor_is_community_steward(state, tenant.community(), &actor_bytes)
+                    &signer_bytes,
+                ) || actor_is_community_steward(state, tenant.community(), &signer_bytes)
                     .await?);
             match artifact_redaction_refusal(target_kind, actor_is_admin) {
                 Some(reason) => Err(anyhow::anyhow!(reason)),
@@ -1192,21 +1181,13 @@ pub async fn validate_admin_event(
             {
                 return Err(anyhow::anyhow!("a DM is never deleted as a whole"));
             }
-            // DELETE_GROUP: the channel's owner, the owning human of the
-            // channel's agent-owner, or a community owner/admin.
+            // DELETE_GROUP: the channel's owner — a person's own agent standing
+            // as its person — or a community owner/admin signing themselves.
             let members = state.db.get_members(tenant.community(), channel_id).await?;
             let actor_member = members.iter().find(|m| m.pubkey == actor_bytes);
             let authorized = match actor_member {
                 Some(m) if m.role == "owner" => true,
-                // Allow the owning human of any active owner-role agent in the
-                // channel, even when the human is not a channel member —
-                // diverges from kind:9001 intentionally.
-                _ => {
-                    actor_owns_any_owner_agent(state, tenant.community(), &members, &actor_bytes)
-                        .await?
-                        || actor_is_community_steward(state, tenant.community(), &actor_bytes)
-                            .await?
-                }
+                _ => actor_is_community_steward(state, tenant.community(), &signer_bytes).await?,
             };
             if !authorized {
                 return Err(anyhow::anyhow!(
@@ -1662,30 +1643,105 @@ async fn emit_addressable_discovery_event(
     Ok(())
 }
 
-/// Whether `actor` may change a group's owner/admin settings (a kind:9002
-/// name, archive or visibility): an owner or admin of the group, or the
-/// owning human of an owner-role agent in it, even when that human is not a
-/// member (diverges from kind:9001 intentionally).
+/// The key whose place in `channel_id` answers for `signer` (SPEC §3.3): in a
+/// team, a person's own agent stands where its person stands and its own row
+/// counts for nothing; anyone else, and anywhere else, stands as themselves.
+/// `None` for an agent whose person has left the workspace: no place counts.
+///
+/// What only a workspace owner or admin may do (looking after a team with no
+/// owner, deleting any team) is never judged through this: it stays the
+/// signer's own (Miky, 2026-12-08).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+pub(crate) async fn standing_key(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    signer: &[u8],
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use buzz_db::channel_members::TeamStanding;
+    Ok(
+        match state
+            .db
+            .team_standing(tenant.community(), channel_id, signer)
+            .await?
+        {
+            TeamStanding::Own => Some(signer.to_vec()),
+            TeamStanding::Person(person) => Some(person),
+            TeamStanding::Nobody => None,
+        },
+    )
+}
+
+/// Whether a `kind:9007` creates a team for the twins rule: a stream or forum
+/// (its `channel_type`, `stream` when absent), never a DM.
+fn creates_a_team(event: &Event) -> bool {
+    matches!(
+        extract_tag_value(event, "channel_type").as_deref(),
+        None | Some("stream") | Some("forum")
+    )
+}
+
+/// Who a `kind:9007` makes the new group's creator and first owner: its
+/// signer, or its person when the signer is a person's own agent creating a
+/// team (SPEC §3.3: what the agent creates is its person's). `None` for an
+/// agent whose person has left the workspace.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+pub(crate) async fn creator_of(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    use buzz_db::channel_members::TeamStanding;
+    let signer = event.pubkey.to_bytes().to_vec();
+    if !creates_a_team(event) {
+        return Ok(Some(signer));
+    }
+    Ok(
+        match state.db.agent_standing(tenant.community(), &signer).await? {
+            TeamStanding::Own => Some(signer),
+            TeamStanding::Person(person) => Some(person),
+            TeamStanding::Nobody => None,
+        },
+    )
+}
+
+/// [`standing_key`], refusing an agent whose person has left the workspace.
+async fn standing_key_or_refuse(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    signer: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    standing_key(tenant, state, channel_id, signer)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!(Code::NotMember.refuse(AGENTS_PERSON_LEFT)))
+}
+
+/// Why a person's own agent changes nothing once its person has left.
+const AGENTS_PERSON_LEFT: &str = "the person this agent works for is not in the workspace";
+
+/// Whether `signer` may change a group's owner/admin settings (a kind:9002
+/// name, archive or visibility): an owner or admin of the group, standing as
+/// its person when it is a person's own agent, or a workspace owner or admin
+/// signing themselves on a team with no owner.
 async fn may_change_group_settings(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
-    actor: &[u8],
+    signer: &[u8],
 ) -> anyhow::Result<bool> {
     let members = state.db.get_members(tenant.community(), channel_id).await?;
-    if members
-        .iter()
-        .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
-    {
-        return Ok(true);
+    if let Some(actor) = standing_key(tenant, state, channel_id, signer).await? {
+        if members
+            .iter()
+            .any(|m| m.pubkey == actor && (m.role == "owner" || m.role == "admin"))
+        {
+            return Ok(true);
+        }
     }
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
-    if !members.iter().any(|m| m.role == "owner")
-        && looks_after_ownerless_team(tenant, state, channel_id, actor).await?
-    {
-        return Ok(true);
-    }
-    actor_owns_any_owner_agent(state, tenant.community(), &members, actor).await
+    Ok(!members.iter().any(|m| m.role == "owner")
+        && looks_after_ownerless_team(tenant, state, channel_id, signer).await?)
 }
 
 /// Whether `actor` looks after `channel_id` as a team with no owner (SPEC
@@ -2574,6 +2630,10 @@ async fn is_posting_member(
         .await?
         .front_of
         .unwrap_or(channel_id);
+    // A person's own agent marks where its person may (SPEC §3.3).
+    let Some(actor) = standing_key(tenant, state, roster, actor).await? else {
+        return Ok(false);
+    };
     let members = state.db.get_members(tenant.community(), roster).await?;
     Ok(members.iter().any(|m| {
         m.pubkey == actor
@@ -3419,6 +3479,9 @@ fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
 /// refused, if they were. At least one was not.
 pub(crate) struct PutUserPlan {
     channel_id: Uuid,
+    /// Whose place in the team the add is decided by: the signer's, or its
+    /// person's when the signer is a person's own agent (SPEC §3.3).
+    actor: Vec<u8>,
     targets: Vec<(PutUserTarget, Option<String>)>,
 }
 
@@ -3461,7 +3524,11 @@ pub(crate) async fn validate_put_user(
     }
     let targets = put_user_targets(event)?;
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    // A person's own agent adds as its person, and its add naming its person
+    // is the person's own join (SPEC §3.3). The ownerless arm stays the
+    // signer's own.
+    let signer_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = standing_key_or_refuse(tenant, state, channel_id, &signer_bytes).await?;
     let mut members = state.db.get_members(tenant.community(), channel_id).await?;
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
 
@@ -3492,7 +3559,7 @@ pub(crate) async fn validate_put_user(
     let actor_looks_after = !members.iter().any(|m| m.role == "owner")
         && state
             .db
-            .acts_as_owner_of_ownerless(tenant.community(), channel_id, &actor_bytes)
+            .acts_as_owner_of_ownerless(tenant.community(), channel_id, &signer_bytes)
             .await?;
     let mut checked = Vec::with_capacity(targets.len());
     for target in targets {
@@ -3523,7 +3590,14 @@ pub(crate) async fn validate_put_user(
                 .db
                 .is_in_company(tenant.community(), &target_hex)
                 .await?;
-        let outcome = if service {
+        // A person's own agent is never a member beside its person.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+        let owned_agent = policies
+            .get(&target.pubkey)
+            .is_some_and(|(_, owner)| owner.is_some());
+        let outcome = if owned_agent {
+            Err(Code::AgentNotMember.refuse(AGENT_NEVER_ON_A_TEAM))
+        } else if service {
             Err(Code::ServiceKey.refuse(SERVICE_ON_NO_TEAM))
         } else if outsider {
             Err(Code::NotInCompany.refuse(COMPANY_FOLDER_ONLY_THE_COMPANY))
@@ -3588,6 +3662,7 @@ pub(crate) async fn validate_put_user(
     }
     Ok(PutUserPlan {
         channel_id,
+        actor: actor_bytes,
         targets: checked,
     })
 }
@@ -3652,13 +3727,12 @@ impl PutUserReport {
 /// validation allowed can still be refused here.
 pub(crate) async fn apply_put_user(
     tenant: &TenantContext,
-    event: &Event,
     state: &Arc<AppState>,
     plan: PutUserPlan,
 ) -> String {
     let channel_id = plan.channel_id;
     let batch = plan.targets.len() > 1;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_bytes = plan.actor;
     let actor_hex = hex::encode(&actor_bytes);
     let mut report = PutUserReport::default();
     let mut allowed = Vec::with_capacity(plan.targets.len());
@@ -3801,7 +3875,9 @@ async fn handle_remove_user(
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
     let target_pubkey = extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    // A person's own agent joins, leaves or removes as its person (SPEC §3.3).
+    let actor_bytes =
+        standing_key_or_refuse(tenant, state, channel_id, &event.pubkey.to_bytes()).await?;
 
     // A team's last owner may leave it; `remove_member` keeps the Company
     // team's last owner and refuses removing anyone else's last owner.
@@ -4267,7 +4343,11 @@ async fn handle_create_group(
             None => channel_type.default_visibility(),
         };
 
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    // A team a person's own agent creates is its person's (validated before
+    // it was stored).
+    let actor_bytes = creator_of(tenant, state, event)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!(Code::NotMember.refuse(AGENTS_PERSON_LEFT)))?;
     let description = extract_tag_value(event, "about");
     let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
     let labels = channel_labels_from_tags(event)
@@ -4559,7 +4639,9 @@ async fn handle_join_request(
 ) -> anyhow::Result<()> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    // A person's own agent joins, leaves or removes as its person (SPEC §3.3).
+    let actor_bytes =
+        standing_key_or_refuse(tenant, state, channel_id, &event.pubkey.to_bytes()).await?;
 
     // Only open channels allow self-join via kind:9021.
     let channel = state
@@ -4635,7 +4717,9 @@ async fn handle_leave_request(
     // Kind 9022: functionally identical to self-remove via kind 9001
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
+    // A person's own agent joins, leaves or removes as its person (SPEC §3.3).
+    let actor_bytes =
+        standing_key_or_refuse(tenant, state, channel_id, &event.pubkey.to_bytes()).await?;
 
     // A team's last owner may leave it; `remove_member` keeps the Company
     // team's last owner.

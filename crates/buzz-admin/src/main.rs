@@ -154,6 +154,25 @@ enum Command {
         /// an ephemeral key (events will be unverifiable after restart).
         #[arg(long)]
         relay_key: Option<String>,
+
+        /// With `--channel`, also republish its kind:39001 owners and admins.
+        #[arg(long)]
+        with_admins: bool,
+    },
+    /// Make each person an owner of every team their own agent owns and they
+    /// do not, then republish that team's kind:39001 and kind:39002. What a
+    /// person's agent creates is its person's (record
+    /// a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them).
+    /// Idempotent: a team already handed over is not listed again.
+    HandAgentTeamsToPersons {
+        /// Relay private key (hex) for signing. Falls back to
+        /// BUZZ_RELAY_PRIVATE_KEY; required.
+        #[arg(long)]
+        relay_key: Option<String>,
+
+        /// List the teams and who they go to, and change nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -221,9 +240,16 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::Deletions { command } => deletions::run(command).await,
         Command::UserDeletions { command } => user_deletions::run(command).await,
         Command::NipFi { command } => nip_fi::run(command).await,
-        Command::ReconcileChannels { channel, relay_key } => {
-            reconcile_channels(channel, relay_key).await?;
+        Command::ReconcileChannels {
+            channel,
+            relay_key,
+            with_admins,
+        } => {
+            reconcile_channels(channel, relay_key, with_admins).await?;
             Ok(0)
+        }
+        Command::HandAgentTeamsToPersons { relay_key, dry_run } => {
+            hand_agent_teams_to_persons(relay_key, dry_run).await
         }
     }
 }
@@ -739,9 +765,51 @@ async fn resolve_admin_tenant(db: &Db) -> Result<TenantContext> {
     Ok(TenantContext::resolved(record.id, record.host))
 }
 
+async fn hand_agent_teams_to_persons(relay_key_arg: Option<String>, dry_run: bool) -> Result<i32> {
+    let relay_key = relay_key_arg
+        .or_else(|| std::env::var("BUZZ_RELAY_PRIVATE_KEY").ok())
+        .ok_or_else(|| anyhow::anyhow!("needs --relay-key or BUZZ_RELAY_PRIVATE_KEY"))?;
+    let db = connect_db().await?;
+    let tenant = resolve_admin_tenant(&db).await?;
+    let teams = db.agent_owned_teams(tenant.community()).await?;
+    for (team, agent, person) in &teams {
+        println!(
+            "{team}: owner agent {} -> person {}{}",
+            hex::encode(agent),
+            hex::encode(person),
+            if dry_run { " (dry run)" } else { "" }
+        );
+        if dry_run {
+            continue;
+        }
+        // Granted by the agent's own owner row, which the database still
+        // reads as an owner's: the hand-over is the last thing it grants.
+        db.add_member(
+            tenant.community(),
+            *team,
+            person,
+            buzz_db::channel::MemberRole::Owner,
+            Some(agent),
+        )
+        .await?;
+        reconcile_channels(Some(team.to_string()), Some(relay_key.clone()), true).await?;
+    }
+    println!(
+        "{} team(s){}.",
+        teams.len(),
+        if dry_run {
+            " to hand over"
+        } else {
+            " handed over"
+        }
+    );
+    Ok(0)
+}
+
 async fn reconcile_channels(
     channel_arg: Option<String>,
     relay_key_arg: Option<String>,
+    with_admins: bool,
 ) -> Result<()> {
     use buzz_core::channel::group_state_identity_tags;
     use buzz_core::kind::KIND_NIP29_GROUP_ADMINS;
@@ -842,7 +910,9 @@ async fn reconcile_channels(
                 db.replace_addressable_event(tenant.community(), &event, place)
                     .await?;
             }
+        }
 
+        if target_channel.is_none() || with_admins {
             // kind:39001 — admins
             {
                 let mut tags: Vec<Tag> = vec![Tag::parse(["d", &channel_id_str])?];

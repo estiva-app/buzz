@@ -35,6 +35,9 @@ pub enum Code {
     NotInCompany,
     /// The change puts a service key on a team.
     ServiceKey,
+    /// The change puts a person's own agent on a team: it stands where its
+    /// person stands and is never a member beside them.
+    AgentNotMember,
     /// A `member:<P>` or `follow:<P>` change does not carry `["p", P]`, with
     /// `P` a lowercase hex key.
     PersonNotNamed,
@@ -89,6 +92,7 @@ impl Code {
             Self::CompanyTeamKept => "company-team-kept",
             Self::NotInCompany => "not-in-company",
             Self::ServiceKey => "service-key",
+            Self::AgentNotMember => "agent-not-member",
             Self::PersonNotNamed => "person-not-named",
             Self::RequiresPrev => "requires-prev",
             Self::TextIsAChange => "text-is-a-change",
@@ -131,6 +135,7 @@ impl Code {
             Self::CompanyTeamKept,
             Self::NotInCompany,
             Self::ServiceKey,
+            Self::AgentNotMember,
             Self::PersonNotNamed,
             Self::RequiresPrev,
             Self::TextIsAChange,

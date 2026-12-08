@@ -1249,6 +1249,47 @@ async fn a_topic_you_cannot_open_is_never_listed() {
     }
 }
 
+/// A project inside a private team, named by its id, answers someone outside
+/// the team as an id the relay holds nothing at does (`not-member`); only a
+/// member is told `other-room` (record
+/// a-refusal-starts-with-a-reason-code-every-app-reads: an access refusal
+/// comes first).
+/// Mutation: drop `may_read_homes` in `validate_folder_command` → the
+/// outsider is told `other-room` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_file_inside_a_private_team_is_unknown_to_someone_outside() {
+    let (state, tenant, owner, stranger, team) = team("inside-file-by-id").await;
+    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
+    let open = create_team(&state, &tenant, &stranger, &[]).await;
+    let d = Uuid::new_v4().to_string();
+    let project: [&[&str]; 3] = [
+        &["d", &d],
+        &["name", "project"],
+        &["h", &private.to_string()],
+    ];
+    accepted(&send(&state, &tenant, &stranger, 30850, &project).await);
+    let (h, unknown) = (team.to_string(), Uuid::new_v4().to_string());
+    for id in [&d, &unknown] {
+        coded(
+            &command(&state, &tenant, &owner, &h, "add", &[&["o", id]]).await,
+            "restricted: not-member: you may list only a topic you can open",
+        );
+    }
+    coded(
+        &command(
+            &state,
+            &tenant,
+            &stranger,
+            &open.to_string(),
+            "add",
+            &[&["o", &d]],
+        )
+        .await,
+        "invalid: other-room: ",
+    );
+}
+
 /// With no Company team marked, a topic made outside any team is listed
 /// first only by its author (TEA-9 Done-when leg 4; record
 /// every-server-has-a-company-team-and-without-one-the-first-team-to-list-a-topic-keeps-it):
@@ -1398,7 +1439,9 @@ async fn list_a_hidden_topic(
     team: Uuid,
 ) -> String {
     let h = team.to_string();
-    let group = create_channel(state, tenant, stranger, &[]).await.to_string();
+    let group = create_channel(state, tenant, stranger, &[])
+        .await
+        .to_string();
     let (hidden_d, _) = new_topic(state, tenant, stranger, &group).await;
     let stranger_hex = stranger.public_key().to_hex();
     let add: [&[&str]; 2] = [&["h", &h], &["p", &stranger_hex]];

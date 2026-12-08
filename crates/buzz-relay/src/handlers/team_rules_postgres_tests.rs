@@ -1850,7 +1850,7 @@ async fn an_agent_listed_as_owner_leaves_a_team_with_none() {
             team,
             agent.public_key().as_bytes(),
             buzz_db::channel::MemberRole::Owner,
-            None,
+            Some(owner.public_key().as_bytes()),
         )
         .await
         .expect("the agent's owner row");

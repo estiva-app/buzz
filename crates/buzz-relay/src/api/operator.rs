@@ -832,6 +832,32 @@ pub async fn transfer_community(
 
     let community = CommunityId::from_uuid(community_uuid);
 
+    // A person's own agent holds no workspace role, ownership included.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
+    let new_owner_bytes = hex::decode(&new_owner_pubkey).map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid new_owner_pubkey: expected 64-char hex pubkey",
+        )
+    })?;
+    let standing = state
+        .db
+        .agent_standing(community, &new_owner_bytes)
+        .await
+        .map_err(|e| {
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("transfer agent lookup: {e}"),
+            )
+        })?;
+    if !matches!(standing, buzz_db::channel_members::TeamStanding::Own) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            &buzz_core::refusal::Code::AgentNotAdmin
+                .refuse("a person's own agent holds no workspace role"),
+        ));
+    }
+
     let write = state
         .db
         .transfer_ownership(

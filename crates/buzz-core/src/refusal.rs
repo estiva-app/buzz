@@ -38,6 +38,9 @@ pub enum Code {
     /// The change puts a person's own agent on a team: it stands where its
     /// person stands and is never a member beside them.
     AgentNotMember,
+    /// A person's own agent signs what only the workspace's owners and admins
+    /// may: running the workspace stays the person's own (SPEC §2.1).
+    AgentNotAdmin,
     /// A `member:<P>` or `follow:<P>` change does not carry `["p", P]`, with
     /// `P` a lowercase hex key.
     PersonNotNamed,
@@ -93,6 +96,7 @@ impl Code {
             Self::NotInCompany => "not-in-company",
             Self::ServiceKey => "service-key",
             Self::AgentNotMember => "agent-not-member",
+            Self::AgentNotAdmin => "agent-not-admin",
             Self::PersonNotNamed => "person-not-named",
             Self::RequiresPrev => "requires-prev",
             Self::TextIsAChange => "text-is-a-change",
@@ -111,7 +115,7 @@ impl Code {
     /// `invalid` for a rule.
     pub const fn prefix(self) -> &'static str {
         match self {
-            Self::NotMember | Self::MembersOnly => "restricted",
+            Self::NotMember | Self::MembersOnly | Self::AgentNotAdmin => "restricted",
             _ => "invalid",
         }
     }
@@ -136,6 +140,7 @@ impl Code {
             Self::NotInCompany,
             Self::ServiceKey,
             Self::AgentNotMember,
+            Self::AgentNotAdmin,
             Self::PersonNotNamed,
             Self::RequiresPrev,
             Self::TextIsAChange,

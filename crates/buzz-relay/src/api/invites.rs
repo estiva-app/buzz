@@ -355,7 +355,21 @@ async fn mint_invite_inner(
     tenant: buzz_core::TenantContext,
     pubkey: nostr::PublicKey,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // Authz mirrors kind:9030 (add member): owner or admin only.
+    // Authz mirrors kind:9030 (add member): owner or admin only, and never a
+    // person's own agent, which runs no part of the workspace.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
+    let standing = state
+        .db
+        .agent_standing(tenant.community(), &pubkey.to_bytes())
+        .await
+        .map_err(|e| internal_error(&format!("invite mint agent lookup: {e}")))?;
+    if !matches!(standing, buzz_db::channel_members::TeamStanding::Own) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            &buzz_core::refusal::Code::AgentNotAdmin
+                .refuse(crate::handlers::relay_admin::AGENT_DOES_NOT_RUN_THE_WORKSPACE),
+        ));
+    }
     let sender_hex = pubkey.to_hex();
     let member = state
         .db

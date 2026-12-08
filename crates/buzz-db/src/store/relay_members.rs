@@ -61,8 +61,11 @@ pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(
-        "SELECT 1 FROM relay_members \
-         WHERE community_id = $1 AND role IN ('admin', 'owner') LIMIT 1",
+        "SELECT 1 FROM relay_members rm \
+         WHERE rm.community_id = $1 AND rm.role IN ('admin', 'owner') \
+           AND NOT EXISTS (SELECT 1 FROM users u WHERE u.community_id = rm.community_id \
+               AND u.pubkey = decode(rm.pubkey, 'hex') AND u.agent_owner_pubkey IS NOT NULL) \
+         LIMIT 1",
     )
     .bind(community.as_uuid())
     .fetch_optional(&mut *connection)
@@ -71,6 +74,13 @@ pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result
 }
 
 /// Returns the relay member record for `pubkey` in `community`, or `None`.
+///
+/// A person's own agent (a `users` row with an NIP-OA owner) never holds a
+/// workspace role: whatever its row says, its `role` reads `member`. Every
+/// owner/admin check reads the role here, so the rule is judged when the act
+/// happens, even for a row written before the relay knew the key was an agent.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
 pub async fn get_relay_member(
     pool: &PgPool,
     community: CommunityId,
@@ -79,8 +89,12 @@ pub async fn get_relay_member(
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(
-        "SELECT pubkey, role, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+        "SELECT rm.pubkey, \
+                CASE WHEN EXISTS (SELECT 1 FROM users u WHERE u.community_id = rm.community_id \
+                     AND u.pubkey = decode(rm.pubkey, 'hex') AND u.agent_owner_pubkey IS NOT NULL) \
+                THEN 'member' ELSE rm.role END AS role, \
+                rm.added_by, rm.created_at, rm.updated_at \
+         FROM relay_members rm WHERE rm.community_id = $1 AND rm.pubkey = $2",
     )
     .bind(community.as_uuid())
     .bind(pubkey)

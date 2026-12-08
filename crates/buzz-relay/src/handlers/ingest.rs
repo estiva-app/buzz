@@ -525,7 +525,10 @@ fn map_relay_admin_error(error: super::relay_admin::RelayAdminError) -> IngestEr
             BanRefusal::Banned,
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ),
-        RelayAdminError::Rejected(reason) => IngestError::Rejected(format!("invalid: {reason}")),
+        // A coded refusal keeps its own prefix (`restricted:` for access).
+        RelayAdminError::Rejected(reason) => {
+            IngestError::Rejected(buzz_core::refusal::invalid(reason))
+        }
         // Only the restriction lookup produces this arm.
         RelayAdminError::Internal(reason) => IngestError::ban(
             BanRefusal::Unavailable,
@@ -5116,6 +5119,15 @@ mod postgres_tests {
                 );
             }
             other => panic!("validation failure must map to Rejected, got {other:?}"),
+        }
+
+        // A coded refusal keeps its own prefix instead of gaining `invalid:`.
+        let coded = buzz_core::refusal::Code::AgentNotAdmin.refuse("not the agent's");
+        match map_relay_admin_error(super::super::relay_admin::RelayAdminError::Rejected(
+            coded.clone(),
+        )) {
+            IngestError::Rejected(msg) => assert_eq!(msg, coded),
+            other => panic!("coded refusal must map to Rejected, got {other:?}"),
         }
     }
 

@@ -28,6 +28,43 @@ use crate::handlers::side_effects::{
     fan_out_nip43_membership_list, publish_nip43_member_added, publish_nip43_member_removed,
 };
 use crate::state::AppState;
+use buzz_core::refusal::Code;
+
+/// The refusal sentence for a workspace-admin command a person's own agent signs.
+pub(crate) const AGENT_DOES_NOT_RUN_THE_WORKSPACE: &str =
+    "running the workspace stays the person's own; ask the person this agent works for";
+/// The refusal sentence for adding a person's own agent to the company.
+const AGENT_NEVER_ON_THE_COMPANY_LIST: &str =
+    "a person's own agent is in the company because its person is, never on the list itself";
+/// The refusal sentence for giving a person's own agent a workspace role.
+const AGENT_HOLDS_NO_WORKSPACE_ROLE: &str = "a person's own agent holds no workspace role";
+
+/// Whether `pubkey` is a person's own agent here: a key the relay has tied to
+/// an owner by NIP-OA, whether or not that person is still in the company.
+pub(crate) async fn is_persons_agent(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    pubkey: &[u8],
+) -> Result<bool, String> {
+    state
+        .db
+        .agent_standing(tenant.community(), pubkey)
+        .await
+        .map(|s| !matches!(s, buzz_db::channel_members::TeamStanding::Own))
+        .map_err(|e| format!("database error: {e}"))
+}
+
+/// [`is_persons_agent`] for a lowercase hex key; a key that is not hex is no agent.
+async fn is_persons_agent_hex(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    pubkey_hex: &str,
+) -> Result<bool, String> {
+    match hex::decode(pubkey_hex) {
+        Ok(bytes) => is_persons_agent(tenant, state, &bytes).await,
+        Err(_) => Ok(false),
+    }
+}
 
 /// Extract the hex pubkey from the first `p` tag, returning it as a `String`.
 fn extract_p_tag_hex(event: &Event) -> Option<String> {
@@ -258,6 +295,13 @@ async fn execute_relay_admin_command(
         .map(|m| m.role.as_str())
         .unwrap_or("");
 
+    // Running the workspace stays the person's own: a person's own agent
+    // signs none of these, the workspace icon included, whatever its row says.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
+    if is_persons_agent(tenant, state, &event.pubkey.to_bytes()).await? {
+        return Err(Code::AgentNotAdmin.refuse(AGENT_DOES_NOT_RUN_THE_WORKSPACE));
+    }
+
     // kind:9033 — Set workspace profile (icon). Handled before p-tag
     // extraction: it targets the relay itself, not a member pubkey.
     if kind == RELAY_ADMIN_SET_WORKSPACE_PROFILE {
@@ -316,6 +360,12 @@ async fn execute_relay_admin_command(
             // Sender must be admin or owner.
             if sender_role != "admin" && sender_role != "owner" {
                 return Err("actor not authorized: must be admin or owner".to_string());
+            }
+
+            // A person's own agent is in the company because its person is,
+            // never on the list in its own right.
+            if is_persons_agent_hex(tenant, state, &target_hex).await? {
+                return Err(Code::AgentNotMember.refuse(AGENT_NEVER_ON_THE_COMPANY_LIST));
             }
 
             // Default role is "member" when no role tag is present.
@@ -493,6 +543,9 @@ async fn execute_relay_admin_command(
             }
             if new_role != "admin" && new_role != "member" {
                 return Err(format!("invalid role: {new_role}"));
+            }
+            if new_role == "admin" && is_persons_agent_hex(tenant, state, &target_hex).await? {
+                return Err(Code::AgentNotAdmin.refuse(AGENT_HOLDS_NO_WORKSPACE_ROLE));
             }
 
             let write = state
@@ -1011,6 +1064,171 @@ mod postgres_tests {
 
         assert!(member_socket.cancellation_token().is_cancelled());
         assert!(!bystander_socket.cancellation_token().is_cancelled());
+    }
+
+    /// A person's own agent runs no part of the workspace, even holding an
+    /// admin row written before the relay knew it was an agent: its role reads
+    /// `member`, every workspace-admin command it signs is refused, it is never
+    /// added to the company or made admin, and it does not look after a team
+    /// with no owner. Its person, an admin, still does all of it (control).
+    /// Mutation: drop the `is_persons_agent` gate → the agent's 9033 passes → RED;
+    /// drop the `CASE` in `get_relay_member` → the role reads `admin` → RED;
+    /// drop the agent clause in `ACTS_AS_OWNER_OF_OWNERLESS` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_persons_agent_runs_no_part_of_the_workspace() {
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        let host = format!("agent-no-role-{}.example", uuid::Uuid::new_v4().simple());
+        let (state, tenant) = workspace_profile_test_state(&host, true).await;
+        let (owner, person, agent, member) = (
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+        );
+        for (keys, role) in [
+            (&owner, "owner"),
+            (&person, "admin"),
+            (&agent, "admin"),
+            (&member, "member"),
+        ] {
+            state
+                .db
+                .add_relay_member(
+                    tenant.community(),
+                    &keys.public_key().to_hex(),
+                    role,
+                    None,
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .map(|write| write.outcome)
+                .expect("seed member");
+        }
+        for keys in [&person, &agent] {
+            state
+                .db
+                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
+        assert!(state
+            .db
+            .set_agent_owner(
+                tenant.community(),
+                agent.public_key().as_bytes(),
+                person.public_key().as_bytes(),
+            )
+            .await
+            .expect("link agent"));
+
+        let role_of = |keys: &Keys| {
+            let (state, tenant, hex) = (&state, &tenant, keys.public_key().to_hex());
+            async move {
+                state
+                    .db
+                    .get_relay_member(tenant.community(), &hex)
+                    .await
+                    .expect("read role")
+                    .map(|m| m.role)
+            }
+        };
+        assert_eq!(role_of(&agent).await.as_deref(), Some("member"));
+        assert_eq!(role_of(&person).await.as_deref(), Some("admin"));
+
+        let command = |kind: u32, signer: &Keys, target: &Keys, role: Option<&str>| {
+            let mut tags = vec![Tag::public_key(target.public_key())];
+            if let Some(role) = role {
+                tags.push(Tag::parse(["role", role]).expect("role tag"));
+            }
+            EventBuilder::new(Kind::Custom(kind as u16), "")
+                .tags(tags)
+                .sign_with_keys(signer)
+                .expect("sign")
+        };
+        let stranger = Keys::generate();
+        let icon = EventBuilder::new(Kind::Custom(RELAY_ADMIN_SET_WORKSPACE_PROFILE as u16), "")
+            .sign_with_keys(&agent)
+            .expect("sign 9033");
+        let refused = [
+            (
+                "agent adds a person",
+                command(RELAY_ADMIN_ADD_MEMBER, &agent, &stranger, None),
+                "agent-not-admin",
+            ),
+            (
+                "agent removes a person",
+                command(RELAY_ADMIN_REMOVE_MEMBER, &agent, &member, None),
+                "agent-not-admin",
+            ),
+            ("agent sets the workspace icon", icon, "agent-not-admin"),
+            (
+                "owner adds the agent to the company",
+                command(RELAY_ADMIN_ADD_MEMBER, &owner, &agent, None),
+                "agent-not-member",
+            ),
+            (
+                "owner makes the agent admin",
+                command(RELAY_ADMIN_CHANGE_ROLE, &owner, &agent, Some("admin")),
+                "agent-not-admin",
+            ),
+        ];
+        for (case, event, code) in refused {
+            let err = handle_relay_admin_event(&tenant, &state, &event)
+                .await
+                .expect_err(case);
+            assert!(
+                matches!(&err, RelayAdminError::Rejected(m) if m.contains(code)),
+                "{case}: {err:?}"
+            );
+        }
+        assert!(
+            role_of(&member).await.is_some(),
+            "the agent's removal changed nothing"
+        );
+
+        // Control: the agent's person, an admin, admits the same stranger.
+        handle_relay_admin_event(
+            &tenant,
+            &state,
+            &command(RELAY_ADMIN_ADD_MEMBER, &person, &stranger, None),
+        )
+        .await
+        .expect("a person who is admin admits someone");
+
+        // A team with no owner: the person looks after it, their agent does not.
+        let team = state
+            .db
+            .create_channel(
+                tenant.community(),
+                "ownerless",
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &owner.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .expect("create team")
+            .id;
+        sqlx::query("UPDATE channel_members SET removed_at = now() WHERE channel_id = $1")
+            .bind(team)
+            .execute(state.db.pool())
+            .await
+            .expect("the team's owner leaves");
+        let looks_after = |keys: &Keys| {
+            let (state, tenant, key) = (&state, &tenant, keys.public_key().to_bytes());
+            async move {
+                state
+                    .db
+                    .acts_as_owner_of_ownerless(tenant.community(), team, &key)
+                    .await
+                    .expect("ownerless check")
+            }
+        };
+        assert!(looks_after(&person).await);
+        assert!(!looks_after(&agent).await);
     }
 
     /// A pod-local root socket registered and bound to `keys`, as root AUTH

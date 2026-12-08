@@ -66,6 +66,10 @@ pub enum Code {
     /// A join, add or remove on a private team's front: its people are its
     /// team's members (SPEC §3.3).
     FrontOfTeam,
+    /// A change on a private team's front by somebody who is not one of its
+    /// team's members: anyone in the company adds there, and only the team's
+    /// members change anything that is not their own words (SPEC §3).
+    MembersOnly,
     /// A change to a team's visibility: an open team stays open and a private
     /// team private (SPEC §3.3).
     VisibilityKept,
@@ -94,6 +98,7 @@ impl Code {
             Self::FormMismatch => "form-mismatch",
             Self::OtherRoom => "other-room",
             Self::FrontOfTeam => "front-of-team",
+            Self::MembersOnly => "members-only",
             Self::VisibilityKept => "visibility-kept",
         }
     }
@@ -102,7 +107,7 @@ impl Code {
     /// `invalid` for a rule.
     pub const fn prefix(self) -> &'static str {
         match self {
-            Self::NotMember => "restricted",
+            Self::NotMember | Self::MembersOnly => "restricted",
             _ => "invalid",
         }
     }
@@ -135,6 +140,7 @@ impl Code {
             Self::FormMismatch,
             Self::OtherRoom,
             Self::FrontOfTeam,
+            Self::MembersOnly,
             Self::VisibilityKept,
         ]
         .into_iter()

@@ -999,6 +999,13 @@ pub(crate) enum ChannelWrite {
     /// post ([`buzz_db::channel::MemberRole::can_post`]), never guests; and
     /// non-members only in an open channel with `join_role = member`.
     Post,
+    /// A write that adds, or touches only the signer's own words: a comment,
+    /// a reaction, a resolve, a suggestion, an edit or delete of their own, a
+    /// new issue or a change to their own issue's words, their own place on a
+    /// file ([`front_write`]). Everywhere it is [`Self::Post`], except on a
+    /// private team's front, where anyone who may write in an open team takes
+    /// it and every other write is the team's members' (SPEC §3).
+    Add,
     /// Membership changes (kind:9000 put-user, 9001 remove-user, 9022 leave).
     /// Members, or anyone in an open channel. The role table does not apply
     /// here: a guest must still be able to leave, and `decide_put_user` owns
@@ -1023,6 +1030,14 @@ const NOT_A_CHANNEL_MEMBER: &str = "not a channel member";
 /// The write gate's refusal of a role that may not post, after
 /// `restricted: not-member: `.
 pub(crate) const MEMBERS_ONLY_POSTING: &str = "only members can post in this channel";
+/// The refusal of a change on a private team's front by somebody outside the
+/// team, after `restricted: members-only: `.
+const FRONT_MEMBERS_ONLY: &str =
+    "on a private team's front, people outside it add and change only their own words; the team's members change the rest";
+/// The refusal of a chat message on a private team's front, after
+/// `invalid: front-of-team: `.
+const FRONT_HAS_NO_CHAT: &str =
+    "a private team's front has no chat: write in one of its topics, or in the team itself";
 /// The refusal of a write into an archived channel, after
 /// `invalid: archived: `.
 pub(crate) const CHANNEL_ARCHIVED: &str = "channel is archived";
@@ -1118,20 +1133,34 @@ pub(crate) async fn check_channel_membership(
         },
     };
     // A private team's front has no roster: its owners are the team's
-    // members, so whoever may write in the team writes on its front, and
-    // nobody else does (SPEC §3). Anyone opens it, as any open group; a
-    // membership change on it is refused by its own check.
+    // members, so whoever may write in the team writes anything on its front.
+    // Anyone else who may write in an open team adds there and changes only
+    // their own words (SPEC §3); every other write of theirs is refused with
+    // `members-only`. Anyone opens it, as any open group; a membership change
+    // on it is refused by its own check.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-private-teams-id-is-its-inside-room.md
-    if let (Some(team), ChannelWrite::Post) = (channel.front_of, write) {
-        return Box::pin(check_channel_membership(
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/on-a-private-teams-front-anyone-adds-and-only-its-members-change.md
+    if let (Some(team), ChannelWrite::Post | ChannelWrite::Add) = (channel.front_of, write) {
+        let as_member = Box::pin(check_channel_membership(
             community_id,
             state,
             team,
             pubkey_bytes,
             None,
-            write,
+            ChannelWrite::Post,
         ))
         .await;
+        return match as_member {
+            Ok(()) => Ok(()),
+            Err(error) if error.starts_with("error:") => Err(error),
+            Err(_)
+                if write == ChannelWrite::Add
+                    && non_member_may_post(&channel.visibility, &channel.join_role) =>
+            {
+                Ok(())
+            }
+            Err(_) => Err(Code::MembersOnly.refuse(FRONT_MEMBERS_ONLY)),
+        };
     }
     if !is_member && channel.visibility != "open" {
         return Err(Code::NotMember.refuse(NOT_A_CHANNEL_MEMBER));
@@ -1181,6 +1210,124 @@ pub(crate) fn role_may_post(role: Option<&str>) -> bool {
 
 /// [`may_post`] for a non-member: only an open channel whose `join_role`
 /// (failing closed to `guest`) is `member`.
+/// The tags an issue's first record may carry from somebody outside a private
+/// team, filing on its front: its title, the project it is filed in, its
+/// number and summary, and nothing the team's members sort (status, owner,
+/// milestone), which are changes (SPEC §3, §6.1).
+const OUTSIDER_ISSUE_TAGS: [&str; 8] = ["d", "h", "title", "a", "ref", "summary", "alt", "client"];
+
+/// The fields somebody outside a private team changes on their own issue on
+/// its front: their words, its number (a later claim renumbers itself,
+/// §6.1), and taking it back. A `member:` field is decided apart.
+const OUTSIDER_OWN_FIELDS: [&str; 5] = [
+    "title",
+    buzz_core::fields::TEXT_FIELD,
+    "summary",
+    "ref",
+    buzz_core::fields::DELETED_FIELD,
+];
+
+/// Which rule a write on a private team's front faces (SPEC §3): [`ChannelWrite::Add`]
+/// for what anyone in the company may do there, otherwise [`ChannelWrite::Post`],
+/// the team's members'. Only called for a channel whose row carries `front_of`;
+/// the write's own validators still decide authorship (an edit's and a delete's
+/// target, a `follow:` field's signer).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/on-a-private-teams-front-anyone-adds-and-only-its-members-change.md
+async fn front_write(
+    state: &AppState,
+    community_id: CommunityId,
+    event: &Event,
+    actor: &[u8],
+) -> Result<ChannelWrite, IngestError> {
+    let kind = event_kind_u32(event);
+    let tags = tag_lists(event);
+    let named = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+            .filter_map(|t| t.get(1).map(String::as_str))
+    };
+    let adds = match kind {
+        // A comment or reply, a reaction, an edit or delete of the signer's
+        // own (checked against the target by their validators), a
+        // suggestion (a member takes it), a resolve or reopen of a thread.
+        KIND_COMMENT
+        | KIND_REACTION
+        | KIND_STREAM_MESSAGE_EDIT
+        | KIND_DELETION
+        | buzz_core::kind::KIND_ESTIVA_SUGGESTION => true,
+        KIND_ESTIVA_ASSERTION => named("t").any(|t| t == "resolution"),
+        KIND_LL_ISSUE => tags.iter().all(|t| {
+            t.first()
+                .is_some_and(|n| OUTSIDER_ISSUE_TAGS.contains(&n.as_str()))
+        }),
+        KIND_LL_CHANGE => {
+            let actor_hex = hex::encode(actor);
+            let fields: Vec<&str> = named("field").chain(named("set")).collect();
+            let own_place = |name: &str| {
+                name.strip_prefix(buzz_core::fields::FOLLOW_PREFIX)
+                    .or_else(|| name.strip_prefix(buzz_core::fields::MEMBER_PREFIX))
+                    == Some(actor_hex.as_str())
+            };
+            if fields.is_empty() {
+                false
+            } else if fields.iter().all(|name| own_place(name)) {
+                true
+            } else {
+                let words = |name: &str| {
+                    OUTSIDER_OWN_FIELDS.contains(&name)
+                        || name.starts_with(buzz_core::fields::MEMBER_PREFIX)
+                };
+                let file = named("a")
+                    .next()
+                    .and_then(buzz_core::fields::parse_file_address);
+                match file {
+                    Some(file) if fields.iter().all(|name| own_place(name) || words(name)) => {
+                        file.kind == KIND_LL_ISSUE
+                            && is_own(state, community_id, &file.pubkey, actor).await?
+                    }
+                    _ => false,
+                }
+            }
+        }
+        _ => false,
+    };
+    Ok(if adds {
+        ChannelWrite::Add
+    } else {
+        ChannelWrite::Post
+    })
+}
+
+/// Whether a file whose first record `author_hex` signed is `actor`'s own:
+/// they signed it, or one of them is the other's agent (a person's agent's
+/// work is that person's).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+async fn is_own(
+    state: &AppState,
+    community_id: CommunityId,
+    author_hex: &str,
+    actor: &[u8],
+) -> Result<bool, IngestError> {
+    let Ok(author) = hex::decode(author_hex) else {
+        return Ok(false);
+    };
+    if author == actor {
+        return Ok(true);
+    }
+    let db_error =
+        |e: buzz_db::DbError| IngestError::Internal(format!("error: database error: {e}"));
+    Ok(state
+        .db
+        .is_agent_owner(community_id, &author, actor)
+        .await
+        .map_err(db_error)?
+        || state
+            .db
+            .is_agent_owner(community_id, actor, &author)
+            .await
+            .map_err(db_error)?)
+}
+
 pub(crate) fn non_member_may_post(visibility: &str, join_role: &str) -> bool {
     use buzz_db::channel::ChannelJoinRole;
     visibility == "open" && ChannelJoinRole::parse_fail_closed(join_role) == ChannelJoinRole::Member
@@ -1763,7 +1910,9 @@ async fn validate_edit_ownership(
         if let Some(ch_id) = target_event.channel_id {
             // A refused write is denied exactly like a missing target;
             // database errors keep their own message.
-            check_channel_membership(community_id, state, ch_id, &actor, None, ChannelWrite::Post)
+            // Editing one's own words is an add: on a private team's front,
+            // somebody outside it edits what they wrote there (SPEC §3).
+            check_channel_membership(community_id, state, ch_id, &actor, None, ChannelWrite::Add)
                 .await
                 .map_err(|error| {
                     if error.starts_with("error:") {
@@ -3227,13 +3376,27 @@ async fn ingest_event_inner(
             // at `check_channel_membership`'s `is_member_cached(tenant
             // .community(), …)` call (see crates/buzz-relay/src/handlers
             // /ingest.rs:424).
+            let on_front = channel_row.as_ref().is_some_and(|ch| ch.front_of.is_some());
+            // A private team's chat is its inside: its front has none, for
+            // anyone (SPEC §3).
+            if on_front && (kind_u32 == KIND_STREAM_MESSAGE || kind_u32 == KIND_STREAM_MESSAGE_V2) {
+                return Err(IngestError::Rejected(
+                    Code::FrontOfTeam.refuse(FRONT_HAS_NO_CHAT),
+                ));
+            }
+            let write = match ChannelWrite::for_kind(kind_u32) {
+                ChannelWrite::Post if on_front => {
+                    front_write(state, tenant.community(), &event, &pubkey_bytes).await?
+                }
+                write => write,
+            };
             let auth_result = check_channel_membership(
                 tenant.community(),
                 state,
                 ch_id,
                 &pubkey_bytes,
                 channel_row.as_ref(),
-                ChannelWrite::for_kind(kind_u32),
+                write,
             )
             .await;
             let claimed = claimed_community_from_event(&event);

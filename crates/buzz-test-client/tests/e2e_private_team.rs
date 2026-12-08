@@ -70,7 +70,10 @@ async fn publish(keys: &Keys, kind: u16, tags: &[&[&str]], content: &str) -> (u1
 
 async fn accepted(keys: &Keys, kind: u16, tags: &[&[&str]]) {
     let (status, body) = publish(keys, kind, tags, "").await;
-    assert_eq!(status, 200, "kind:{kind} should be accepted: {body}");
+    assert_eq!(
+        status, 200,
+        "kind:{kind} {tags:?} should be accepted: {body}"
+    );
 }
 
 async fn refused_with(keys: &Keys, kind: u16, tags: &[&[&str]], code: &str) {
@@ -360,20 +363,20 @@ async fn a_private_teams_rooms_refuse_what_would_show_inside_outside() {
         "other-room",
     )
     .await;
-    // Someone outside writes nothing on the front.
+    // Someone outside starts nothing and lists nothing on the front (PRI-3).
     let theirs = Uuid::new_v4().to_string();
     refused_with(
         &outsider,
         30840,
         &[&["d", &theirs], &["h", &front], &["title", "Not theirs"]],
-        "not-member",
+        "members-only",
     )
     .await;
     refused_with(
         &outsider,
         1852,
         &[&["h", &front], &["op", "set"]],
-        "not-member",
+        "members-only",
     )
     .await;
     // The front's owners are the team's members: a member marks a topic on
@@ -390,7 +393,7 @@ async fn a_private_teams_rooms_refuse_what_would_show_inside_outside() {
         &outsider,
         1852,
         &[&["h", &front], &["op", "add"], &["a", &shared, "", "space"]],
-        "not-member",
+        "members-only",
     )
     .await;
     accepted(
@@ -454,4 +457,394 @@ async fn a_private_teams_rooms_refuse_what_would_show_inside_outside() {
         one(&outsider, 39002, &empty).await.is_none(),
         "its members are gone"
     );
+}
+
+/// `POST /events` as `keys`: whether it was accepted, the body and the id.
+async fn send(keys: &Keys, kind: u16, tags: &[&[&str]], content: &str) -> (bool, String, String) {
+    let event = EventBuilder::new(Kind::Custom(kind), content)
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .allow_self_tagging()
+        .sign_with_keys(keys)
+        .unwrap();
+    let id = event.id.to_hex();
+    let (status, body) = post(keys, "/events", serde_json::to_string(&event).unwrap()).await;
+    (status == 200, body, id)
+}
+
+/// A change setting `field` on `file` (`kind:pubkey:d`, of type `ty`) in `h`,
+/// after `prev`.
+fn change(
+    h: &str,
+    file: &str,
+    d: &str,
+    ty: &str,
+    field: &str,
+    value: &str,
+    prev: &str,
+) -> Vec<Vec<String>> {
+    [
+        ["a", file],
+        ["O", d],
+        ["K", ty],
+        ["h", h],
+        ["field", field],
+        ["value", value],
+        ["prev", prev],
+    ]
+    .iter()
+    .map(|t| t.iter().map(|s| s.to_string()).collect())
+    .collect()
+}
+
+/// Owned tags as the helpers take them.
+fn slices(tags: &[Vec<String>]) -> Vec<Vec<&str>> {
+    tags.iter()
+        .map(|t| t.iter().map(String::as_str).collect())
+        .collect()
+}
+
+async fn accepted_owned(keys: &Keys, kind: u16, tags: &[Vec<String>]) {
+    let tags = slices(tags);
+    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+    accepted(keys, kind, &tags).await;
+}
+
+async fn refused_owned(keys: &Keys, kind: u16, tags: &[Vec<String>], code: &str) {
+    let tags = slices(tags);
+    let tags: Vec<&[&str]> = tags.iter().map(Vec::as_slice).collect();
+    refused_with(keys, kind, &tags, code).await;
+}
+
+/// On a private team's front, somebody outside it adds (a comment, a reaction,
+/// a resolve, a suggestion, an issue) and changes only their own words; a
+/// member does everything; and nobody chats there (SPEC §3; PRI-3).
+#[tokio::test]
+#[ignore]
+async fn on_a_private_teams_front_someone_outside_adds_and_only_a_member_changes() {
+    let (member, outsider) = two_people().await;
+    let t = team(&member, "private").await;
+    let front = has_tag(&one(&member, 39000, &t).await.expect("team"), "front").expect("front");
+    let m = member.public_key().to_hex();
+    let o = outsider.public_key().to_hex();
+    let [topic, project, page, issue, filed] = std::array::from_fn(|_| Uuid::new_v4().to_string());
+    let topic_a = format!("30840:{m}:{topic}");
+    let project_a = format!("30850:{m}:{project}");
+    let page_a = format!("30842:{m}:{page}");
+    let issue_a = format!("30851:{m}:{issue}");
+    let filed_a = format!("30851:{o}:{filed}");
+    accepted(
+        &member,
+        30840,
+        &[&["d", &topic], &["h", &front], &["title", "Ask"]],
+    )
+    .await;
+    accepted(
+        &member,
+        30850,
+        &[&["d", &project], &["h", &front], &["name", "Public"]],
+    )
+    .await;
+    accepted(
+        &member,
+        30842,
+        &[&["d", &page], &["h", &front], &["title", "Guidelines"]],
+    )
+    .await;
+    accepted(
+        &member,
+        30851,
+        &[
+            &["d", &issue],
+            &["h", &front],
+            &["title", "Theirs"],
+            &["a", &project_a],
+        ],
+    )
+    .await;
+    let on_topic: [[&str; 2]; 9] = [
+        ["h", &front],
+        ["A", &topic_a],
+        ["a", &topic_a],
+        ["K", "30840"],
+        ["k", "30840"],
+        ["P", &m],
+        ["p", &m],
+        ["O", &topic],
+        ["o", &topic],
+    ];
+    let on_topic: Vec<&[&str]> = on_topic.iter().map(|t| t.as_slice()).collect();
+    let (ok, body, theirs) = send(&member, 1111, &on_topic, "A member's comment").await;
+    assert!(ok, "the member's comment: {body}");
+
+    // Adding, as somebody outside.
+    let (ok, body, mine) = send(&outsider, 1111, &on_topic, "A question").await;
+    assert!(ok, "a comment: {body}");
+    let (ok, body, reaction) = send(
+        &outsider,
+        7,
+        &[&["e", &theirs], &["p", &m], &["k", "1111"]],
+        "+",
+    )
+    .await;
+    assert!(ok, "a reaction: {body}");
+    accepted(
+        &outsider,
+        9101,
+        &[&["h", &front], &["e", &theirs], &["t", "resolution"]],
+    )
+    .await;
+    accepted(
+        &outsider,
+        1853,
+        &[
+            &["a", &page_a],
+            &["O", &page],
+            &["K", "osnova.document"],
+            &["h", &front],
+            &["set", "title", "Better"],
+        ],
+    )
+    .await;
+    let (ok, body, filed_root) = send(
+        &outsider,
+        30851,
+        &[
+            &["d", &filed],
+            &["h", &front],
+            &["title", "Mine"],
+            &["a", &project_a],
+        ],
+        "",
+    )
+    .await;
+    assert!(ok, "an issue: {body}");
+    // An issue's first record never carries what the members sort.
+    let sorted = Uuid::new_v4().to_string();
+    refused_with(
+        &outsider,
+        30851,
+        &[
+            &["d", &sorted],
+            &["h", &front],
+            &["title", "x"],
+            &["status", "done"],
+        ],
+        "members-only",
+    )
+    .await;
+    // Their own words: edit and delete.
+    accepted(&outsider, 40003, &[&["h", &front], &["e", &mine]]).await;
+    accepted(&outsider, 5, &[&["e", &reaction], &["k", "7"]]).await;
+    // Their place on a file is theirs.
+    let follow = format!("follow:{o}");
+    let (ok, body, _) = send(
+        &outsider,
+        1851,
+        &[
+            &["a", &topic_a],
+            &["O", &topic],
+            &["K", "osnova.topic"],
+            &["h", &front],
+            &["field", &follow],
+            &["value", "all"],
+            &["p", &o],
+        ],
+        "",
+    )
+    .await;
+    assert!(ok, "following the topic: {body}");
+    // A chat message is nobody's, on a front.
+    refused_with(&outsider, 9, &[&["h", &front]], "front-of-team").await;
+    refused_with(&member, 9, &[&["h", &front]], "front-of-team").await;
+
+    // A change sorts after the record it follows: a later second.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let mut roots = Vec::new();
+    for (kind, d) in [
+        (30840, &topic),
+        (30850, &project),
+        (30842, &page),
+        (30851, &issue),
+    ] {
+        let root = one(&member, kind, d).await.expect("root");
+        roots.push(root["id"].as_str().expect("id").to_string());
+    }
+    let [topic_root, project_root, page_root, issue_root] =
+        <[String; 4]>::try_from(roots).expect("four");
+    // Their own issue: its words yes, its sorting no, and a change setting
+    // both is refused whole.
+    accepted_owned(
+        &outsider,
+        1851,
+        &change(
+            &front,
+            &filed_a,
+            &filed,
+            "osnova.issue",
+            "description",
+            "Its text",
+            &filed_root,
+        ),
+    )
+    .await;
+    let status = change(
+        &front,
+        &filed_a,
+        &filed,
+        "osnova.issue",
+        "status",
+        "in_progress",
+        &filed_root,
+    );
+    refused_owned(&outsider, 1851, &status, "members-only").await;
+    let both: Vec<Vec<String>> = [
+        vec!["a", &filed_a],
+        vec!["O", &filed],
+        vec!["K", "osnova.issue"],
+        vec!["h", &front],
+        vec!["set", "title", "Mine, again"],
+        vec!["set", "status", "done"],
+    ]
+    .iter()
+    .map(|t| t.iter().map(|s| s.to_string()).collect())
+    .collect();
+    refused_owned(&outsider, 1851, &both, "members-only").await;
+    // Anything of somebody else's.
+    let theirs_changes = [
+        change(
+            &front,
+            &issue_a,
+            &issue,
+            "osnova.issue",
+            "title",
+            "Taken",
+            &issue_root,
+        ),
+        change(
+            &front,
+            &topic_a,
+            &topic,
+            "osnova.topic",
+            "title",
+            "Renamed",
+            &topic_root,
+        ),
+        change(
+            &front,
+            &project_a,
+            &project,
+            "osnova.project",
+            "archived",
+            "true",
+            &project_root,
+        ),
+        change(
+            &front,
+            &page_a,
+            &page,
+            "osnova.document",
+            "description",
+            "Rewritten",
+            &page_root,
+        ),
+    ];
+    for tags in &theirs_changes {
+        refused_owned(&outsider, 1851, tags, "members-only").await;
+    }
+    // Starting a topic or listing a file is the members'.
+    let started = Uuid::new_v4().to_string();
+    refused_with(
+        &outsider,
+        30840,
+        &[&["d", &started], &["h", &front], &["title", "x"]],
+        "members-only",
+    )
+    .await;
+    refused_with(
+        &outsider,
+        1852,
+        &[&["h", &front], &["op", "add"], &["a", &filed_a]],
+        "members-only",
+    )
+    .await;
+    // Somebody else's words stay theirs.
+    let (ok, body, _) = send(
+        &outsider,
+        40003,
+        &[&["h", &front], &["e", &theirs]],
+        "Edited",
+    )
+    .await;
+    assert!(!ok, "editing the member's comment: {body}");
+
+    // What a person's agent files is that person's, and theirs is the
+    // agent's: each changes the other's words.
+    let agent = Keys::generate();
+    let p = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&db_url())
+        .await
+        .expect("connect Postgres");
+    let cid: Uuid = sqlx::query_scalar("SELECT id FROM communities WHERE lower(host) = lower($1)")
+        .bind(host())
+        .fetch_one(&p)
+        .await
+        .unwrap();
+    seed_relay_member(&p, cid, &agent).await;
+    sqlx::query("UPDATE users SET agent_owner_pubkey = $3 WHERE community_id = $1 AND pubkey = $2")
+        .bind(cid)
+        .bind(agent.public_key().to_bytes().to_vec())
+        .bind(outsider.public_key().to_bytes().to_vec())
+        .execute(&p)
+        .await
+        .unwrap();
+    let by_agent = Uuid::new_v4().to_string();
+    let by_agent_a = format!("30851:{}:{by_agent}", agent.public_key().to_hex());
+    let (ok, body, by_agent_root) = send(
+        &agent,
+        30851,
+        &[
+            &["d", &by_agent],
+            &["h", &front],
+            &["title", "Filed by my agent"],
+        ],
+        "",
+    )
+    .await;
+    assert!(ok, "the agent's issue: {body}");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    accepted_owned(
+        &outsider,
+        1851,
+        &change(
+            &front,
+            &by_agent_a,
+            &by_agent,
+            "osnova.issue",
+            "title",
+            "Mine via my agent",
+            &by_agent_root,
+        ),
+    )
+    .await;
+    accepted_owned(
+        &agent,
+        1851,
+        &change(
+            &front,
+            &filed_a,
+            &filed,
+            "osnova.issue",
+            "title",
+            "Retitled by my agent",
+            &filed_root,
+        ),
+    )
+    .await;
+
+    // The member changes what somebody outside may not.
+    accepted_owned(&member, 1851, &status).await;
+    for tags in &theirs_changes[1..] {
+        accepted_owned(&member, 1851, tags).await;
+    }
 }

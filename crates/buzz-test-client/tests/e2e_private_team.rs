@@ -669,6 +669,29 @@ async fn on_a_private_teams_front_someone_outside_adds_and_only_a_member_changes
     // A chat message is nobody's, on a front.
     refused_with(&outsider, 9, &[&["h", &front]], "front-of-team").await;
     refused_with(&member, 9, &[&["h", &front]], "front-of-team").await;
+    refused_with(&outsider, 40002, &[&["h", &front]], "front-of-team").await;
+    refused_with(&member, 40002, &[&["h", &front]], "front-of-team").await;
+    // Their own place only: adding someone else to a member's file, or
+    // taking the member off it, is the members' to do.
+    let third = Keys::generate().public_key().to_hex();
+    for (who, value) in [(&third, "member"), (&m, "")] {
+        let field = format!("member:{who}");
+        refused_with(
+            &outsider,
+            1851,
+            &[
+                &["a", &project_a],
+                &["O", &project],
+                &["K", "osnova.project"],
+                &["h", &front],
+                &["field", &field],
+                &["value", value],
+                &["p", who],
+            ],
+            "members-only",
+        )
+        .await;
+    }
 
     // A change sorts after the record it follows: a later second.
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;

@@ -1774,6 +1774,14 @@ pub(crate) async fn validate_folder_command(
             .cloned()
             .collect()
     };
+    // The access refusal comes before the room's, so `other-room` never tells
+    // someone outside a private team that a topic exists inside it: a topic
+    // they cannot open answers as one that does not exist.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
+    let listed: Vec<&FolderEntry> = added.iter().collect();
+    if !may_open_topics(tenant, state, event, &listed, true, &holders).await? {
+        anyhow::bail!(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN));
+    }
     if let Some(reason) = other_room_refusal(tenant, state, channel_id, &added).await? {
         anyhow::bail!("{reason}");
     }

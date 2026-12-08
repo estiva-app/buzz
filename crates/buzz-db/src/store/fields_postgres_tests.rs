@@ -872,3 +872,113 @@ async fn a_suggestion_is_checked_against_its_file_and_changes_nothing() {
     assert!(invalid(&status, "the file is deleted"), "{status:?}");
     assert!(!f.stored(&late).await);
 }
+
+/// Estiva: until the startup backfill has checked the kept heads, a list folds
+/// the stored changes, and it finds each listed file's changes through
+/// `idx_events_change_file`, by the change's own file (its first `a`), as a
+/// prepared read under a generic plan. A jsonpath OR over every listed address
+/// cost changes × files instead: 20.7 s for 2,000 files on production, and
+/// six at once ran past the statement timeout (8 Dec 2026). A change naming a
+/// second file after its own is its own file's, read both ways.
+/// Mutation: spell `CHANGE_FILE` otherwise than the index (drop
+/// `@.size() >= 2`) → RED (no index condition on the file); bind the kind in
+/// `changes_to_files` instead of writing it → RED (the partial index cannot
+/// serve a generic plan); drop the full-value comparison → RED (the filter
+/// gives a file the changes of one alike for the index key's 256 characters).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_finds_its_files_changes_through_their_index() {
+    let f = Fixture::new().await;
+    let (d1, d2) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let one = f.project(&d1).await;
+    let two = f.project(&d2).await;
+    let own = Fixture::change(
+        &f.qa1,
+        &one,
+        &d1,
+        T0 + 1,
+        FOLDER,
+        &[("title", "One", Some(&one))],
+    );
+    let mut tags: Vec<Vec<String>> = own.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    tags.push(vec![
+        "a".into(),
+        format!("30850:{}:{d2}", two.pubkey.to_hex()),
+    ]);
+    let naming_two = Fixture::sign(&f.qa1, 1851, T0 + 1, tags);
+    f.written_before_the_close(&naming_two).await;
+    assert_eq!(f.newest(&one, &d1).await.ids, vec![naming_two.id.to_hex()]);
+    assert!(
+        f.newest(&two, &d2).await.ids.is_empty(),
+        "a change is its first `a`'s, not a file it names after"
+    );
+
+    let mut conn = f.db.pool.acquire().await.unwrap();
+    let filter = super::fields::changes_to_files("$2");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET plan_cache_mode = force_generic_plan; SET enable_seqscan = off; \
+         PREPARE change_file_probe(uuid, text[]) AS SELECT e.id FROM events e WHERE {filter}"
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN EXECUTE change_file_probe('{}', ARRAY['30850:{}:{d1}'])",
+        f.community.as_uuid(),
+        one.pubkey.to_hex()
+    )))
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql("DEALLOCATE change_file_probe; RESET plan_cache_mode; RESET enable_seqscan")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan = plan.join("\n");
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("Index Cond") && l.contains("jsonb_path_query_first")),
+        "the fold reads a file's changes through idx_events_change_file:\n{plan}"
+    );
+
+    // The index keeps a file's first 256 characters; two files alike that
+    // far are still told apart.
+    let alike = "x".repeat(300);
+    let (d3, d4) = (format!("{alike}-3"), format!("{alike}-4"));
+    let three = f.project(&d3).await;
+    let four = f.project(&d4).await;
+    let to_three = Fixture::change(
+        &f.qa1,
+        &three,
+        &d3,
+        T0 + 1,
+        FOLDER,
+        &[("title", "Three", Some(&three))],
+    );
+    f.written_before_the_close(&to_three).await;
+    assert_eq!(f.newest(&three, &d3).await.ids, vec![to_three.id.to_hex()]);
+    assert!(
+        f.newest(&four, &d4).await.ids.is_empty(),
+        "a file alike for 256 characters is not the same file"
+    );
+    let changes_to = |root: &Event, d: &str| {
+        let address = format!("30850:{}:{d}", root.pubkey.to_hex());
+        let sql = format!("SELECT e.id FROM events e WHERE {filter}");
+        let pool = f.db.pool.clone();
+        let community = f.community;
+        async move {
+            let ids: Vec<Vec<u8>> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+                .bind(community.as_uuid())
+                .bind(vec![address])
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            ids.iter().map(hex::encode).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(changes_to(&three, &d3).await, vec![to_three.id.to_hex()]);
+    assert!(
+        changes_to(&four, &d4).await.is_empty(),
+        "the filter compares the whole file, not only the index's 256 characters"
+    );
+}

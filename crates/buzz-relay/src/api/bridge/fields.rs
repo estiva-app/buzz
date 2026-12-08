@@ -21,7 +21,7 @@ use buzz_db::fields::{ListedRoot, NewestChanges};
 use buzz_db::file_search::{FileHit, FileSearchQuery};
 use serde_json::{json, Value};
 
-use crate::api::{api_error, internal_error};
+use crate::api::{api_error, db_read_error, internal_error};
 use crate::state::AppState;
 
 type QueryError = (StatusCode, Json<Value>);
@@ -182,7 +182,7 @@ async fn other_forms(
             .db
             .earlier_forms(tenant.community(), &kinds, &tags, limit)
             .await
-            .map_err(|e| internal_error(&format!("fields: earlier forms: {e}")))?;
+            .map_err(|e| db_read_error("fields: earlier forms", &e))?;
         if ids.is_empty() {
             continue;
         }
@@ -455,7 +455,7 @@ async fn current_changes(
                 .load(std::sync::atomic::Ordering::Acquire),
         )
         .await
-        .map_err(|e| internal_error(&format!("fields: newest changes: {e}")))?;
+        .map_err(|e| db_read_error("fields: newest changes", &e))?;
     let with_text = text_readable(state, tenant, pubkey, listed, text_for).await?;
     for (file, newest) in &mut newest {
         if let Some(text) = newest.text.take().filter(|_| with_text.contains(file)) {

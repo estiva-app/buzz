@@ -110,8 +110,19 @@ impl Fixture {
         path: &str,
         body: Value,
     ) -> (axum::http::StatusCode, Value) {
+        self.request_through(self.state.clone(), key, path, body)
+            .await
+    }
+    /// A request to another relay on the same database (its own pool).
+    async fn request_through(
+        &self,
+        state: Arc<crate::state::AppState>,
+        key: &Keys,
+        path: &str,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
         use tower::ServiceExt;
-        let response = crate::router::build_router(self.state.clone())
+        let response = crate::router::build_router(state)
             .oneshot(
                 axum::http::Request::builder()
                     .method("POST")
@@ -758,6 +769,66 @@ async fn a_list_answers_newest_changes_as_a_plain_read() {
         body.as_array().unwrap().iter().all(|e| e["kind"] != 1851),
         "no change reaches someone outside the Folder: {body}"
     );
+}
+
+/// Estiva: a list whose field read the database cancels at its statement
+/// deadline answers the relay's 503 `query timed out`, as every other bridge
+/// read does, never a 500. On 8 Dec 2026 lists failed with 500s after ~120 s
+/// for ten minutes after a deploy (Sentry RELAY-4, RELAY-5).
+/// Mutation: map `newest_changes`' error with `internal_error` again → RED
+/// (500).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_field_read_past_its_deadline_answers_query_timed_out() {
+    let f = Fixture::new().await;
+    // Only the request under test goes through a relay whose reads have a
+    // 300 ms deadline; the setup runs without one.
+    let base = crate::test_support::database_url();
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let hurried = super::postgres_tests::bridge_handler_test_state_on(&format!(
+        "{base}{sep}options=-c%20statement_timeout%3D300"
+    ))
+    .await
+    .expect("Postgres and Redis");
+    hurried
+        .field_heads_ready
+        .store(true, std::sync::atomic::Ordering::Release);
+    let d = Uuid::new_v4().to_string();
+    let root = EventBuilder::new(Kind::Custom(30850), "")
+        .tags(
+            [
+                vec!["d".to_owned(), d.clone()],
+                vec!["title".into(), "P".into()],
+                vec!["h".into(), f.home.to_string()],
+            ]
+            .into_iter()
+            .map(|t| Tag::parse(t).unwrap()),
+        )
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    f.publish(&root).await;
+    let list = json!([{"fields": "newest", "kinds": [30850], "#d": [d]}]);
+    let (status, body) = f
+        .request_through(hurried.clone(), &f.owner, "/query", list.clone())
+        .await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    // The kept heads are what a list reads once the backfill is done; held
+    // locked (briefly: a parallel test's change write waits on it), the read
+    // waits past its deadline and is cancelled.
+    let mut lock = f.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE file_field_heads IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let (status, body) = f.request_through(hurried, &f.owner, "/query", list).await;
+    lock.rollback().await.unwrap();
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "{body}"
+    );
+    assert_eq!(body["error"], crate::api::QUERY_TIMED_OUT, "{body}");
 }
 
 /// Estiva: opening a file (`"text": true` beside `#d`, SPEC §6.13, C40) reads
@@ -2736,6 +2807,24 @@ async fn a_to_do_converts_into_an_issue_and_back() {
     for kept in [&convert, &started, &assigned] {
         assert!(listed.to_string().contains(&kept.id.to_hex()), "{listed}");
     }
+    // Before the startup backfill has checked the kept heads, a list folds the
+    // stored changes, found through `idx_events_change_file` by the forms
+    // their file has had; it answers the same, the converted lines included.
+    let ready = &f.state.field_heads_ready;
+    ready.store(false, std::sync::atomic::Ordering::Release);
+    let (_, folded) = f
+        .request(
+            "/query",
+            json!([{"fields": "newest", "kinds": [30851], "#h": [h.clone()]}]),
+        )
+        .await;
+    ready.store(true, std::sync::atomic::Ordering::Release);
+    let sorted = |v: &Value| {
+        let mut ids = ids_of(v);
+        ids.sort();
+        ids
+    };
+    assert_eq!(sorted(&folded), sorted(&listed), "the fold: {folded}");
     let (_, found) = f
         .request(
             "/query",

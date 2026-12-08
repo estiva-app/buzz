@@ -465,6 +465,22 @@ async fn claim_invite_as(
         ));
     }
 
+    // A person's own agent is in the company through its person and never
+    // holds an entry of its own, so it cannot join by an invite either.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
+    let standing = state
+        .db
+        .agent_standing(tenant.community(), &pubkey.to_bytes())
+        .await
+        .map_err(|e| internal_error(&format!("invite claim agent lookup: {e}")))?;
+    if !matches!(standing, buzz_db::channel_members::TeamStanding::Own) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            &buzz_core::refusal::Code::AgentNotMember
+                .refuse(crate::handlers::relay_admin::AGENT_NEVER_ON_THE_COMPANY_LIST),
+        ));
+    }
+
     let request: ClaimInviteRequest = serde_json::from_slice(&body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid claim JSON: {e}")))?;
 
@@ -1537,6 +1553,98 @@ mod postgres_tests {
                 post_json(state.clone(), &host, "/api/invites", keys, "{}".to_string()).await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+    }
+
+    /// A person's own agent neither creates an invite link (even with an
+    /// admin row left over from before) nor joins by one; the person still
+    /// creates one, and a new person still joins by it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_persons_agent_neither_creates_nor_claims_an_invite() {
+        let host = format!("invites-{}.example", Uuid::new_v4().simple());
+        let (person, agent, other_agent, joiner) = (
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+        );
+        let Some(state) = invite_test_state(&host).await else {
+            return;
+        };
+        let community_id = state
+            .db
+            .lookup_community_by_host(&host)
+            .await
+            .expect("lookup")
+            .expect("community exists")
+            .id;
+        for (keys, role) in [(&person, "admin"), (&agent, "admin")] {
+            state
+                .db
+                .add_relay_member(
+                    community_id,
+                    &keys.public_key().to_hex(),
+                    role,
+                    None,
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .map(|write| write.outcome)
+                .expect("seed row");
+        }
+        for keys in [&person, &agent, &other_agent] {
+            state
+                .db
+                .ensure_user(community_id, keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
+        for keys in [&agent, &other_agent] {
+            assert!(state
+                .db
+                .set_agent_owner(
+                    community_id,
+                    keys.public_key().as_bytes(),
+                    person.public_key().as_bytes(),
+                )
+                .await
+                .expect("link agent"));
+        }
+
+        let response = post_json(
+            state.clone(),
+            &host,
+            "/api/invites",
+            &agent,
+            "{}".to_string(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let refusal = read_json(response).await.to_string();
+        assert!(refusal.contains("agent-not-admin"), "{refusal}");
+
+        let code = mint_code(state.clone(), &host, &person, serde_json::json!({})).await;
+        let claim = serde_json::json!({ "code": code }).to_string();
+        let response = post_json(
+            state.clone(),
+            &host,
+            "/api/invites/claim",
+            &other_agent,
+            claim.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let refusal = read_json(response).await.to_string();
+        assert!(refusal.contains("agent-not-member"), "{refusal}");
+        assert!(state
+            .db
+            .get_relay_member(community_id, &other_agent.public_key().to_hex())
+            .await
+            .expect("member lookup")
+            .is_none());
+
+        let response = post_json(state.clone(), &host, "/api/invites/claim", &joiner, claim).await;
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]

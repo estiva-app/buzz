@@ -854,7 +854,7 @@ pub async fn transfer_community(
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             &buzz_core::refusal::Code::AgentNotAdmin
-                .refuse("a person's own agent holds no workspace role"),
+                .refuse("a person's own agent holds no workspace role; ownership goes to a person"),
         ));
     }
 
@@ -4000,6 +4000,52 @@ mod postgres_tests {
         let community_id = community.id.to_string();
         let initial_owner_hex = initial_owner.public_key().to_hex();
         let new_owner_hex = new_owner.public_key().to_hex();
+
+        // Ownership never goes to a person's own agent: refused, and nothing moves.
+        let agent = Keys::generate();
+        for keys in [&initial_owner, &agent] {
+            state
+                .db
+                .ensure_user(community.id, keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
+        assert!(state
+            .db
+            .set_agent_owner(
+                community.id,
+                agent.public_key().as_bytes(),
+                initial_owner.public_key().as_bytes(),
+            )
+            .await
+            .expect("link agent"));
+        let to_agent = serde_json::json!({
+            "community_id": community_id,
+            "new_owner_pubkey": agent.public_key().to_hex(),
+            "expected_owner_pubkey": initial_owner_hex,
+        })
+        .to_string();
+        let response = signed_operator_request(
+            state.clone(),
+            &operator,
+            "POST",
+            "/operator/communities/transfer",
+            Some(to_agent),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let refusal = read_json(response).await.to_string();
+        assert!(refusal.contains("agent-not-admin"), "{refusal}");
+        assert_eq!(
+            state
+                .db
+                .get_relay_member(community.id, &initial_owner_hex)
+                .await
+                .expect("get owner")
+                .expect("owner exists")
+                .role,
+            "owner"
+        );
 
         let transfer_body = serde_json::json!({
             "community_id": community_id,

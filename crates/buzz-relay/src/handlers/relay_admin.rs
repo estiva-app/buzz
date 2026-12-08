@@ -34,8 +34,8 @@ use buzz_core::refusal::Code;
 pub(crate) const AGENT_DOES_NOT_RUN_THE_WORKSPACE: &str =
     "running the workspace stays the person's own; ask the person this agent works for";
 /// The refusal sentence for adding a person's own agent to the company.
-const AGENT_NEVER_ON_THE_COMPANY_LIST: &str =
-    "a person's own agent is in the company because its person is, never on the list itself";
+pub(crate) const AGENT_NEVER_ON_THE_COMPANY_LIST: &str =
+    "a person's own agent is in the company because its person is; it is never added on its own";
 /// The refusal sentence for giving a person's own agent a workspace role.
 const AGENT_HOLDS_NO_WORKSPACE_ROLE: &str = "a person's own agent holds no workspace role";
 

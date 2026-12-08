@@ -1718,6 +1718,51 @@ mod postgres_tests {
         .expect("count acceptances")
     }
 
+    /// An admin row held by a person's own agent is no steward: the agent
+    /// reads as a member, and a workspace whose only admin is an agent has
+    /// nobody running it until a person holds the role.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_persons_agent_is_no_steward() {
+        let pool = setup_pool().await;
+        let community = make_test_community(&pool).await;
+        let (person, agent) = (test_pubkey(), test_pubkey());
+        for (pubkey, owner) in [(&person, None), (&agent, Some(&person))] {
+            sqlx::query(
+                "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) \
+                 VALUES ($1, decode($2, 'hex'), decode($3, 'hex'))",
+            )
+            .bind(community.as_uuid())
+            .bind(pubkey)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .expect("insert user");
+        }
+        let admit = |pubkey: String| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO relay_members (community_id, pubkey, role, added_by) \
+                     VALUES ($1, $2, 'admin', NULL)",
+                )
+                .bind(community.as_uuid())
+                .bind(pubkey)
+                .execute(&pool)
+                .await
+                .expect("insert admin row");
+            }
+        };
+
+        admit(agent.clone()).await;
+        assert_role(&pool, community, &agent, "member").await;
+        assert!(!has_admin_or_owner(&pool, community).await.expect("steward"));
+
+        admit(person.clone()).await;
+        assert_role(&pool, community, &person, "admin").await;
+        assert!(has_admin_or_owner(&pool, community).await.expect("steward"));
+    }
+
     /// Both removal paths delete acceptance evidence themselves: with every
     /// foreign-key delete action retired, nothing cascades. Owners and a role
     /// mismatch keep theirs.

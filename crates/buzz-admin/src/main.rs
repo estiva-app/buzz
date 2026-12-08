@@ -792,7 +792,16 @@ async fn hand_agent_teams_to_persons(relay_key_arg: Option<String>, dry_run: boo
             Some(agent),
         )
         .await?;
-        reconcile_channels(Some(team.to_string()), Some(relay_key.clone()), true).await?;
+        // A rerun skips a team already handed over, so a failed republish
+        // names the command that finishes it.
+        reconcile_channels(Some(team.to_string()), Some(relay_key.clone()), true)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{team}: handed over, but its lists were not republished ({e}); \
+                     run `buzz-admin reconcile-channels --channel {team} --with-admins`"
+                )
+            })?;
     }
     println!(
         "{} team(s){}.",

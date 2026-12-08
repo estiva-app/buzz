@@ -261,8 +261,13 @@ pub async fn filter_fanout_by_access(
             continue;
         };
         let keep = match reader {
+            // A private channel named outright: the reader's own channels
+            // decide, so a person's own agent reads a team where its person
+            // is and never through its own row (SPEC §3.3).
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
             LiveReader::NamedChannels => {
-                private == Some(true) && is_member(state, community_id, channel_id, &pubkey).await
+                private == Some(true)
+                    && reads_own_channel(state, community_id, channel_id, &pubkey, private).await
             }
             // The stored read's scope: the reader's own channels (members,
             // open listed channels, and an agent's owner's channels), narrowed

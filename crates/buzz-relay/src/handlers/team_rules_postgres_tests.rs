@@ -1827,11 +1827,13 @@ async fn an_agent_listed_as_owner_leaves_a_team_with_none() {
     let (state, tenant, owner, _, team) = team("agent-owner-is-no-owner").await;
     let steward = workspace_admin(&state, &tenant).await;
     let agent = Keys::generate();
-    state
-        .db
-        .ensure_user(tenant.community(), agent.public_key().as_bytes())
-        .await
-        .expect("agent user");
+    for keys in [&owner, &agent] {
+        state
+            .db
+            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .await
+            .expect("user");
+    }
     assert!(state
         .db
         .set_agent_owner(

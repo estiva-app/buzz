@@ -4209,7 +4209,17 @@ async fn ingest_event_inner(
 
     let workflow_deletion = crate::handlers::side_effects::is_workflow_deletion(&event);
     let (stored_event, was_inserted) = if let Some(create) = channel_create.as_ref() {
-        let creator = event.pubkey.to_bytes();
+        // A team a person's own agent creates is its person's (SPEC §3.3).
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+        let creator = crate::handlers::side_effects::creator_of(tenant, state, &event)
+            .await
+            .map_err(validation_error)?
+            .ok_or_else(|| {
+                IngestError::Rejected(
+                    Code::NotInCompany
+                        .refuse("the person this agent works for is not in the company"),
+                )
+            })?;
         let channel = buzz_db::channel::NewChannel {
             name: &create.name,
             channel_type: create.channel_type,
@@ -8870,7 +8880,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn removing_the_owner_drops_the_agents_cached_folder_at_once() {
-        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        use crate::handlers::group_state_postgres_tests::{create_team, http_auth};
         let state = ingest_state().await;
         let (tenant, owner, agent) = owned_agent_fixture(&state, "owner-removed").await;
         let admin = nostr::Keys::generate();
@@ -8888,7 +8898,7 @@ mod postgres_tests {
         .execute(state.db.pool())
         .await
         .expect("owner is a relay member");
-        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let folder = create_team(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
         let command = |kind: u16| {
             EventBuilder::new(Kind::Custom(kind), "")
                 .tags([
@@ -8934,7 +8944,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn removing_the_owner_from_the_workspace_drops_the_agents_cached_folder() {
-        use crate::handlers::group_state_postgres_tests::{create_channel, http_auth};
+        use crate::handlers::group_state_postgres_tests::{create_team, http_auth};
         let state = ingest_state().await;
         let (tenant, owner, agent) = owned_agent_fixture(&state, "owner-left").await;
         let admin = nostr::Keys::generate();
@@ -8951,7 +8961,7 @@ mod postgres_tests {
         .execute(state.db.pool())
         .await
         .expect("owner is a relay member");
-        let folder = create_channel(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
+        let folder = create_team(&state, &tenant, &admin, &[&["visibility", "private"]]).await;
         let add = EventBuilder::new(Kind::Custom(9000), "")
             .tags([
                 nostr::Tag::parse(["h", &folder.to_string()]).unwrap(),

@@ -2396,9 +2396,10 @@ pub async fn agent_standing(
 /// agent, person)`. Only a person still in the workspace is named.
 pub type AgentOwnedTeam = (Uuid, Vec<u8>, Vec<u8>);
 
-/// Every team (a stream or forum) where a person's own agent holds the owner
-/// role and its person is not an owner, for handing it to the person: what an
-/// agent creates is its person's.
+/// Every team (a stream or forum) that only people's own agents own, for
+/// handing it to the agent's person: what an agent creates is its person's.
+/// A team with any other owner is left alone, and so is a person the team
+/// once removed: the hand-over never lets back in someone its owners put out.
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
 pub async fn agent_owned_teams(
@@ -2419,9 +2420,14 @@ pub async fn agent_owned_teams(
            AND c.deleted_at IS NULL \
          WHERE cm.community_id = $1 AND cm.role = 'owner' AND cm.removed_at IS NULL \
            AND {team} AND {owner_is_relay_member} \
+           AND NOT EXISTS (SELECT 1 FROM channel_members om \
+             WHERE om.community_id = cm.community_id AND om.channel_id = cm.channel_id \
+               AND om.role = 'owner' AND om.removed_at IS NULL \
+               AND NOT EXISTS (SELECT 1 FROM users oa WHERE oa.community_id = om.community_id \
+                 AND oa.pubkey = om.pubkey AND oa.agent_owner_pubkey IS NOT NULL)) \
            AND NOT EXISTS (SELECT 1 FROM channel_members pm \
              WHERE pm.community_id = cm.community_id AND pm.channel_id = cm.channel_id \
-               AND pm.pubkey = u.agent_owner_pubkey AND pm.role = 'owner' AND pm.removed_at IS NULL) \
+               AND pm.pubkey = u.agent_owner_pubkey AND pm.removed_at IS NOT NULL) \
          ORDER BY cm.channel_id",
         team = is_team_type_sql("c"),
         owner_is_relay_member = owner_is_relay_member_sql("u"),

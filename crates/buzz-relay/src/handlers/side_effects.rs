@@ -198,12 +198,21 @@ async fn revoke_owned_agents_channel_access(
     for agent in agents {
         state.invalidate_membership(tenant, channel_id, &agent);
         // A failed check closes the subscriptions anyway: a direct member's
-        // client re-subscribes and is let back in.
-        let direct_member = state
-            .db
-            .is_member(tenant.community(), channel_id, &agent)
-            .await
-            .unwrap_or(false);
+        // client re-subscribes and is let back in. In a team the agent's own
+        // row counts for nothing, so it leaves with its person (SPEC §3.3).
+        let own_place_counts = matches!(
+            state
+                .db
+                .team_standing(tenant.community(), channel_id, &agent)
+                .await,
+            Ok(buzz_db::channel_members::TeamStanding::Own)
+        );
+        let direct_member = own_place_counts
+            && state
+                .db
+                .is_member(tenant.community(), channel_id, &agent)
+                .await
+                .unwrap_or(false);
         if !direct_member {
             evict_live_channel_subscriptions(tenant, state, channel_id, &agent).await;
         }
@@ -469,13 +478,17 @@ async fn may_delete_channel_event(
     {
         return Ok(true);
     }
-    Ok(actor_is_channel_owner_or_admin(
-        &state.db.get_members(tenant.community(), channel_id).await?,
-        actor,
-    ) || state
-        .db
-        .is_agent_owner(tenant.community(), author, actor)
-        .await?)
+    // Deleting someone else's is a team role, judged where the actor stands:
+    // its person's place for a person's own agent in a team (SPEC §3.3).
+    let role_key = standing_key(tenant, state, channel_id, actor).await?;
+    let members = state.db.get_members(tenant.community(), channel_id).await?;
+    Ok(
+        role_key.is_some_and(|key| actor_is_channel_owner_or_admin(&members, &key))
+            || state
+                .db
+                .is_agent_owner(tenant.community(), author, actor)
+                .await?,
+    )
 }
 
 /// Validate a standard NIP-09 deletion event before it is stored.
@@ -1158,7 +1171,7 @@ pub async fn validate_admin_event(
             let actor_is_admin = target_kind == 45010
                 && (actor_is_channel_owner_or_admin(
                     &state.db.get_members(tenant.community(), channel_id).await?,
-                    &signer_bytes,
+                    &actor_bytes,
                 ) || actor_is_community_steward(state, tenant.community(), &signer_bytes)
                     .await?);
             match artifact_redaction_refusal(target_kind, actor_is_admin) {
@@ -3480,6 +3493,10 @@ pub(crate) struct PutUserPlan {
     /// Whose place in the team the add is decided by: the signer's, or its
     /// person's when the signer is a person's own agent (SPEC §3.3).
     actor: Vec<u8>,
+    /// Who signed it, named as the one who acted in what the relay writes
+    /// about it: apps draw a person's own agent as its person with an agent
+    /// mark, so the record says which twin acted.
+    signer: Vec<u8>,
     targets: Vec<(PutUserTarget, Option<String>)>,
 }
 
@@ -3661,6 +3678,7 @@ pub(crate) async fn validate_put_user(
     Ok(PutUserPlan {
         channel_id,
         actor: actor_bytes,
+        signer: signer_bytes,
         targets: checked,
     })
 }
@@ -3730,8 +3748,11 @@ pub(crate) async fn apply_put_user(
 ) -> String {
     let channel_id = plan.channel_id;
     let batch = plan.targets.len() > 1;
+    // `actor` is whose place in the team allows the add; `signer` is who
+    // acted, named in the system message and the notification.
     let actor_bytes = plan.actor;
-    let actor_hex = hex::encode(&actor_bytes);
+    let signer_bytes = plan.signer;
+    let signer_hex = hex::encode(&signer_bytes);
     let mut report = PutUserReport::default();
     let mut allowed = Vec::with_capacity(plan.targets.len());
     for (target, refusal) in plan.targets {
@@ -3811,7 +3832,7 @@ pub(crate) async fn apply_put_user(
                     channel_id,
                     serde_json::json!({
                         "type": "member_joined",
-                        "actor": actor_hex,
+                        "actor": signer_hex,
                         "target": target_hex,
                     }),
                     chrono::Utc::now(),
@@ -3834,7 +3855,7 @@ pub(crate) async fn apply_put_user(
                 channel_id,
                 channel_type,
                 &target.pubkey,
-                &actor_bytes,
+                &signer_bytes,
                 KIND_MEMBER_ADDED_NOTIFICATION,
             )
             .await
@@ -3888,7 +3909,10 @@ async fn handle_remove_user(
     disable_departed_member_workflows(tenant, state, channel_id, &target_pubkey).await;
     revoke_owned_agents_channel_access(tenant, state, channel_id, &target_pubkey).await;
 
-    let actor_hex = hex::encode(&actor_bytes);
+    // Who acted is who signed: apps draw a person's own agent as its person
+    // with an agent mark.
+    let signer_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_hex = hex::encode(&signer_bytes);
     let target_hex = hex::encode(&target_pubkey);
     let msg_type = if target_pubkey == actor_bytes {
         "member_left"
@@ -3917,7 +3941,7 @@ async fn handle_remove_user(
         state,
         channel_id,
         &target_pubkey,
-        &actor_bytes,
+        &signer_bytes,
         KIND_MEMBER_REMOVED_NOTIFICATION,
     )
     .await
@@ -4431,7 +4455,9 @@ async fn handle_create_group(
         state.invalidate_all_accessible_channels(tenant);
     }
 
-    let actor_hex = hex::encode(&actor_bytes);
+    // Who acted is who signed; the team is its person's (SPEC §3.3).
+    let signer_bytes = event.pubkey.to_bytes().to_vec();
+    let actor_hex = hex::encode(&signer_bytes);
     emit_system_message(
         tenant,
         state,
@@ -4452,7 +4478,7 @@ async fn handle_create_group(
         state,
         channel.id,
         &actor_bytes,
-        &actor_bytes, // creator is both actor and target
+        &signer_bytes,
         KIND_MEMBER_ADDED_NOTIFICATION,
     )
     .await
@@ -4490,7 +4516,7 @@ async fn handle_create_group(
             state,
             channel.id,
             &member,
-            &actor_bytes,
+            &signer_bytes,
             KIND_MEMBER_ADDED_NOTIFICATION,
         )
         .await
@@ -4672,15 +4698,16 @@ async fn handle_join_request(
         .await?;
     state.invalidate_membership(tenant, channel_id, &actor_bytes);
 
-    let actor_hex = hex::encode(&actor_bytes);
+    // Who acted is who signed; who joined is the person (SPEC §3.3).
+    let signer_bytes = event.pubkey.to_bytes().to_vec();
     emit_system_message(
         tenant,
         state,
         channel_id,
         serde_json::json!({
             "type": "member_joined",
-            "actor": actor_hex,
-            "target": actor_hex,
+            "actor": hex::encode(&signer_bytes),
+            "target": hex::encode(&actor_bytes),
         }),
         chrono::Utc::now(),
     )
@@ -4695,7 +4722,7 @@ async fn handle_join_request(
         state,
         channel_id,
         &actor_bytes,
-        &actor_bytes,
+        &signer_bytes,
         buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION,
     )
     .await
@@ -4730,18 +4757,19 @@ async fn handle_leave_request(
     disable_departed_member_workflows(tenant, state, channel_id, &actor_bytes).await;
     revoke_owned_agents_channel_access(tenant, state, channel_id, &actor_bytes).await;
 
-    let actor_hex = hex::encode(&actor_bytes);
-    emit_system_message(
-        tenant,
-        state,
-        channel_id,
+    // Who acted is who signed; who left is the person (SPEC §3.3). A person
+    // leaving themselves is named once, as before.
+    let signer_bytes = event.pubkey.to_bytes().to_vec();
+    let left = if signer_bytes == actor_bytes {
+        serde_json::json!({ "type": "member_left", "actor": hex::encode(&actor_bytes) })
+    } else {
         serde_json::json!({
             "type": "member_left",
-            "actor": actor_hex,
-        }),
-        chrono::Utc::now(),
-    )
-    .await?;
+            "actor": hex::encode(&signer_bytes),
+            "target": hex::encode(&actor_bytes),
+        })
+    };
+    emit_system_message(tenant, state, channel_id, left, chrono::Utc::now()).await?;
 
     if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
         warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
@@ -4752,7 +4780,7 @@ async fn handle_leave_request(
         state,
         channel_id,
         &actor_bytes,
-        &actor_bytes, // self-leave: actor == target
+        &signer_bytes,
         KIND_MEMBER_REMOVED_NOTIFICATION,
     )
     .await

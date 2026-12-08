@@ -796,12 +796,12 @@ async fn a_topic_leaves_a_team_only_by_moving() {
 
 /// An address names a topic only in NIP-01's one spelling: another spelling
 /// apps read as the topic (an author in upper case, `030840:`, `nostr:`) is
-/// refused, and an id that differs in case is another file. So none puts a
+/// refused, and an id in upper case names no file at all. So none puts a
 /// topic on a second team's list (move it off home in upper case, add it back
 /// by id; or add it to the other team as `030840:`).
 /// Mutation: drop the author check in `is_canonical_address` → the move lands
-/// → RED; drop the kind check → the `030840:` add lands → RED; compare
-/// ignoring case in `Entry::is` → the upper-case id moves → RED.
+/// → RED; drop the kind check → the `030840:` add lands → RED; take an
+/// upper-case id in `file_id_refusal` → the move answers `changed` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn an_address_names_a_topic_only_as_written() {
@@ -836,10 +836,13 @@ async fn an_address_names_a_topic_only_as_written() {
             "lower-case",
         );
     }
+    // An id in upper case is one no file can have (record
+    // every-server-refuses-a-file-whose-id-is-not-a-random-uuid), refused
+    // before the move is planned.
     let tags: [&[&str]; 2] = [&["from", &h], &["a", &upper_id]];
     coded(
         &command(&state, &tenant, &owner, &there, "move", &tags).await,
-        "invalid: changed: the team a move leaves does not list",
+        "invalid: bad-file-id: ",
     );
     assert_eq!(before, lists().await);
 }
@@ -1216,36 +1219,12 @@ async fn a_topic_you_cannot_open_is_never_listed() {
         "restricted: not-member: not a channel member",
     );
 
-    // Listed here by someone on both teams, it is not taken off by the owner,
-    // who cannot open it.
-    let stranger_hex = stranger.public_key().to_hex();
-    accepted(
-        &send(
-            &state,
-            &tenant,
-            &owner,
-            9000,
-            &[&["h", &h], &["p", &stranger_hex]],
-        )
-        .await,
-    );
-    let private_h = private.to_string();
-    accepted(
-        &command(
-            &state,
-            &tenant,
-            &stranger,
-            &private_h,
-            "add",
-            &[&["o", &hidden_d]],
-        )
-        .await,
-    );
-    let tags: [&[&str]; 2] = [&["from", &private_h], &["o", &hidden_d]];
-    accepted(&command(&state, &tenant, &stranger, &h, "move", &tags).await);
+    // Listed here by its author, it is not taken off by the owner, who cannot
+    // open it.
+    let listed_d = list_a_hidden_topic(&state, &tenant, &owner, &stranger, team).await;
     let listed = entries(&state, &tenant, team).await;
     coded(
-        &command(&state, &tenant, &owner, &h, "remove", &[&["o", &hidden_d]]).await,
+        &command(&state, &tenant, &owner, &h, "remove", &[&["o", &listed_d]]).await,
         want,
     );
     assert_eq!(listed, entries(&state, &tenant, team).await);
@@ -1261,13 +1240,54 @@ async fn a_topic_you_cannot_open_is_never_listed() {
         &["h", &h],
     ];
     accepted(&send(&state, &tenant, &owner, 1851, &archive).await);
-    let (other_d, _) = new_topic(&state, &tenant, &stranger, &private_h).await;
+    let (other_d, _) = new_topic(&state, &tenant, &stranger, &private.to_string()).await;
     for entry in [["o", other_d.as_str()], ["a", nothing.as_str()]] {
         coded(
             &command(&state, &tenant, &owner, &h, "add", &[&entry]).await,
             want,
         );
     }
+}
+
+/// A project inside a private team, named by its id, answers someone outside
+/// the team as an id the relay holds nothing at does (`not-member`); only a
+/// member is told `other-room` (record
+/// a-refusal-starts-with-a-reason-code-every-app-reads: an access refusal
+/// comes first).
+/// Mutation: drop `may_read_homes` in `validate_folder_command` → the
+/// outsider is told `other-room` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_file_inside_a_private_team_is_unknown_to_someone_outside() {
+    let (state, tenant, owner, stranger, team) = team("inside-file-by-id").await;
+    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
+    let open = create_team(&state, &tenant, &stranger, &[]).await;
+    let d = Uuid::new_v4().to_string();
+    let project: [&[&str]; 3] = [
+        &["d", &d],
+        &["name", "project"],
+        &["h", &private.to_string()],
+    ];
+    accepted(&send(&state, &tenant, &stranger, 30850, &project).await);
+    let (h, unknown) = (team.to_string(), Uuid::new_v4().to_string());
+    for id in [&d, &unknown] {
+        coded(
+            &command(&state, &tenant, &owner, &h, "add", &[&["o", id]]).await,
+            "restricted: not-member: you may list only a topic you can open",
+        );
+    }
+    coded(
+        &command(
+            &state,
+            &tenant,
+            &stranger,
+            &open.to_string(),
+            "add",
+            &[&["o", &d]],
+        )
+        .await,
+        "invalid: other-room: ",
+    );
 }
 
 /// With no Company team marked, a topic made outside any team is listed
@@ -1405,24 +1425,41 @@ async fn each_company_team_refusal_carries_its_code() {
     );
 }
 
-/// The owner's team, a stranger's topic made in the stranger's private team
-/// and listed on the owner's team by the stranger (added to it for that), and
-/// the topic's id: a topic the owner's team lists but the owner cannot open.
+/// The id of a topic `stranger` lists on `owner`'s `team` that `owner` cannot
+/// open. Nothing moves out of a private team and nothing inside one is listed
+/// outside it (PRI-2), so this takes the way a group with no list still has:
+/// the stranger, added to the team for it, makes the topic in such a group of
+/// theirs, lists it here (with no Company team its author lists it first),
+/// then makes the group private.
+async fn list_a_hidden_topic(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    owner: &Keys,
+    stranger: &Keys,
+    team: Uuid,
+) -> String {
+    let h = team.to_string();
+    let group = create_channel(state, tenant, stranger, &[])
+        .await
+        .to_string();
+    let (hidden_d, _) = new_topic(state, tenant, stranger, &group).await;
+    let stranger_hex = stranger.public_key().to_hex();
+    let add: [&[&str]; 2] = [&["h", &h], &["p", &stranger_hex]];
+    accepted(&send(state, tenant, owner, 9000, &add).await);
+    let listed: [&[&str]; 1] = [&["o", &hidden_d]];
+    accepted(&command(state, tenant, stranger, &h, "add", &listed).await);
+    let private: [&[&str]; 2] = [&["h", &group], &["visibility", "private"]];
+    accepted(&send(state, tenant, stranger, 9002, &private).await);
+    hidden_d
+}
+
+/// The owner's team and the id of a topic it lists that the owner cannot
+/// open ([`list_a_hidden_topic`]).
 async fn a_hidden_topic_on_the_team(
     label: &str,
 ) -> (Arc<AppState>, TenantContext, Keys, Uuid, String) {
     let (state, tenant, owner, stranger, team) = team(label).await;
-    let h = team.to_string();
-    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
-    let private_h = private.to_string();
-    let (hidden_d, _) = new_topic(&state, &tenant, &stranger, &private_h).await;
-    let stranger_hex = stranger.public_key().to_hex();
-    let add: [&[&str]; 2] = [&["h", &h], &["p", &stranger_hex]];
-    accepted(&send(&state, &tenant, &owner, 9000, &add).await);
-    let listed: [&[&str]; 1] = [&["o", &hidden_d]];
-    accepted(&command(&state, &tenant, &stranger, &private_h, "add", &listed).await);
-    let moved: [&[&str]; 2] = [&["from", &private_h], &["o", &hidden_d]];
-    accepted(&command(&state, &tenant, &stranger, &h, "move", &moved).await);
+    let hidden_d = list_a_hidden_topic(&state, &tenant, &owner, &stranger, team).await;
     (state, tenant, owner, team, hidden_d)
 }
 

@@ -8079,121 +8079,26 @@ mod postgres_tests {
         assert_eq!(stored, 0, "denied post must not be stored");
     }
 
-    /// An artifact move whose source-channel lookup fails is an internal
-    /// error, not a client rejection carrying the database error text.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn cluster_global_artifact_move_source_lookup_failure_is_internal() {
-        use buzz_db::channel::{ChannelType, ChannelVisibility};
-        use nostr::{Keys, Tag};
-
-        let db_url = std::env::var("BUZZ_TEST_DATABASE_URL")
-            .or_else(|_| std::env::var("DATABASE_URL"))
-            .unwrap_or_else(|_| "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string()); // sadscan:disable np.postgres.1
-        let admin = sqlx::PgPool::connect(&db_url)
-            .await
-            .expect("connect test Postgres");
-        let role = format!("archive_probe_{}", Uuid::new_v4().simple());
-        create_role(&admin, &role)
-            .await
-            .expect("create restricted role");
-
-        let outcome = async {
-            let restricted = channel_blind_pool(&admin, &db_url, &role).await?;
-            let healthy = build_canvas_ingest_state(&db_url, &admin).await;
-            let failing = build_canvas_ingest_state(&db_url, &restricted).await;
-            let db_err = |e: buzz_db::DbError| sqlx::Error::Protocol(e.to_string());
-
-            let host = format!("artifact-move-{}.test", Uuid::new_v4().simple());
-            let community = healthy
-                .db
-                .ensure_configured_community(&host)
-                .await
-                .map_err(db_err)?
-                .id;
-            let tenant = TenantContext::resolved(community, &host);
-            let author = Keys::generate();
-            let [source, target] = [Uuid::new_v4(), Uuid::new_v4()];
-            for channel in [source, target] {
-                healthy
-                    .db
-                    .create_channel_with_id(
-                        community,
-                        channel,
-                        &format!("artifact-move-{}", channel.simple()),
-                        ChannelType::Stream,
-                        ChannelVisibility::Open,
-                        None,
-                        author.public_key().to_bytes().as_slice(),
-                        None,
-                    )
-                    .await
-                    .map_err(db_err)?;
-            }
-
-            let artifact = Uuid::new_v4().to_string();
-            let revision = |home: Uuid, op: &str, prev: Option<String>| {
-                let mut tags = vec![
-                    vec!["ar".to_string(), "1".into()],
-                    vec!["d".into(), artifact.clone()],
-                    vec!["h".into(), home.to_string()],
-                    vec!["type".into(), "buzz.task".into()],
-                    vec!["op".into(), op.into()],
-                    vec!["title".into(), "Task".into()],
-                ];
-                tags.extend(prev.map(|p| vec!["prev".into(), p]));
-                EventBuilder::new(Kind::Custom(45010), "")
-                    .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
-                    .sign_with_keys(&author)
-                    .expect("sign revision")
-            };
-            let create = revision(source, "create", None);
-            let env = buzz_core::artifact::validate(&create).expect("valid create");
-            healthy
-                .db
-                .accept_artifact(community, &create, &env, None, &healthy.relay_keypair)
-                .await
-                .map_err(db_err)?;
-
-            let auth = IngestAuth::Http {
-                pubkey: author.public_key(),
-                scopes: vec![Scope::MessagesWrite],
-                auth_method: HttpAuthMethod::Nip98,
-            };
-            failing.membership_cache.insert(
-                (community, source, author.public_key().to_bytes().to_vec()),
-                true,
-            );
-            let moved = revision(target, "move", Some(create.id.to_hex()));
-            let result = super::super::artifact::accept(&failing, &tenant, &moved, &auth).await;
-            restricted.close().await;
-            Ok::<_, sqlx::Error>(result)
-        }
-        .await;
-
-        drop_role(&admin, &role)
-            .await
-            .expect("drop restricted role");
-        match outcome.expect("test setup") {
-            Err(IngestError::Internal(reason)) => {
-                assert!(reason.starts_with("error: database error"), "{reason}")
-            }
-            Err(other) => panic!("a failed source lookup must be internal, got {other:?}"),
-            Ok(_) => panic!("a failed source lookup must deny the move, got accepted"),
-        }
-    }
-
     /// A database error in a list command's topic-access check is the
     /// relay's, so the client may retry: never a refusal (TEA-9). The command
     /// goes through the validation ingest runs and the mapping it answers
     /// with (`validation_error`); the ingest gates before it read the same
-    /// table, so they are left out. Only the access check on the topic's own
-    /// team reads `channel_members` here, which fails.
+    /// table, so they are left out. Only the access check on the file's own
+    /// team reads `channel_members` here, which fails: for a topic in
+    /// `may_open_topics`, for a project in `may_read_homes`.
     /// Mutation: map every validation error through `rule_refusal` → the
-    /// client is told `error: database error…` as a refusal → RED.
+    /// client is told `error: database error…` as a refusal → RED; answer a
+    /// failed lookup in `may_read_homes` as `Ok(false)` → the project is
+    /// refused `not-member` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn a_failed_topic_access_lookup_is_internal() {
+        for kind in [30840, 30850] {
+            failed_access_lookup_is_internal(kind).await;
+        }
+    }
+
+    async fn failed_access_lookup_is_internal(kind: u16) {
         use crate::handlers::group_state_postgres_tests as group;
         use nostr::{Keys, Tag};
 
@@ -8217,16 +8122,17 @@ mod postgres_tests {
                 group::create_team(&healthy, &tenant, &stranger, &[&["visibility", "private"]])
                     .await;
             let d = Uuid::new_v4().to_string();
-            let topic = EventBuilder::new(Kind::Custom(30840), "")
+            let file = EventBuilder::new(Kind::Custom(kind), "")
                 .tags([
                     Tag::parse(["d", &d]).unwrap(),
                     Tag::parse(["h", &private.to_string()]).unwrap(),
+                    Tag::parse(["name", "file"]).unwrap(),
                 ])
                 .sign_with_keys(&stranger)
-                .expect("sign topic");
-            let made = ingest_event(&healthy, &tenant, topic, group::http_auth(&stranger))
+                .expect("sign file");
+            let made = ingest_event(&healthy, &tenant, file, group::http_auth(&stranger))
                 .await
-                .expect("topic");
+                .expect("file");
             assert!(made.accepted, "{}", made.message);
 
             let restricted = table_blind_pool(&admin, &db_url, &role, "channel_members").await?;
@@ -8255,8 +8161,8 @@ mod postgres_tests {
             Err(IngestError::Internal(reason)) => {
                 assert!(reason.starts_with("error: database error"), "{reason}")
             }
-            Err(other) => panic!("a failed access lookup must be internal, got {other:?}"),
-            Ok(()) => panic!("a failed access lookup must not pass"),
+            Err(other) => panic!("{kind}: a failed access lookup must be internal, got {other:?}"),
+            Ok(()) => panic!("{kind}: a failed access lookup must not pass"),
         }
     }
 

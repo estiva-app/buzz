@@ -1841,6 +1841,18 @@ pub(crate) async fn validate_folder_command(
             .cloned()
             .collect()
     };
+    // The access refusal comes before the room's, so `other-room` never tells
+    // someone outside a private team that a topic exists inside it: a topic
+    // they cannot open answers as one that does not exist.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
+    // The same holds for a project, an issue or a page named by an id the
+    // relay holds: its group is read as a topic's is.
+    let listed: Vec<&FolderEntry> = added.iter().collect();
+    if !may_open_topics(tenant, state, event, &listed, true, &holders).await?
+        || !may_read_homes(tenant, state, event, &added, &holders).await?
+    {
+        anyhow::bail!(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN));
+    }
     if let Some(reason) = other_room_refusal(tenant, state, channel_id, &added).await? {
         anyhow::bail!("{reason}");
     }
@@ -1922,6 +1934,50 @@ async fn other_room_refusal(
         }
     }
     Ok(None)
+}
+
+/// Whether the signer of `event` reads the group each of `entries` is stored
+/// in, whatever the file's kind: as a member, or because the group is open
+/// (a private team's front is). A file the relay holds in no group, or does
+/// not hold, is left to the rules that follow.
+async fn may_read_homes(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    entries: &[FolderEntry],
+    holders: &buzz_core::listing::Holders,
+) -> anyhow::Result<bool> {
+    let mut homes = Vec::new();
+    for entry in entries {
+        let address = match entry.tag.as_str() {
+            "a" => Some(entry.value.as_str()),
+            _ => holders.address_of(&entry.value),
+        };
+        if let Some(address) = address {
+            homes.extend(stored_home_of(tenant, state, address).await?);
+        }
+    }
+    homes.sort_unstable();
+    homes.dedup();
+    for home in homes {
+        match super::ingest::check_channel_membership(
+            tenant.community(),
+            state,
+            home,
+            &event.pubkey.to_bytes(),
+            None,
+            super::ingest::ChannelWrite::Membership,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(reason) if reason.starts_with("error: ") => {
+                return Err(StoreUnavailable(reason).into())
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// The group the file at `address` (`<kind>:<pubkey>:<d>`) is stored in, if

@@ -284,6 +284,82 @@ async fn every_passage_is_in_the_highlights_file() {
     let note_a = comment_on(&a).await;
     let note_b = comment_on(&b).await;
     let comment = |id: &str| format!(r#"{{"comment":"{id}","quote":{{"start":"agreed"}}}}"#);
+    // A reply whose root is page B and whose parent is page A is not a
+    // comment on A. Mutation: accept the lowercase `a` → RED.
+    let parent_only = event_id(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            1111,
+            &[
+                &["A", &b.address],
+                &["K", "30842"],
+                &["a", &a.address],
+                &["k", "30842"],
+                &["h", &h],
+            ],
+        )
+        .await,
+    );
+    // A comment on page A filed in a private team: the open team's readers
+    // cannot read it. Mutation: drop the comment's readers check → RED.
+    let private = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let hidden = event_id(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            1111,
+            &[
+                &["A", &a.address],
+                &["K", "30842"],
+                &["a", &a.address],
+                &["k", "30842"],
+                &["h", &private.to_string()],
+            ],
+        )
+        .await,
+    );
+    coded(
+        &mark(&state, &tenant, &owner, open, &a.d, &[comment(&hidden)])
+            .await
+            .0,
+        "restricted: source-readers: ",
+    );
+    // A highlight holding a comment its author later deletes still grows.
+    // Mutation: look the passages up without deleted rows → RED.
+    let gone = comment_on(&a).await;
+    let (kept, kept_at) = mark(&state, &tenant, &owner, open, &a.d, &[comment(&gone)]).await;
+    let kept = event_id(kept);
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            5,
+            &[&["e", &gone], &["k", "1111"], &["h", &h]],
+        )
+        .await,
+    );
+    let value = format!("[{},{}]", comment(&gone), text(&a.save));
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &kept_at],
+                &["field", "sources"],
+                &["value", &value],
+                &["h", &h],
+                &["ts", &ms()],
+                &["prev", &kept],
+            ],
+        )
+        .await,
+    );
 
     // The page's text and a comment on it, in one highlight.
     accepted(
@@ -304,6 +380,10 @@ async fn every_passage_is_in_the_highlights_file() {
         ("nothing at the id", vec![text(&"ab".repeat(32))]),
         // Mutation: drop the kind test on a text passage's pin → RED.
         ("a comment pinned as a save", vec![text(&note_a)]),
+        (
+            "a reply whose root is another page",
+            vec![comment(&parent_only)],
+        ),
         (
             "another page's comment",
             vec![text(&a.save), comment(&note_b)],
@@ -371,7 +451,148 @@ async fn a_highlights_passages_only_grow() {
         .await,
         BAD,
     );
-    accepted(&set(grown, vec![text(&a.save), text(&a.root), text(&a.save)]).await);
+    let grew = vec![text(&a.save), text(&a.root), text(&a.save)];
+    let last = event_id(set(grown, grew.clone()).await);
+    let (pk, d) = (
+        owner.public_key().to_hex(),
+        highlight.rsplit(':').next().unwrap_or_default().to_string(),
+    );
+    let more = format!(
+        "[{}]",
+        [grew.clone(), vec![text(&a.root)]].concat().join(",")
+    );
+
+    // A change naming the field with no value would empty the list.
+    coded(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &highlight],
+                &["field", "sources"],
+                &["h", &h],
+                &["ts", &ms()],
+                &["prev", &last],
+            ],
+        )
+        .await,
+        BAD,
+    );
+    // Without its `prev`, a change could not tell it lost a race (§6.2).
+    assert!(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &highlight],
+                &["field", "sources"],
+                &["value", &more],
+                &["h", &h],
+                &["ts", &ms()]
+            ]
+        )
+        .await
+        .is_err(),
+        "a sources change with no prev"
+    );
+    // A change filed in another team names no file it can see, and is told
+    // nothing about its passages. Mutation: drop the team test in the
+    // relay's change check → bad-source → RED.
+    let elsewhere = create_team(&state, &tenant, &owner, &[]).await.to_string();
+    let wrong_pin = format!(
+        "[{}]",
+        [grew.clone(), vec![text(&"ab".repeat(32))]]
+            .concat()
+            .join(",")
+    );
+    let refused = send(
+        &state,
+        &tenant,
+        &owner,
+        1851,
+        &[
+            &["a", &highlight],
+            &["field", "sources"],
+            &["value", &wrong_pin],
+            &["h", &elsewhere],
+            &["ts", &ms()],
+            &["prev", &last],
+        ],
+    )
+    .await;
+    assert!(
+        matches!(&refused, Err(IngestError::Rejected(r)) if !r.starts_with(BAD)),
+        "another team's change: {:?}",
+        refused.as_ref().err()
+    );
+
+    // Converted to an issue, its sources still only grow, in the same file.
+    // Mutation: decide the checks by the address a change names → RED.
+    accepted(&send(&state, &tenant, &owner, 30851, &[&["d", &d], &["h", &h]]).await);
+    let issue = format!("30851:{pk}:{d}");
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &highlight],
+                &["field", "form"],
+                &["value", &issue],
+                &["h", &h],
+                &["ts", &ms()],
+                &["prev", &first],
+            ],
+        )
+        .await,
+    );
+    let dropped = format!("[{}]", text(&a.root));
+    let foreign = format!(
+        "[{}]",
+        [grew.clone(), vec![text(&b.save)]].concat().join(",")
+    );
+    for value in [&dropped, &foreign] {
+        coded(
+            &send(
+                &state,
+                &tenant,
+                &owner,
+                1851,
+                &[
+                    &["a", &issue],
+                    &["field", "sources"],
+                    &["value", value],
+                    &["h", &h],
+                    &["ts", &ms()],
+                    &["prev", &last],
+                ],
+            )
+            .await,
+            BAD,
+        );
+    }
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &issue],
+                &["field", "sources"],
+                &["value", &more],
+                &["h", &h],
+                &["ts", &ms()],
+                &["prev", &last],
+            ],
+        )
+        .await,
+    );
 
     // A highlight made without sources never gains them.
     let d = Uuid::new_v4().to_string();

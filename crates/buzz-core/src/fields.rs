@@ -891,8 +891,10 @@ pub fn parse_sources(value: &str) -> Result<Vec<SourcePassage>, String> {
                         .is_some_and(|s| !s.is_empty())
                         && q.iter().all(|(k, v)| {
                             matches!(k.as_str(), "start" | "end" | "prefix" | "suffix")
+                                // Counted as a comment's quote is, in UTF-16
+                                // units, so every reader keeps what is stored.
                                 && v.as_str()
-                                    .is_some_and(|s| s.chars().count() <= MAX_QUOTE)
+                                    .is_some_and(|s| s.encode_utf16().count() <= MAX_QUOTE)
                         }) =>
                 {
                     Some(serde_json::Value::Object(q.clone()))
@@ -921,8 +923,16 @@ pub fn parse_sources(value: &str) -> Result<Vec<SourcePassage>, String> {
                         .and_then(serde_json::Value::as_array)
                         .map_or(0, Vec::len);
                     let pin = text("pin").filter(|p| is_event_id(p));
+                    // A run as §13.6.1 writes one: distinct ids, at most 64.
+                    let distinct = |b: &[String]| {
+                        b.iter().collect::<std::collections::HashSet<_>>().len() == b.len()
+                    };
                     match (blocks, pin) {
-                        (Some(blocks), Some(pin)) if !blocks.is_empty() && blocks.len() == n => {
+                        (Some(blocks), Some(pin))
+                            if (1..=64).contains(&blocks.len())
+                                && blocks.len() == n
+                                && distinct(&blocks) =>
+                        {
                             SourceAt::Text {
                                 blocks,
                                 pin: pin.to_string(),
@@ -962,7 +972,23 @@ pub fn highlight_sources(tags: &[Vec<String>]) -> Result<Option<HighlightSources
         .filter(|t| t.first().is_some_and(|n| n == "o"))
         .map(|t| t.get(1).map(String::as_str).unwrap_or_default())
         .collect();
-    let value = value_of(tags, SOURCES_FIELD);
+    // A first record sets its sources once, with `set` (§6.1): a `field`
+    // naming them, or two values, would let a reader fold one the relay never
+    // checked.
+    let named = |t: &Vec<String>| t.get(1).is_some_and(|f| f == SOURCES_FIELD);
+    let sets: Vec<&str> = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "set") && named(t))
+        .map(|t| t.get(2).map(String::as_str).unwrap_or_default())
+        .collect();
+    if sets.len() > 1
+        || tags
+            .iter()
+            .any(|t| t.first().is_some_and(|n| n == "field") && named(t))
+    {
+        return Err(Code::BadSource.refuse("a highlight sets its sources once, with set"));
+    }
+    let value = sets.first().copied();
     let (file, value) = match (ids.as_slice(), value) {
         ([], None) => return Ok(None),
         ([file], Some(value)) if is_file_id(file) => (*file, value),
@@ -982,15 +1008,25 @@ pub fn highlight_sources(tags: &[Vec<String>]) -> Result<Option<HighlightSources
 /// at least one passage added at its end (record
 /// a-highlight-holds-its-sources-as-a-list-that-only-grows). `current` is
 /// `None` for a highlight made without sources, which never gains them.
-pub fn sources_change_refusal(current: Option<&str>, next: &str) -> Option<String> {
+pub fn sources_change_refusal(current: Option<&str>, next: Option<&str>) -> Option<String> {
     let Some(current) = current else {
         return Some(Code::BadSource.refuse("a highlight's sources are set when it is made"));
+    };
+    // A change naming the field with no value would empty the list.
+    let Some(next) = next else {
+        return Some(
+            Code::BadSource.refuse("a change of a highlight's sources writes the whole list"),
+        );
     };
     let next = match parse_sources(next) {
         Ok(next) => next,
         Err(reason) => return Some(reason),
     };
-    let current = parse_sources(current).unwrap_or_default();
+    // A stored value this relay cannot read is never taken as empty, which
+    // would let any list replace it.
+    let Ok(current) = parse_sources(current) else {
+        return Some(Code::BadSource.refuse("a highlight's stored sources cannot be read"));
+    };
     (next.len() <= current.len() || next[..current.len()] != current[..]).then(|| {
         Code::BadSource.refuse(
             "a highlight's sources only grow: keep every passage as it is and add at the end",
@@ -1054,6 +1090,14 @@ mod highlight_source_tests {
         );
         assert_eq!(highlight_sources(&highlight(&[])), Ok(None));
         // The longest block id SPEC §13.6.1 allows is kept.
+        // A run of 64 blocks is the longest a reader keeps.
+        let ids: Vec<String> = (0..64).map(|i| format!(r#""b{i}""#)).collect();
+        let widest = format!(r#"[{{"part":[{}],"pin":"{SAVE}"}}]"#, ids.join(","));
+        assert!(highlight_sources(&highlight(&[
+            &["o", PAGE],
+            &["set", SOURCES_FIELD, &widest]
+        ]))
+        .is_ok());
         let longest = format!(r#"[{{"part":["{}"],"pin":"{SAVE}"}}]"#, "b".repeat(64));
         assert!(highlight_sources(&highlight(&[
             &["o", PAGE],
@@ -1078,7 +1122,51 @@ mod highlight_source_tests {
             "[{}]",
             vec![text(r#"["b1"]"#, SAVE); MAX_SOURCES + 1].join(",")
         );
+        let src = |value: &str| highlight(&[&["o", PAGE], &["set", SOURCES_FIELD, value]]);
+        let run_of = |n: usize| {
+            let ids: Vec<String> = (0..n).map(|i| format!(r#""b{i}""#)).collect();
+            format!("[{}]", ids.join(","))
+        };
+        // 501 characters outside the BMP: 1,002 UTF-16 units, as a reader counts.
+        let astral = "😀".repeat(MAX_QUOTE / 2 + 1);
         let cases: Vec<(&str, Vec<Vec<String>>)> = vec![
+            (
+                "one good id beside a bad one",
+                src(&one(&text(r#"["b1","b 2"]"#, SAVE))),
+            ),
+            (
+                "the same block twice",
+                src(&one(&text(r#"["b1","b1"]"#, SAVE))),
+            ),
+            ("a run of 65 blocks", src(&one(&text(&run_of(65), SAVE)))),
+            (
+                "a comment that is no event id",
+                src(&one(r#"{"comment":"x"}"#)),
+            ),
+            (
+                "a quote with a key no comment has",
+                src(&one(&format!(
+                    r#"{{"comment":"{NOTE}","quote":{{"start":"a","where":"b"}}}}"#
+                ))),
+            ),
+            (
+                "a quote long in UTF-16",
+                src(&one(&format!(
+                    r#"{{"comment":"{NOTE}","quote":{{"start":"{astral}"}}}}"#
+                ))),
+            ),
+            (
+                "sources as field and value",
+                highlight(&[&["o", PAGE], &["field", SOURCES_FIELD], &["value", &ok]]),
+            ),
+            (
+                "sources set twice",
+                highlight(&[
+                    &["o", PAGE],
+                    &["set", SOURCES_FIELD, &ok],
+                    &["set", SOURCES_FIELD, &ok],
+                ]),
+            ),
             ("o without sources", highlight(&[&["o", PAGE]])),
             (
                 "sources without o",
@@ -1221,11 +1309,23 @@ mod highlight_source_tests {
         let both = two()
             .replace(r#"["b1","b2"]"#, r#"["b1"]"#)
             .replace(r#","quote":{"start":"kind of lost"}"#, "");
-        assert_eq!(sources_change_refusal(Some(&first), &both), None);
+        assert_eq!(sources_change_refusal(Some(&first), Some(&both)), None);
+        // The same passage written with its keys in another order and spaced
+        // out is the same passage. Mutation: compare the raw strings → RED.
+        let respelled = format!(r#"[ {{ "pin": "{SAVE}", "part": ["b1"] }} ]"#);
+        assert_eq!(sources_change_refusal(Some(&respelled), Some(&both)), None);
         let refused = |current: Option<&str>, next: &str| {
-            sources_change_refusal(current, next)
+            sources_change_refusal(current, Some(next))
                 .is_some_and(|r| r.starts_with("invalid: bad-source: "))
         };
+        assert!(
+            sources_change_refusal(Some(&first), None).is_some(),
+            "a change naming sources with no value"
+        );
+        assert!(
+            refused(Some("not a list"), &both),
+            "a stored value that cannot be read"
+        );
         let swapped = format!(r#"[{{"comment":"{NOTE}"}},{{"part":["b1"],"pin":"{SAVE}"}}]"#);
         let changed = format!(r#"[{{"part":["b2"],"pin":"{SAVE}"}},{{"comment":"{NOTE}"}}]"#);
         assert!(refused(Some(&first), &first), "nothing added");

@@ -417,16 +417,20 @@ async fn form_change_refusal(
 /// Why a change of a highlight's sources is refused, beyond its `prev`: the
 /// list only grows, so its value must be the current one with passages added
 /// at the end. The current value is read here, with the file locked, so two
-/// people adding a passage at once cannot drop each other's.
+/// people adding a passage at once cannot drop each other's. It is decided
+/// by the file's first form as well as the form the change names: a
+/// highlight converted to another type keeps its sources under its first
+/// form, and a change naming the new form must not rewrite them unchecked.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read.md
 async fn sources_change_refusal(
     tx: &mut AdmittedTx,
     event: &Event,
     change: &Change,
+    kept_under: &FileAddress,
     root: &fields::Root,
     heads: &HashMap<String, fields::Head>,
 ) -> Result<Option<String>> {
-    if change.file.kind != KIND_NAMED_FILE
+    if (change.file.kind != KIND_NAMED_FILE && kept_under.kind != KIND_NAMED_FILE)
         || !change
             .fields
             .iter()
@@ -435,9 +439,7 @@ async fn sources_change_refusal(
         return Ok(None);
     }
     let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
-    let Some(next) = fields::value_of(&tags, fields::SOURCES_FIELD) else {
-        return Ok(None);
-    };
+    let next = fields::value_of(&tags, fields::SOURCES_FIELD);
     let head = fields::head_of(heads, root, fields::SOURCES_FIELD);
     let stored: Option<serde_json::Value> = match hex::decode(&head.id) {
         Ok(id) => {
@@ -547,7 +549,9 @@ pub(crate) async fn insert_change_checked(
             Some(conflict) => Some(conflict),
             None => match form_change_refusal(&mut tx, event, change, &heads).await? {
                 Some(reason) => Some(reason),
-                None => sources_change_refusal(&mut tx, event, change, root, &heads).await?,
+                None => {
+                    sources_change_refusal(&mut tx, event, change, kept_under, root, &heads).await?
+                }
             },
         };
         if let Some(reason) = refused {

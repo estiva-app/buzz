@@ -1923,29 +1923,13 @@ pub(crate) async fn highlight_source_refusal(
     let Some(address) = address_holding(tenant, state, &sources.file).await? else {
         return Ok(unreadable());
     };
-    let Some((root_id, home)) = stored_root_of(tenant, state, &address).await? else {
+    let Some((_, home)) = stored_root_of(tenant, state, &address).await? else {
         return Ok(unreadable());
     };
-    if home != channel_id {
-        // A deleted team answers as a missing file does, so the refusal never
-        // says a file exists or names its team.
-        let inside = match room_of(tenant, state, home).await {
-            Ok(room) => room == Room::Inside,
-            Err(e)
-                if matches!(
-                    e.downcast_ref::<buzz_db::DbError>(),
-                    Some(buzz_db::DbError::ChannelNotFound(_))
-                ) =>
-            {
-                true
-            }
-            Err(e) => return Err(e),
-        };
-        if inside {
-            return Ok(unreadable());
-        }
+    if !read_from(tenant, state, home, channel_id).await? {
+        return Ok(unreadable());
     }
-    passages_refusal(tenant, state, &address, &root_id, &sources.passages).await
+    passages_refusal(tenant, state, &sources.file, channel_id, &sources.passages).await
 }
 
 /// Why a change of a highlight's sources is refused before it is stored, or
@@ -1953,57 +1937,65 @@ pub(crate) async fn highlight_source_refusal(
 /// was made from. That the list only grows is checked with the file locked,
 /// where the stored value is read (buzz-db `sources_change_refusal`); its
 /// readers were checked when it was made, and its team and file never change.
+/// The highlight is found by its file's first form, so a change naming a form
+/// it was converted to is checked the same way, and only a change filed in
+/// its team is checked: one from elsewhere is refused as naming no file, and
+/// learns nothing about it.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read.md
 pub(crate) async fn highlight_sources_change_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     tags: &[Vec<String>],
 ) -> anyhow::Result<Option<String>> {
-    use buzz_core::fields::{parse_sources, value_of, SOURCES_FIELD};
+    use buzz_core::fields::{parse_file_address, parse_sources, value_of, Root, SOURCES_FIELD};
+    // A change naming the field with no value is refused under the lock.
     let Some(value) = value_of(tags, SOURCES_FIELD) else {
         return Ok(None);
     };
-    let Some(highlight) = tags
+    let first = |name: &str| {
+        tags.iter()
+            .find(|t| t.first().is_some_and(|n| n == name))
+            .and_then(|t| t.get(1))
+    };
+    let Some(file) = first("a").and_then(|a| parse_file_address(a)) else {
+        return Ok(None);
+    };
+    let forms = state
+        .db
+        .file_form_addresses(tenant.community(), &file.d)
+        .await?;
+    let first_form = forms
+        .first()
+        .cloned()
+        .unwrap_or_else(|| file.to_tag_value());
+    let Some(root) = stored_root_event(tenant, state, &first_form).await? else {
+        return Ok(None);
+    };
+    let root_tags: Vec<Vec<String>> = root
+        .event
+        .tags
         .iter()
-        .find(|t| t.first().is_some_and(|n| n == "a"))
-        .and_then(|t| t.get(1))
-        .filter(|a| a.starts_with("30852:"))
-    else {
+        .map(|t| t.as_slice().to_vec())
+        .collect();
+    let team = Root::folder_of(&root_tags);
+    if team.is_none() || team.as_deref() != first("h").map(String::as_str) {
+        return Ok(None);
+    }
+    let ids: Vec<&String> = root_tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "o"))
+        .filter_map(|t| t.get(1))
+        .collect();
+    // A highlight made without sources is refused under the lock, in words
+    // that name no file.
+    let ([source], Some(team)) = (ids.as_slice(), root.channel_id) else {
         return Ok(None);
     };
     let passages = match parse_sources(value) {
         Ok(passages) => passages,
         Err(reason) => return Ok(Some(reason)),
     };
-    let file = stored_root_event(tenant, state, highlight)
-        .await?
-        .and_then(|root| {
-            let ids: Vec<String> = root
-                .event
-                .tags
-                .iter()
-                .filter(|t| t.as_slice().first().is_some_and(|n| n == "o"))
-                .filter_map(|t| t.as_slice().get(1).cloned())
-                .collect();
-            (ids.len() == 1).then(|| ids[0].clone())
-        });
-    // A highlight made without sources is refused under the lock, in words
-    // that name no file.
-    let Some(file) = file else {
-        return Ok(None);
-    };
-    let found = match address_holding(tenant, state, &file).await? {
-        Some(address) => stored_root_of(tenant, state, &address)
-            .await?
-            .map(|(root_id, _)| (address, root_id)),
-        None => None,
-    };
-    let Some((address, root_id)) = found else {
-        return Ok(Some(Code::BadSource.refuse(
-            "a highlight's passages stay in the file it was made from",
-        )));
-    };
-    passages_refusal(tenant, state, &address, &root_id, &passages).await
+    passages_refusal(tenant, state, source, team, &passages).await
 }
 
 /// The address this relay holds a file id at, if it holds it at exactly one.
@@ -2021,21 +2013,66 @@ async fn address_holding(
     Ok(holders.address_of(file).map(str::to_string))
 }
 
-/// Why a passage is not in the file at `address` (`bad-source`), or `None`. A
-/// passage of text pins a save of it: its first record, or a change of its
-/// text (§6.10), since a title change holds no passage. A passage of a comment
-/// names a comment on it: a `kind:1111` whose root is the file.
+/// Whether everyone who reads `team` reads what is stored in `home`: it is
+/// `team` itself, or a room the whole company reads (an open team, a private
+/// team's front). A deleted team answers as a private one does, so a refusal
+/// never says it existed.
+async fn read_from(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    home: Uuid,
+    team: Uuid,
+) -> anyhow::Result<bool> {
+    if home == team {
+        return Ok(true);
+    }
+    match room_of(tenant, state, home).await {
+        Ok(room) => Ok(room != Room::Inside),
+        Err(e)
+            if matches!(
+                e.downcast_ref::<buzz_db::DbError>(),
+                Some(buzz_db::DbError::ChannelNotFound(_))
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Why a passage is not in the file `file` (`bad-source`), or one a reader of
+/// `team` cannot read (`source-readers`), or `None`. A passage of text pins a
+/// save of it: a first record of one of its forms, or a change of its text
+/// (§6.10) whose `a` names one, since a title change holds no passage. A
+/// passage of a comment names a comment on it: a `kind:1111` whose root `A`
+/// names one of its forms, filed where `team` reads. A deleted comment or
+/// save is still the passage it was, so a highlight that holds one can grow.
 async fn passages_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
-    address: &str,
-    root_id: &str,
+    file: &str,
+    team: Uuid,
     passages: &[buzz_core::fields::SourcePassage],
 ) -> anyhow::Result<Option<String>> {
     use buzz_core::fields::SourceAt;
+    let addresses = state
+        .db
+        .file_form_addresses(tenant.community(), file)
+        .await?;
+    let mut roots = Vec::new();
+    for address in &addresses {
+        if let Some((root_id, _)) = stored_root_of(tenant, state, address).await? {
+            roots.push(root_id);
+        }
+    }
+    if roots.is_empty() {
+        return Ok(Some(Code::BadSource.refuse(
+            "a highlight's passages stay in the file it was made from",
+        )));
+    }
     for passage in passages {
         let (id, comment) = match &passage.at {
-            SourceAt::Text { pin, .. } if pin == root_id => continue,
+            SourceAt::Text { pin, .. } if roots.contains(pin) => continue,
             SourceAt::Text { pin, .. } => (pin, false),
             SourceAt::Comment { id } => (id, true),
         };
@@ -2043,25 +2080,35 @@ async fn passages_refusal(
             Ok(bytes) => {
                 state
                     .db
-                    .get_event_by_id_for_event_write(tenant.community(), &bytes)
+                    .get_event_by_id_including_deleted_for_event_write(tenant.community(), &bytes)
                     .await?
             }
             Err(_) => None,
         };
-        let holds = stored.is_some_and(|stored| {
-            let tag = |name: &str, value: &str| {
-                stored.event.tags.iter().any(|t| {
-                    let v = t.as_slice();
-                    v.first().is_some_and(|n| n == name) && v.get(1).is_some_and(|x| x == value)
-                })
-            };
+        let names_file = |stored: &StoredEvent, name: &str| {
+            stored
+                .event
+                .tags
+                .iter()
+                .find(|t| t.as_slice().first().is_some_and(|n| n == name))
+                .and_then(|t| t.as_slice().get(1))
+                .is_some_and(|a| addresses.contains(a))
+        };
+        let names_field = |stored: &StoredEvent| {
+            stored.event.tags.iter().any(|t| {
+                let v = t.as_slice();
+                matches!(v.first().map(String::as_str), Some("field" | "set"))
+                    && v.get(1).is_some_and(|f| f == "description")
+            })
+        };
+        let holds = stored.as_ref().is_some_and(|stored| {
             let kind = u32::from(stored.event.kind.as_u16());
             if comment {
-                kind == buzz_core::kind::KIND_COMMENT && (tag("A", address) || tag("a", address))
+                kind == buzz_core::kind::KIND_COMMENT && names_file(stored, "A")
             } else {
                 kind == buzz_core::kind::KIND_LL_CHANGE
-                    && tag("a", address)
-                    && (tag("field", "description") || tag("set", "description"))
+                    && names_file(stored, "a")
+                    && names_field(stored)
             }
         });
         if !holds {
@@ -2070,6 +2117,14 @@ async fn passages_refusal(
             } else {
                 "a highlight pins a save of its source: its first record or a change of its text"
             })));
+        }
+        // A comment is filed in a team of its own, which may not be the file's.
+        if let Some(home) = stored.and_then(|s| s.channel_id) {
+            if comment && !read_from(tenant, state, home, team).await? {
+                return Ok(Some(Code::SourceReaders.refuse(
+                    "everyone who reads a highlight must read the comments it marks",
+                )));
+            }
         }
     }
     Ok(None)

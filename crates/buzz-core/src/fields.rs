@@ -118,6 +118,25 @@ pub fn membership_change_refusal(signer: &str, tags: &[Vec<String>]) -> Option<S
     None
 }
 
+/// The people a `kind:1851` adds: the `P` of every `member:<P>` field, when
+/// the change's value is `true`; none for a leave, a follow or another field.
+/// The relay refuses the change when one of them is a person's own agent
+/// (SPEC §11.8, §2.1 `agent-not-member`).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/naming-a-persons-agent-places-its-person.md
+pub fn members_added(tags: &[Vec<String>]) -> Vec<&str> {
+    let named = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+            .filter_map(|t| t.get(1))
+    };
+    if named("value").next().map(String::as_str) != Some("true") {
+        return Vec::new();
+    }
+    named("field")
+        .filter_map(|name| name.strip_prefix(MEMBER_PREFIX))
+        .collect()
+}
+
 /// The file a change's `a` names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileAddress {
@@ -2019,6 +2038,35 @@ mod tests {
         ] {
             assert_eq!(membership_change_refusal(&me, &t), want, "{t:?}");
         }
+    }
+
+    /// The people a change adds, which the relay checks for a person's own
+    /// agent (SPEC §11.8): every `member:` field of a `true`, nobody on a
+    /// leave, a follow or another field.
+    #[test]
+    fn members_added_reads_every_member_field_of_a_true() {
+        let tags = |fields: &[&str], value: &str| -> Vec<Vec<String>> {
+            let mut t: Vec<Vec<String>> = fields
+                .iter()
+                .map(|f| vec!["field".to_string(), (*f).to_string()])
+                .collect();
+            t.push(vec!["value".into(), value.into()]);
+            t
+        };
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let add_a = format!("member:{a}");
+        let add_b = format!("member:{b}");
+        let follow_a = format!("follow:{a}");
+        assert_eq!(members_added(&tags(&[&add_a], "true")), vec![a.as_str()]);
+        assert!(members_added(&tags(&[&add_a], "false")).is_empty());
+        assert!(members_added(&tags(&[&follow_a], "true")).is_empty());
+        assert!(members_added(&tags(&["title"], "true")).is_empty());
+        // A second `field` is read too, so an agent cannot hide behind another field.
+        assert_eq!(
+            members_added(&tags(&["title", &add_b], "true")),
+            vec![b.as_str()]
+        );
     }
 
     #[test]

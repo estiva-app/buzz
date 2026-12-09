@@ -404,10 +404,21 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     );
 
     // An address with the topic's id but another kind, or another author,
-    // is another entry: it absorbs no add by id, and once the topic is
-    // deleted (a live one leaves only by moving), a remove by id takes the
-    // topic off and leaves it.
+    // names no file the relay can hold (one id, one file), so it is not
+    // listed at all (PRI-10); once the topic is deleted (a live one leaves
+    // only by moving), a remove by id takes the topic off.
     let planted = format!("30851:{}:{d}", owner.public_key().to_hex());
+    coded(
+        &send(
+            &state,
+            &tenant,
+            &outsider,
+            1852,
+            &[&["h", &h], &["op", "add"], &["a", &planted]],
+        )
+        .await,
+        "restricted: not-member: you may list only a file you can open",
+    );
     // A topic address under another author that the relay holds nothing at
     // is not listed at all (TEA-9).
     let stranger = format!("30840:{}:{d}", outsider.public_key().to_hex());
@@ -423,11 +434,6 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
         "restricted: not-member: you may list only a file you can open",
     );
     for (keys, kind, tags) in [
-        (
-            &outsider,
-            1852,
-            vec![vec!["op", "add"], vec!["a", &planted]],
-        ),
         (&outsider, 1852, vec![vec!["op", "add"], vec!["o", &d]]),
         (&outsider, 1852, vec![vec!["op", "remove"], vec!["o", &d]]),
     ] {
@@ -442,10 +448,7 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     }
     assert_eq!(
         entries(listing().await),
-        vec![
-            vec!["a".to_string(), other.clone()],
-            vec!["a".to_string(), planted.clone()],
-        ]
+        vec![vec!["a".to_string(), other.clone()]]
     );
 }
 
@@ -522,7 +525,7 @@ async fn a_topic_is_listed_by_one_team() {
     let (h1, h2) = (first.to_string(), second.to_string());
     let d = Uuid::new_v4().to_string();
     let topic = format!("30840:{}:{d}", owner.public_key().to_hex());
-    let issue = format!("30851:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let issue = new_file(&state, &tenant, &owner, 30851, &h1).await;
     accepted(
         &send(
             &state,
@@ -735,6 +738,22 @@ async fn new_topic_with_root(
     (d, address, made.expect("made").event_id)
 }
 
+/// A new file of `kind` (a project, an issue, a page) made in `h`, and its
+/// address: a list names only a file the relay holds (PRI-10), so a test lists
+/// one it has made.
+pub(crate) async fn new_file(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    kind: u16,
+    h: &str,
+) -> String {
+    let d = Uuid::new_v4().to_string();
+    let tags: [&[&str]; 3] = [&["d", &d], &["h", h], &["title", "file"]];
+    accepted(&send(state, tenant, keys, kind, &tags).await);
+    format!("{kind}:{}:{d}", keys.public_key().to_hex())
+}
+
 /// The topic whose first record is `id` (hex), removed for good the old way,
 /// by a `kind:5` from before every file was kept in order: the relay soft
 /// deleted its first record. A `kind:5` naming a topic is refused since
@@ -781,7 +800,7 @@ async fn a_topic_leaves_a_team_only_by_moving() {
     let other = create_team(&state, &tenant, &owner, &[]).await;
     let h = team.to_string();
     let (d, topic, root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
-    let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let project = new_file(&state, &tenant, &owner, 30850, &h).await;
     for entry in [["a", topic.as_str()], ["a", project.as_str()]] {
         accepted(&command(&state, &tenant, &owner, &h, "add", &[&entry]).await);
     }
@@ -1064,7 +1083,7 @@ async fn an_archived_team_keeps_its_topics() {
 
     // A project still goes into it (pending Miky), and moves out of it and
     // back in (§6.5: an archived team keeps only its topics).
-    let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let project = new_file(&state, &tenant, &owner, 30850, &h).await;
     accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &project]]).await);
     let out: [&[&str]; 2] = [&["from", &h], &["a", &project]];
     accepted(&command(&state, &tenant, &owner, &h_other, "move", &out).await);

@@ -240,6 +240,79 @@ async fn a_persons_agent_is_never_added_to_a_file() {
     accepted(&change(&agent, agent_hex, "false").await);
 }
 
+/// An agent that never signed in with its owner header is a person's agent once
+/// its bot profile carries their owner line, as every app reads it: its Add to
+/// a file is refused. A line copied from another agent's profile proves nothing.
+/// Mutation: drop the kind:0 owner record (or skip its signature check) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_bot_profiles_owner_line_makes_it_its_persons_agent() {
+    let (state, tenant, owner, _outsider, team) = team("agent-profile-owner").await;
+    let h = team.to_string();
+    let (_, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let (person, agent, copier) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let line = |agent: &Keys| -> Vec<String> {
+        let json = buzz_sdk::nip_oa::compute_auth_tag(&person, &agent.public_key(), "")
+            .expect("sign NIP-OA line");
+        serde_json::from_str(&json).expect("tag JSON")
+    };
+    let profile = |keys: &Keys, auth: Vec<String>| {
+        EventBuilder::new(Kind::Metadata, r#"{"name":"Claude","bot":true}"#)
+            .tags([Tag::parse(auth.iter().map(String::as_str)).expect("auth tag")])
+            .sign_with_keys(keys)
+            .expect("sign profile")
+    };
+    let profile_auth = |keys: &Keys| crate::handlers::ingest::IngestAuth::Http {
+        pubkey: keys.public_key(),
+        scopes: vec![buzz_auth::scope::Scope::UsersWrite],
+        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+    };
+    accepted(
+        &ingest_event(
+            &state,
+            &tenant,
+            profile(&agent, line(&agent)),
+            profile_auth(&agent),
+        )
+        .await,
+    );
+    // The agent's own line, on another key's profile.
+    accepted(
+        &ingest_event(
+            &state,
+            &tenant,
+            profile(&copier, line(&agent)),
+            profile_auth(&copier),
+        )
+        .await,
+    );
+    let add = |who: String| {
+        let (state, tenant, topic, h, owner) = (
+            state.clone(),
+            tenant.clone(),
+            topic.clone(),
+            h.clone(),
+            owner.clone(),
+        );
+        async move {
+            let field = format!("member:{who}");
+            let tags: [&[&str]; 5] = [
+                &["a", &topic],
+                &["field", &field],
+                &["value", "true"],
+                &["h", &h],
+                &["p", &who],
+            ];
+            send(&state, &tenant, &owner, 1851, &tags).await
+        }
+    };
+    coded(
+        &add(agent.public_key().to_hex()).await,
+        "invalid: agent-not-member:",
+    );
+    accepted(&add(copier.public_key().to_hex()).await);
+}
+
 /// Somebody not in a team cannot add anyone to it; once they join, they can.
 /// Mutation: let a non-member add where joining gives `member` (Buzz) → RED.
 #[tokio::test]

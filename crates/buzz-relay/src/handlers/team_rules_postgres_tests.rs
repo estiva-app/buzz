@@ -1508,8 +1508,9 @@ async fn what_the_relay_does_not_hold_or_you_could_not_read_is_never_listed() {
 async fn a_listed_file_you_cannot_read_is_never_taken_off() {
     let (state, tenant, owner, stranger, team) = team("take-off-hidden").await;
     let h = team.to_string();
-    // A group with no list, listed while open, then made private (the way
-    // `list_a_hidden_topic` takes): a project inside it is on the team's list.
+    // A group with no list, listed while open, then made private behind the
+    // relay's back (as `list_a_hidden_topic` does): a project inside it is
+    // on the team's list.
     let group = create_channel(&state, &tenant, &stranger, &[])
         .await
         .to_string();
@@ -1521,8 +1522,7 @@ async fn a_listed_file_you_cannot_read_is_never_taken_off() {
     accepted(&send(&state, &tenant, &owner, 9000, &add).await);
     let address = format!("30850:{stranger_hex}:{d}");
     accepted(&command(&state, &tenant, &stranger, &h, "add", &[&["a", &address]]).await);
-    let private: [&[&str]; 2] = [&["h", &group], &["visibility", "private"]];
-    accepted(&send(&state, &tenant, &stranger, 9002, &private).await);
+    made_private_behind_the_relays_back(&state, &tenant, &group).await;
 
     let listed = entries(&state, &tenant, team).await;
     let want = "restricted: not-member: you may list only a file you can open";
@@ -1535,6 +1535,93 @@ async fn a_listed_file_you_cannot_read_is_never_taken_off() {
         want,
     );
     assert_eq!(listed, entries(&state, &tenant, team).await);
+}
+
+/// A group whose file a team lists stays open (PRI-11): a `kind:9002` making
+/// private a group that is not a team is refused `visibility-kept` while a
+/// team lists one of its files, by address or by id, or a project names it by
+/// `buzz-channel`, also when a later tag sets it open again. A group nobody
+/// lists turns private, and so does a listed one once its file comes off.
+/// A list change validated before its group turned private is not applied.
+/// Mutations: drop the new check in `refuse_private_team_change` → the
+/// listed group turns private → RED; drop the `o` arm of
+/// `group_is_listed_or_placed` → the group listed by id turns private → RED;
+/// drop its `buzz-channel` arm → the placed group turns private → RED; drop
+/// the room check in `apply_folder_command` → the stale add lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_whose_file_a_team_lists_stays_open() {
+    let (state, tenant, owner, _, team) = team("listed-stays-open").await;
+    let h = team.to_string();
+    let group = || async {
+        create_channel(&state, &tenant, &owner, &[])
+            .await
+            .to_string()
+    };
+    let private = |g: &str| {
+        let g = g.to_string();
+        let (state, tenant, owner) = (&state, &tenant, &owner);
+        async move {
+            let tags: [&[&str]; 2] = [&["h", &g], &["visibility", "private"]];
+            send(state, tenant, owner, 9002, &tags).await
+        }
+    };
+    let kept = "invalid: visibility-kept: a group whose file a team lists stays open";
+
+    // Listed by address: a topic its author lists first.
+    let by_address = group().await;
+    let (_, topic) = new_topic(&state, &tenant, &owner, &by_address).await;
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &topic]]).await);
+    coded(&private(&by_address).await, kept);
+    let and_back: [&[&str]; 3] = [
+        &["h", &by_address],
+        &["visibility", "private"],
+        &["visibility", "open"],
+    ];
+    coded(&send(&state, &tenant, &owner, 9002, &and_back).await, kept);
+
+    // Listed by id: a project, which comes off freely.
+    let by_id = group().await;
+    let project = new_file(&state, &tenant, &owner, 30850, &by_id).await;
+    let id = project.rsplit(':').next().expect("d").to_string();
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["o", &id]]).await);
+    coded(&private(&by_id).await, kept);
+    accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["o", &id]]).await);
+    accepted(&private(&by_id).await);
+
+    // Named as a project's team by `buzz-channel`, stored nowhere in it.
+    let placed = group().await;
+    let d = Uuid::new_v4().to_string();
+    let project: [&[&str]; 3] = [&["d", &d], &["name", "placed"], &["buzz-channel", &placed]];
+    let auth = crate::handlers::ingest::IngestAuth::Http {
+        pubkey: owner.public_key(),
+        scopes: vec![buzz_auth::Scope::ReposWrite],
+        auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+    };
+    accepted(&ingest_event(&state, &tenant, signed(&owner, 30621, &project), auth).await);
+    coded(&private(&placed).await, kept);
+
+    // Control: a group nobody lists.
+    accepted(&private(&group().await).await);
+
+    // An add validated while its group was open, applied after it turned
+    // private, is not applied.
+    let stale = group().await;
+    let file = new_file(&state, &tenant, &owner, 30850, &stale).await;
+    let add = signed(&owner, 1852, &[&["h", &h], &["op", "add"], &["a", &file]]);
+    accepted(&private(&stale).await);
+    let applied =
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &add, &state).await;
+    assert!(
+        applied
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("not applied")),
+        "{applied:?}"
+    );
+    assert!(!entries(&state, &tenant, team)
+        .await
+        .iter()
+        .any(|t| t[1] == file));
 }
 
 /// A move puts on the target only what the mover could read (PRI-10, found at
@@ -1762,10 +1849,12 @@ async fn each_company_team_refusal_carries_its_code() {
 
 /// The id of a topic `stranger` lists on `owner`'s `team` that `owner` cannot
 /// open. Nothing moves out of a private team and nothing inside one is listed
-/// outside it (PRI-2), so this takes the way a group with no list still has:
-/// the stranger, added to the team for it, makes the topic in such a group of
-/// theirs, lists it here (with no Company team its author lists it first),
-/// then makes the group private.
+/// outside it (PRI-2), and a group whose file a team lists stays open
+/// (PRI-11), so no event reaches this state any more; it stands for what such
+/// a group was left as before PRI-11. The stranger, added to the team for it,
+/// makes the topic in a group of theirs with no list, lists it here (with no
+/// Company team its author lists it first), and the group is then made
+/// private behind the relay's back.
 async fn list_a_hidden_topic(
     state: &Arc<AppState>,
     tenant: &TenantContext,
@@ -1783,9 +1872,26 @@ async fn list_a_hidden_topic(
     accepted(&send(state, tenant, owner, 9000, &add).await);
     let listed: [&[&str]; 1] = [&["o", &hidden_d]];
     accepted(&command(state, tenant, stranger, &h, "add", &listed).await);
-    let private: [&[&str]; 2] = [&["h", &group], &["visibility", "private"]];
-    accepted(&send(state, tenant, stranger, 9002, &private).await);
+    made_private_behind_the_relays_back(state, tenant, &group).await;
     hidden_d
+}
+
+/// Make `group` private in the store, as a `kind:9002` did before PRI-11
+/// refused it for a group a team lists from, and forget what the relay
+/// cached of who may read it.
+async fn made_private_behind_the_relays_back(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    group: &str,
+) {
+    let group = Uuid::parse_str(group).expect("group id");
+    sqlx::query("UPDATE channels SET visibility = 'private' WHERE id = $1")
+        .bind(group)
+        .execute(state.db.pool())
+        .await
+        .expect("make the group private");
+    state.invalidate_all_accessible_channels(tenant);
+    state.invalidate_channel_visibility(tenant, group);
 }
 
 /// The owner's team and the id of a topic it lists that the owner cannot

@@ -808,6 +808,193 @@ pub fn named_file_refusal(tags: &[Vec<String>], content: &str) -> Option<String>
     None
 }
 
+/// The type of a highlight (TYPES `osnova.highlight`).
+pub const HIGHLIGHT_TYPE: &str = "osnova.highlight";
+
+/// Where a highlight was marked from: the id of the file and the save of it
+/// the person was reading (SPEC §6.1, TYPES `osnova.highlight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSource {
+    /// The source file's id, its `d`.
+    pub file: String,
+    /// The id of the save pinned: one of the file's `description` changes, or
+    /// its first record.
+    pub pin: String,
+}
+
+/// The source a highlight's first record carries, `None` for a highlight with
+/// none (or a first record of any other type), or why its source is refused
+/// (`bad-source`). A source is one `["part", <id>, <block>…]` naming a file by
+/// id, `["o", <id>]` beside it so the file finds the highlights pointing into
+/// it, at most one `quote`, and one `["e", <save id>, "", "marked"]`; an `o`,
+/// `quote` or marked `e` without a `part` is refused, as is a second source.
+pub fn highlight_source(tags: &[Vec<String>]) -> Result<Option<HighlightSource>, String> {
+    let named = |name: &'static str| {
+        tags.iter()
+            .filter(move |t| t.first().is_some_and(|n| n == name))
+            .collect::<Vec<_>>()
+    };
+    let is_highlight = named("k")
+        .iter()
+        .any(|t| t.get(1).is_some_and(|k| k == HIGHLIGHT_TYPE));
+    if !is_highlight {
+        return Ok(None);
+    }
+    let parts = named("part");
+    let ids: Vec<&str> = named("o")
+        .iter()
+        .map(|t| t.get(1).map(String::as_str).unwrap_or_default())
+        .collect();
+    let quotes = named("quote");
+    let pins: Vec<&Vec<String>> = named("e")
+        .into_iter()
+        .filter(|t| t.get(3).is_some_and(|m| m == "marked"))
+        .collect();
+    let bad = |sentence: &str| Err(Code::BadSource.refuse(sentence));
+    let part = match parts.as_slice() {
+        [] if ids.is_empty() && quotes.is_empty() && pins.is_empty() => return Ok(None),
+        [] => return bad("a highlight's o, quote and marked e go only beside its part"),
+        [part] => part,
+        _ => return bad("a highlight carries one source"),
+    };
+    let file = part.get(1).map(String::as_str).unwrap_or_default();
+    let blocks = part.get(2..).unwrap_or_default();
+    if !is_file_id(file) || blocks.is_empty() || blocks.iter().any(String::is_empty) {
+        return bad("a part names its file by id and lists at least one block");
+    }
+    if ids != [file] {
+        return bad("a highlight's source carries one o, the id its part names");
+    }
+    if quotes.len() > 1 {
+        return bad("a highlight's source carries at most one quote");
+    }
+    let pin = match pins.as_slice() {
+        [pin] => pin.get(1).map(String::as_str).unwrap_or_default(),
+        _ => return bad("a highlight's source pins one save, in [\"e\", <id>, \"\", \"marked\"]"),
+    };
+    let is_event_id =
+        pin.len() == 64 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_event_id {
+        return bad("a marked e names a save by its event id");
+    }
+    Ok(Some(HighlightSource {
+        file: file.to_string(),
+        pin: pin.to_string(),
+    }))
+}
+
+#[cfg(test)]
+mod highlight_source_tests {
+    use super::*;
+
+    const PAGE: &str = "a78e60b1-0000-4000-8000-000000000002";
+    const OTHER: &str = "a78e60b1-0000-4000-8000-000000000003";
+    const SAVE: &str = "63b4ae0c5ac75a748c4602727a01e468b6abfa84dfddd1535b58ec20dc682dda";
+
+    fn t(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn sourced(extra: &[&[&str]]) -> Vec<Vec<String>> {
+        let mut tags = vec![
+            t(&["d", "a78e60b1-0000-4000-8000-000000000001"]),
+            t(&["k", HIGHLIGHT_TYPE]),
+            t(&["h", "a78e60b1-0000-4000-8000-0000000000ff"]),
+        ];
+        tags.extend(extra.iter().map(|v| t(v)));
+        tags
+    }
+
+    /// The whole shape reads back as its file and pin; a highlight with no
+    /// source, or another type with these tags, carries none.
+    /// Mutation: return Ok(None) for every highlight → RED.
+    #[test]
+    fn a_highlight_carries_its_source() {
+        let tags = sourced(&[
+            &["o", PAGE],
+            &["part", PAGE, "b1", "b2"],
+            &["quote", "kind of lost"],
+            &["e", SAVE, "", "marked"],
+        ]);
+        assert_eq!(
+            highlight_source(&tags),
+            Ok(Some(HighlightSource {
+                file: PAGE.into(),
+                pin: SAVE.into()
+            }))
+        );
+        assert_eq!(highlight_source(&sourced(&[])), Ok(None));
+        let mut issue = tags.clone();
+        issue[1] = t(&["k", "osnova.issue"]);
+        assert_eq!(highlight_source(&issue), Ok(None));
+    }
+
+    /// Every malformed source is refused as `bad-source`, never stored with
+    /// a half the readers check did not see. Mutation: drop any one check → RED.
+    #[test]
+    fn a_malformed_source_is_refused() {
+        let pin: &[&str] = &["e", SAVE, "", "marked"];
+        let cases: Vec<(&str, Vec<Vec<String>>)> = vec![
+            ("o without part", sourced(&[&["o", PAGE]])),
+            ("quote without part", sourced(&[&["quote", "x"]])),
+            ("pin without part", sourced(&[pin])),
+            (
+                "two parts",
+                sourced(&[
+                    &["o", PAGE],
+                    &["part", PAGE, "b1"],
+                    &["part", PAGE, "b2"],
+                    pin,
+                ]),
+            ),
+            (
+                "an address",
+                sourced(&[
+                    &["o", PAGE],
+                    &["part", &format!("30842:{}:{PAGE}", "ab".repeat(32)), "b1"],
+                    pin,
+                ]),
+            ),
+            ("no blocks", sourced(&[&["o", PAGE], &["part", PAGE], pin])),
+            ("no o", sourced(&[&["part", PAGE, "b1"], pin])),
+            (
+                "another o",
+                sourced(&[&["o", PAGE], &["o", OTHER], &["part", PAGE, "b1"], pin]),
+            ),
+            (
+                "o elsewhere",
+                sourced(&[&["o", OTHER], &["part", PAGE, "b1"], pin]),
+            ),
+            (
+                "two quotes",
+                sourced(&[
+                    &["o", PAGE],
+                    &["part", PAGE, "b1"],
+                    &["quote", "a"],
+                    &["quote", "b"],
+                    pin,
+                ]),
+            ),
+            ("no pin", sourced(&[&["o", PAGE], &["part", PAGE, "b1"]])),
+            (
+                "bad pin",
+                sourced(&[
+                    &["o", PAGE],
+                    &["part", PAGE, "b1"],
+                    &["e", "xyz", "", "marked"],
+                ]),
+            ),
+        ];
+        for (name, tags) in cases {
+            let refused = highlight_source(&tags).expect_err(name);
+            assert!(
+                refused.starts_with("invalid: bad-source: "),
+                "{name}: {refused}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

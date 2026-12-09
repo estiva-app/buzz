@@ -1894,6 +1894,101 @@ pub(crate) async fn room_of(
     })
 }
 
+/// Why a highlight filed in `channel_id` may not carry `source`, or `None`.
+///
+/// Everyone who can read a highlight can always open its source: it is filed
+/// in its source's own team, or its source is read by the whole company (an
+/// open team, a private team's front). A private team marking another
+/// private team's file is refused even when its people read both today,
+/// since anyone in it may add someone later and this is checked only once.
+/// A source this relay does not hold gets the same refusal as one in a
+/// private team, so the refusal never says a private file exists. Then the
+/// pin must be one of the source's saves: its first record or a change of it.
+/// No team on this relay has readers outside the company yet (a shared team
+/// is not built), so "read by the whole company" is the room alone.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read.md
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-highlight-points-into-a-document-as-a-comment-does-and-keeps-the-words-it-quotes.md
+pub(crate) async fn highlight_source_refusal(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    source: &buzz_core::fields::HighlightSource,
+) -> anyhow::Result<Option<String>> {
+    let unreadable = || {
+        Some(Code::SourceReaders.refuse(
+            "everyone who reads a highlight must read its source: \
+             file it in its source's team, or mark a file the whole company reads",
+        ))
+    };
+    let holders = buzz_core::listing::Holders::new(
+        state
+            .db
+            .file_addresses_holding(tenant.community(), std::slice::from_ref(&source.file))
+            .await?,
+    );
+    let Some(address) = holders.address_of(&source.file).map(str::to_string) else {
+        return Ok(unreadable());
+    };
+    let Some((root_id, home)) = stored_root_of(tenant, state, &address).await? else {
+        return Ok(unreadable());
+    };
+    if home != channel_id && room_of(tenant, state, home).await? == Room::Inside {
+        return Ok(unreadable());
+    }
+    if source.pin == root_id {
+        return Ok(None);
+    }
+    let pin = match hex::decode(&source.pin) {
+        Ok(bytes) => {
+            state
+                .db
+                .get_event_by_id_for_event_write(tenant.community(), &bytes)
+                .await?
+        }
+        Err(_) => None,
+    };
+    let saves_it = pin.is_some_and(|stored| {
+        u32::from(stored.event.kind.as_u16()) == buzz_core::kind::KIND_LL_CHANGE
+            && stored.event.tags.iter().any(|t| {
+                let v = t.as_slice();
+                v.first().is_some_and(|n| n == "a") && v.get(1) == Some(&address)
+            })
+    });
+    Ok((!saves_it).then(|| {
+        Code::BadSource
+            .refuse("a highlight pins a save of its source: its first record or a change of it")
+    }))
+}
+
+/// The id (lowercase hex) of the first record at `address` and the group it is
+/// stored in, if this relay holds it in one.
+async fn stored_root_of(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+) -> anyhow::Result<Option<(String, Uuid)>> {
+    let mut parts = address.splitn(3, ':');
+    let (Some(kind), Some(author), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
+        return Ok(None);
+    };
+    let (Ok(kind), Ok(author)) = (kind.parse::<i32>(), hex::decode(author)) else {
+        return Ok(None);
+    };
+    let found = state
+        .db
+        .query_events_for_event_write(&buzz_db::event::EventQuery {
+            kinds: Some(vec![kind]),
+            authors: Some(vec![author]),
+            d_tags: Some(vec![d.to_string()]),
+            limit: Some(1),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await?;
+    Ok(found
+        .first()
+        .and_then(|stored| Some((stored.event.id.to_hex(), stored.channel_id?))))
+}
+
 /// Why `entries` cannot go on `channel_id`'s list: a private team's inside or
 /// front lists only the files stored in that room, and no other team lists a
 /// file stored in a private team's inside. Until Publish has its own record, a

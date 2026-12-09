@@ -4202,6 +4202,19 @@ async fn ingest_event_inner(
         {
             return Err(IngestError::Rejected(reason));
         }
+        // A highlight and its source are stored together or refused together.
+        let source = buzz_core::fields::highlight_source(&tag_lists(&event))
+            .map_err(IngestError::Rejected)?;
+        if let (Some(source), Some(team)) = (source, channel_id) {
+            if let Some(reason) = crate::handlers::side_effects::highlight_source_refusal(
+                tenant, state, team, &source,
+            )
+            .await
+            .map_err(validation_error)?
+            {
+                return Err(IngestError::Rejected(reason));
+            }
+        }
     }
     if let Some(reason) = company_folder_archive_refusal(state, tenant.community(), &event).await? {
         return Err(IngestError::Rejected(reason));

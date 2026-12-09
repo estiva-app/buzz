@@ -182,6 +182,64 @@ async fn a_membership_change_names_its_person() {
     }
 }
 
+/// CLAU-7 (Miky, 2026-12-09): a person's own agent is never added to a file;
+/// naming one adds its person. An Add of the agent is refused
+/// `agent-not-member`, the same Add of its person is taken, and the agent's
+/// own leave still is.
+/// Mutation: drop the agent arm after `membership_change_refusal` in ingest →
+/// the agent's Add lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_persons_agent_is_never_added_to_a_file() {
+    let (state, tenant, owner, _outsider, team) = team("agent-file-add").await;
+    let h = team.to_string();
+    let (_, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let (person, agent) = (Keys::generate(), Keys::generate());
+    for keys in [&person, &agent] {
+        state
+            .db
+            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .await
+            .expect("ensure user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            person.public_key().as_bytes(),
+        )
+        .await
+        .expect("set agent owner"));
+    let change = |keys: &Keys, who: String, value: &'static str| {
+        let (state, tenant, topic, h) = (state.clone(), tenant.clone(), topic.clone(), h.clone());
+        let keys = keys.clone();
+        async move {
+            let field = format!("member:{who}");
+            let tags: [&[&str]; 5] = [
+                &["a", &topic],
+                &["field", &field],
+                &["value", value],
+                &["h", &h],
+                &["p", &who],
+            ];
+            send(&state, &tenant, &keys, 1851, &tags).await
+        }
+    };
+    let (person_hex, agent_hex) = (person.public_key().to_hex(), agent.public_key().to_hex());
+
+    coded(
+        &change(&owner, agent_hex.clone(), "true").await,
+        "invalid: agent-not-member: a person's own agent is where its person is and is never added to a file",
+    );
+    coded(
+        &change(&agent, agent_hex.clone(), "true").await,
+        "invalid: agent-not-member:",
+    );
+    accepted(&change(&owner, person_hex, "true").await);
+    accepted(&change(&agent, agent_hex, "false").await);
+}
+
 /// Somebody not in a team cannot add anyone to it; once they join, they can.
 /// Mutation: let a non-member add where joining gives `member` (Buzz) → RED.
 #[tokio::test]

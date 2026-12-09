@@ -1030,6 +1030,10 @@ impl ChannelWrite {
 
 /// The write gate's refusal of a non-member, after `restricted: not-member: `.
 const NOT_A_CHANNEL_MEMBER: &str = "not a channel member";
+/// Why a person's own agent is not added to a file, after
+/// `invalid: agent-not-member: ` (SPEC §11.8).
+const AGENT_NEVER_ON_A_FILE: &str =
+    "a person's own agent is where its person is and is never added to a file; name its person";
 /// The write gate's refusal of a role that may not post, after
 /// `restricted: not-member: `.
 pub(crate) const MEMBERS_ONLY_POSTING: &str = "only members can post in this channel";
@@ -4205,6 +4209,26 @@ async fn ingest_event_inner(
         .map_err(validation_error)?
         {
             return Err(IngestError::Rejected(reason));
+        }
+        // A person's own agent is never added to a file; naming one adds its
+        // person instead (SPEC §11.8, §2.1 `agent-not-member`). Its own leave
+        // is a `false`, which adds nobody, so it stays accepted.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/naming-a-persons-agent-places-its-person.md
+        let tags = tag_lists(&event);
+        for person in buzz_core::fields::members_added(&tags) {
+            let Ok(key) = hex::decode(person) else {
+                continue;
+            };
+            if let Some((_, Some(_owner))) = state
+                .db
+                .get_agent_channel_policy(tenant.community(), &key)
+                .await
+                .map_err(|e| IngestError::Internal(e.to_string()))?
+            {
+                return Err(IngestError::Rejected(
+                    Code::AgentNotMember.refuse(AGENT_NEVER_ON_A_FILE),
+                ));
+            }
         }
     }
     if kind_u32 == KIND_NAMED_FILE {

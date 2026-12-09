@@ -906,12 +906,15 @@ impl Db {
     }
 
     /// Whether a team's list names a file stored in `group`, or a file stored
-    /// anywhere else names `group` as its team by `buzz-channel` (SPEC §3.1).
+    /// globally names `group` as its team by `buzz-channel` (SPEC §3.1); a
+    /// git repository's `buzz-channel`, which says who reads it, does not.
     /// A list is each team's latest `kind:30890`, wherever it is stored; it
     /// names a file by its address (`a`) or, for a file kind, by its id (`o`,
-    /// the file's `d`). A file still held counts, one deleted by its own field
-    /// included; a row removed for good does not. One read, run only when a
-    /// group that is not a team is made private.
+    /// the file's `d`), each compared exactly, as the list holds them (ingest
+    /// takes only a canonical address). A `buzz-channel` is read in any
+    /// spelling ingest parses as the group's id. A file still held counts, one
+    /// deleted by its own field included; a row removed for good does not.
+    /// One read, run only when a group that is not a team is made private.
     pub async fn group_is_listed_or_placed(
         &self,
         community: CommunityId,
@@ -929,7 +932,7 @@ impl Db {
                WHERE community_id = $1 AND kind = $4 AND deleted_at IS NULL \
                ORDER BY d_tag, created_at DESC \
              ), entries AS ( \
-               SELECT t->>0 AS tag, lower(t->>1) AS value \
+               SELECT t->>0 AS tag, t->>1 AS value \
                FROM lists, jsonb_array_elements(lists.tags) AS t \
                WHERE t->>0 IN ('a', 'o') \
              ) \
@@ -942,8 +945,14 @@ impl Db {
              ) OR EXISTS ( \
                SELECT 1 FROM events e \
                WHERE e.community_id = $1 AND e.deleted_at IS NULL \
-                 AND e.channel_id IS DISTINCT FROM $2 \
-                 AND e.tags @> jsonb_build_array(jsonb_build_array('buzz-channel', $2::text)) \
+                 AND e.channel_id IS NULL AND e.kind = ANY($3) \
+                 AND e.tags @> '[[\"buzz-channel\"]]'::jsonb \
+                 AND EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements(e.tags) AS b \
+                   WHERE b->>0 = 'buzz-channel' \
+                     AND regexp_replace(lower(b->>1), '^urn:uuid:|[{}-]', '', 'g') \
+                         = replace($2::text, '-', '') \
+                 ) \
              )",
         )
         .bind(community.as_uuid())

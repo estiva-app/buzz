@@ -810,7 +810,9 @@ pub(crate) async fn refuse_private_team_change(
                 .group_is_listed_or_placed(tenant.community(), channel_id)
                 .await?
         {
-            anyhow::bail!(Code::VisibilityKept.refuse("a group whose file a team lists stays open"));
+            anyhow::bail!(Code::VisibilityKept.refuse(
+                "a group a team lists a file from, or a project names as its team, stays open"
+            ));
         }
     }
     Ok(())

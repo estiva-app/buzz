@@ -32,7 +32,14 @@ pub(crate) async fn send(
     kind: u16,
     tags: &[&[&str]],
 ) -> Result<IngestResult, IngestError> {
-    ingest_event(state, tenant, signed(keys, kind, tags), http_auth(keys)).await
+    // Boxed, so a test of many steps keeps each step's future off its stack.
+    Box::pin(ingest_event(
+        state,
+        tenant,
+        signed(keys, kind, tags),
+        http_auth(keys),
+    ))
+    .await
 }
 
 pub(crate) fn refused(result: &Result<IngestResult, IngestError>, want: &str) {
@@ -851,12 +858,12 @@ async fn command(
 ) -> Result<IngestResult, IngestError> {
     let head: [&[&str]; 2] = [&["h", h], &["op", op]];
     let tags: Vec<&[&str]> = head.iter().chain(named).copied().collect();
-    ingest_event(
+    Box::pin(ingest_event(
         state,
         tenant,
         signed_ago(keys, 1852, &tags, 0),
         http_auth(keys),
-    )
+    ))
     .await
 }
 
@@ -1566,7 +1573,7 @@ async fn a_group_whose_file_a_team_lists_stays_open() {
             send(state, tenant, owner, 9002, &tags).await
         }
     };
-    let kept = "invalid: visibility-kept: a group whose file a team lists stays open";
+    let kept = "invalid: visibility-kept: a group a team lists a file from, or a project names as its team, stays open";
 
     // Listed by address: a topic its author lists first.
     let by_address = group().await;
@@ -1589,17 +1596,41 @@ async fn a_group_whose_file_a_team_lists_stays_open() {
     accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["o", &id]]).await);
     accepted(&private(&by_id).await);
 
-    // Named as a project's team by `buzz-channel`, stored nowhere in it.
-    let placed = group().await;
+    // Named as a project's team by `buzz-channel`, stored nowhere in it, in
+    // each spelling ingest reads as the group's id.
+    let spellings: [fn(&str) -> String; 3] = [
+        |g| g.to_string(),
+        |g| g.replace('-', "").to_uppercase(),
+        |g| format!("urn:uuid:{g}"),
+    ];
+    for spell in spellings {
+        let placed = group().await;
+        let d = Uuid::new_v4().to_string();
+        let named = spell(&placed);
+        let project: [&[&str]; 3] = [&["d", &d], &["name", "placed"], &["buzz-channel", &named]];
+        accepted(&send(&state, &tenant, &owner, 30850, &project).await);
+        coded(&private(&placed).await, kept);
+    }
+    // A git project's `buzz-channel` says who reads the repository; it
+    // keeps no group open.
+    let bound = group().await;
     let d = Uuid::new_v4().to_string();
-    let project: [&[&str]; 3] = [&["d", &d], &["name", "placed"], &["buzz-channel", &placed]];
+    let git: [&[&str]; 3] = [&["d", &d], &["name", "git"], &["buzz-channel", &bound]];
     let auth = crate::handlers::ingest::IngestAuth::Http {
         pubkey: owner.public_key(),
         scopes: vec![buzz_auth::Scope::ReposWrite],
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
     };
-    accepted(&ingest_event(&state, &tenant, signed(&owner, 30621, &project), auth).await);
-    coded(&private(&placed).await, kept);
+    accepted(
+        &Box::pin(ingest_event(
+            &state,
+            &tenant,
+            signed(&owner, 30621, &git),
+            auth,
+        ))
+        .await,
+    );
+    accepted(&private(&bound).await);
 
     // Control: a group nobody lists.
     accepted(&private(&group().await).await);
@@ -1610,8 +1641,10 @@ async fn a_group_whose_file_a_team_lists_stays_open() {
     let file = new_file(&state, &tenant, &owner, 30850, &stale).await;
     let add = signed(&owner, 1852, &[&["h", &h], &["op", "add"], &["a", &file]]);
     accepted(&private(&stale).await);
-    let applied =
-        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &add, &state).await;
+    let applied = Box::pin(crate::handlers::side_effects::handle_side_effects(
+        &tenant, 1852, &add, &state,
+    ))
+    .await;
     assert!(
         applied
             .as_ref()

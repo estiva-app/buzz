@@ -1,8 +1,10 @@
-//! Postgres-backed tests for a highlight's source (SPEC §3.3, §6.1; record
+//! Postgres-backed tests for a highlight's sources (SPEC §3.3, §6.1; records
 //! an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read,
-//! amended 2026-12-09): a highlight is accepted only in its source's own team,
-//! or from a source the whole company reads, and it pins one of the source's
-//! saves. Each goes through `ingest_event`, the path a client's event takes.
+//! amended 2026-12-09, and a-highlight-holds-its-sources-as-a-list-that-only-grows):
+//! a highlight is accepted only in its file's own team, or from a file the
+//! whole company reads; each passage pins a save of that file or names a
+//! comment on it; and its list of passages only grows. Each goes through
+//! `ingest_event`, the path a client's event takes.
 
 use std::sync::Arc;
 
@@ -16,68 +18,96 @@ use crate::handlers::team_rules_postgres_tests::{accepted, coded, send};
 use crate::state::AppState;
 
 const READERS: &str = "restricted: source-readers: ";
+const BAD: &str = "invalid: bad-source: ";
 
-/// A page in `team`, with one save: (its id, its first record's id, the save's id).
-async fn page(
-    state: &Arc<AppState>,
-    tenant: &TenantContext,
-    keys: &Keys,
+/// A page in `team`: its id, its address, its first record's id and one save's id.
+struct Page {
+    d: String,
+    address: String,
+    root: String,
+    save: String,
     team: Uuid,
-) -> (String, String, String) {
-    let (d, h) = (Uuid::new_v4().to_string(), team.to_string());
-    let root = send(
-        state,
-        tenant,
-        keys,
-        30842,
-        &[
-            &["d", &d],
-            &["title", "page"],
-            &["h", &h],
-            &["content-format", "estiva-blocks-1"],
-        ],
-    )
-    .await;
-    accepted(&root);
-    let root_id = root.expect("stored").event_id;
-    let address = format!("30842:{}:{d}", keys.public_key().to_hex());
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_millis()
-        .to_string();
-    let body = r#"{"type":"doc","content":[{"type":"paragraph","id":"b1","content":[{"type":"text","text":"kind of lost"}]}]}"#;
-    let save = send(
-        state,
-        tenant,
-        keys,
-        1851,
-        &[
-            &["a", &address],
-            &["field", "description"],
-            &["value", body],
-            &["h", &h],
-            &["content-format", "estiva-blocks-1"],
-            &["ts", &ts],
-            &["prev", &root_id],
-        ],
-    )
-    .await;
-    accepted(&save);
-    (d, root_id, save.expect("stored").event_id)
 }
 
-/// A highlight filed in `team` marked from `source`, pinned to `pin`.
+/// Now in ms, late in the second and one later at each call, so a change
+/// sorts after its first record and after the change before it.
+fn ms() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 90;
+    nostr::Timestamp::now()
+        .as_secs()
+        .saturating_mul(1000)
+        .saturating_add(900 + n)
+        .to_string()
+}
+
+fn event_id(result: Result<IngestResult, IngestError>) -> String {
+    accepted(&result);
+    result.expect("stored").event_id
+}
+
+async fn page(state: &Arc<AppState>, tenant: &TenantContext, keys: &Keys, team: Uuid) -> Page {
+    let (d, h) = (Uuid::new_v4().to_string(), team.to_string());
+    let root = event_id(
+        send(
+            state,
+            tenant,
+            keys,
+            30842,
+            &[
+                &["d", &d],
+                &["title", "page"],
+                &["h", &h],
+                &["content-format", "estiva-blocks-1"],
+            ],
+        )
+        .await,
+    );
+    let address = format!("30842:{}:{d}", keys.public_key().to_hex());
+    let body = r#"{"type":"doc","content":[{"type":"paragraph","id":"b1","content":[{"type":"text","text":"kind of lost"}]}]}"#;
+    let save = event_id(
+        send(
+            state,
+            tenant,
+            keys,
+            1851,
+            &[
+                &["a", &address],
+                &["field", "description"],
+                &["value", body],
+                &["h", &h],
+                &["content-format", "estiva-blocks-1"],
+                &["ts", &ms()],
+                &["prev", &root],
+            ],
+        )
+        .await,
+    );
+    Page {
+        d,
+        address,
+        root,
+        save,
+        team,
+    }
+}
+
+fn text(pin: &str) -> String {
+    format!(r#"{{"part":["b1"],"pin":"{pin}","quote":{{"start":"kind of lost"}}}}"#)
+}
+
+/// A highlight filed in `team`, made from the file `file` with `sources`.
 async fn mark(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     keys: &Keys,
     team: Uuid,
-    source: &str,
-    pin: &str,
-) -> Result<IngestResult, IngestError> {
-    let (d, h) = (Uuid::new_v4().to_string(), team.to_string());
-    send(
+    file: &str,
+    sources: &[String],
+) -> (Result<IngestResult, IngestError>, String) {
+    let d = Uuid::new_v4().to_string();
+    let value = format!("[{}]", sources.join(","));
+    let result = send(
         state,
         tenant,
         keys,
@@ -85,23 +115,23 @@ async fn mark(
         &[
             &["d", &d],
             &["k", "osnova.highlight"],
-            &["h", &h],
+            &["h", &team.to_string()],
             &["set", "title", "a concern"],
-            &["o", source],
-            &["part", source, "b1"],
-            &["quote", "kind of lost"],
-            &["e", pin, "", "marked"],
+            &["o", file],
+            &["set", "sources", &value],
         ],
     )
-    .await
+    .await;
+    (result, format!("30852:{}:{d}", keys.public_key().to_hex()))
 }
 
 /// Done-when leg 2. One person in three teams: an open one and two private.
 /// A private page is marked only from its own team; an open page from any;
-/// a page the relay does not hold answers exactly as a private one does.
+/// a page the relay does not hold, or one whose team was deleted, answers
+/// exactly as a private one does.
 /// Mutation: drop the room check in `highlight_source_refusal` → the open
-/// team's highlight of the private page lands → RED. Mutation: accept any
-/// `Room::Inside` home whose team the signer is in → `other private` lands → RED.
+/// team's highlight of the private page lands → RED. Mutation: let
+/// `room_of`'s ChannelNotFound through → "channel not found" → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_highlight_is_read_by_no_one_who_cannot_open_its_source() {
@@ -111,10 +141,11 @@ async fn a_highlight_is_read_by_no_one_who_cannot_open_its_source() {
     let open = create_team(&state, &tenant, &owner, &[]).await;
     let hiring = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
     let leadership = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
-    let (private_page, _, private_save) = page(&state, &tenant, &owner, hiring).await;
-    let (open_page, open_root, _) = page(&state, &tenant, &owner, open).await;
+    let private = page(&state, &tenant, &owner, hiring).await;
+    let public = page(&state, &tenant, &owner, open).await;
+    let from = |p: &Page| vec![text(&p.save)];
 
-    let from_open = mark(&state, &tenant, &owner, open, &private_page, &private_save).await;
+    let (from_open, _) = mark(&state, &tenant, &owner, open, &private.d, &from(&private)).await;
     coded(&from_open, READERS);
     coded(
         &mark(
@@ -122,10 +153,11 @@ async fn a_highlight_is_read_by_no_one_who_cannot_open_its_source() {
             &tenant,
             &owner,
             leadership,
-            &private_page,
-            &private_save,
+            &private.d,
+            &from(&private),
         )
-        .await,
+        .await
+        .0,
         READERS,
     );
     // The control: the same highlight filed in the page's own team.
@@ -134,97 +166,248 @@ async fn a_highlight_is_read_by_no_one_who_cannot_open_its_source() {
             &state,
             &tenant,
             &owner,
-            hiring,
-            &private_page,
-            &private_save,
+            private.team,
+            &private.d,
+            &from(&private),
         )
-        .await,
+        .await
+        .0,
     );
     // An open page is marked from any team, pinned to its first record.
-    accepted(&mark(&state, &tenant, &owner, leadership, &open_page, &open_root).await);
-    accepted(&mark(&state, &tenant, &owner, open, &open_page, &open_root).await);
-    // Nothing at the id: word for word the private page's refusal.
-    let unknown = Uuid::new_v4().to_string();
-    let missing = mark(&state, &tenant, &owner, open, &unknown, &private_save).await;
+    accepted(
+        &mark(
+            &state,
+            &tenant,
+            &owner,
+            leadership,
+            &public.d,
+            &[text(&public.root)],
+        )
+        .await
+        .0,
+    );
+    // A page on a private team's front is read by the whole company too.
+    // Mutation: treat a front as an inside (`room != Room::Open`) → RED.
+    let front = crate::handlers::side_effects::pair_front(&tenant, &state, hiring)
+        .await
+        .expect("front");
+    let shown = page(&state, &tenant, &owner, front).await;
+    accepted(
+        &mark(
+            &state,
+            &tenant,
+            &owner,
+            leadership,
+            &shown.d,
+            &[text(&shown.save)],
+        )
+        .await
+        .0,
+    );
     let reason = |r: &Result<IngestResult, IngestError>| match r {
         Ok(ok) => ok.message.clone(),
         Err(e) => format!("{e:?}"),
     };
+    // Nothing at the id: word for word the private page's refusal.
+    let unknown = Uuid::new_v4().to_string();
+    let (missing, _) = mark(&state, &tenant, &owner, open, &unknown, &from(&private)).await;
     assert_eq!(reason(&missing), reason(&from_open));
     // A page whose team was deleted answers the same: no team id, no existence.
-    // Mutation: let `room_of`'s ChannelNotFound through → "channel not found" → RED.
-    let gone = create_team(&state, &tenant, &owner, &[]).await;
-    let (gone_page, _, gone_save) = page(&state, &tenant, &owner, gone).await;
+    let gone_team = create_team(&state, &tenant, &owner, &[]).await;
+    let gone = page(&state, &tenant, &owner, gone_team).await;
     assert!(state
         .db
-        .soft_delete_channel(tenant.community(), gone)
+        .soft_delete_channel(tenant.community(), gone_team)
         .await
         .expect("delete team"));
-    let deleted = mark(&state, &tenant, &owner, open, &gone_page, &gone_save).await;
+    let (deleted, _) = mark(&state, &tenant, &owner, open, &gone.d, &from(&gone)).await;
     assert_eq!(reason(&deleted), reason(&from_open));
 }
 
-/// A highlight pins one of its source's saves: another page's save, a change
-/// of the page that is not its text, or an id the relay holds nothing at, is
-/// refused `bad-source`.
-/// Mutation: skip the pin check → all land → RED. Mutation: drop the
-/// `description` test → the title change lands → RED.
+/// Each passage is in the highlight's file: a text passage pins one of its
+/// saves (its first record or a change of its text, never its title or
+/// another page's save), a comment passage names a comment on it.
+/// Mutation: skip the pin check → the other page's save lands → RED.
+/// Mutation: drop the `description` test → the title change lands → RED.
+/// Mutation: drop the comment's root test → the other page's comment lands → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_highlight_pins_a_save_of_its_own_source() {
+async fn every_passage_is_in_the_highlights_file() {
     let state = state().await;
     let tenant = community(&state, "highlight-source-pin").await;
     let owner = Keys::generate();
     let open = create_team(&state, &tenant, &owner, &[]).await;
-    let (page_a, root_a, save_a) = page(&state, &tenant, &owner, open).await;
-    let (page_b, _, _) = page(&state, &tenant, &owner, open).await;
-    accepted(&mark(&state, &tenant, &owner, open, &page_a, &save_a).await);
-    let renamed = send(
-        &state,
-        &tenant,
-        &owner,
-        1851,
-        &[
+    let a = page(&state, &tenant, &owner, open).await;
+    let b = page(&state, &tenant, &owner, open).await;
+    let h = open.to_string();
+    let renamed = event_id(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
             &[
-                "a",
-                &format!("30842:{}:{page_a}", owner.public_key().to_hex()),
+                &["a", &a.address],
+                &["field", "title"],
+                &["value", "renamed"],
+                &["h", &h],
+                &["ts", &ms()],
+                &["prev", &a.root],
             ],
-            &["field", "title"],
-            &["value", "renamed"],
-            &["h", &open.to_string()],
-            &[
-                "ts",
-                // The last millisecond of this second: after the page's first
-                // record, and agreeing with the change's `created_at`.
-                &nostr::Timestamp::now()
-                    .as_secs()
-                    .saturating_mul(1000)
-                    .saturating_add(999)
-                    .to_string(),
-            ],
-            &["prev", &root_a],
-        ],
-    )
-    .await;
-    accepted(&renamed);
-    coded(
+        )
+        .await,
+    );
+    let comment_on = |p: &Page| {
+        let address = p.address.clone();
+        let h = h.clone();
+        let owner = owner.clone();
+        let (state, tenant) = (state.clone(), tenant.clone());
+        async move {
+            event_id(
+                send(
+                    &state,
+                    &tenant,
+                    &owner,
+                    1111,
+                    &[
+                        &["A", &address],
+                        &["K", "30842"],
+                        &["a", &address],
+                        &["k", "30842"],
+                        &["h", &h],
+                    ],
+                )
+                .await,
+            )
+        }
+    };
+    let note_a = comment_on(&a).await;
+    let note_b = comment_on(&b).await;
+    let comment = |id: &str| format!(r#"{{"comment":"{id}","quote":{{"start":"agreed"}}}}"#);
+
+    // The page's text and a comment on it, in one highlight.
+    accepted(
         &mark(
             &state,
             &tenant,
             &owner,
             open,
-            &page_a,
-            &renamed.expect("stored").event_id,
+            &a.d,
+            &[text(&a.save), comment(&note_a)],
+        )
+        .await
+        .0,
+    );
+    for (name, sources) in [
+        ("another page's save", vec![text(&b.save)]),
+        ("a title change", vec![text(&renamed)]),
+        ("nothing at the id", vec![text(&"ab".repeat(32))]),
+        // Mutation: drop the kind test on a text passage's pin → RED.
+        ("a comment pinned as a save", vec![text(&note_a)]),
+        (
+            "another page's comment",
+            vec![text(&a.save), comment(&note_b)],
+        ),
+    ] {
+        let (result, _) = mark(&state, &tenant, &owner, open, &a.d, &sources).await;
+        let said = match &result {
+            Ok(ok) => format!("accepted={} {}", ok.accepted, ok.message),
+            Err(e) => format!("{e:?}"),
+        };
+        assert!(
+            matches!(&result, Err(IngestError::Rejected(r)) if r.starts_with(BAD)),
+            "{name}: {said}"
+        );
+    }
+}
+
+/// A passage is added by writing the list again with it at the end; a
+/// change that drops one, or adds one from another page, is refused, and a
+/// highlight made without sources never gains them.
+/// Mutation: skip `sources_change_refusal` in buzz-db → the dropped list lands
+/// → RED. Mutation: skip the relay's change check → the other page's passage
+/// lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_highlights_passages_only_grow() {
+    let state = state().await;
+    let tenant = community(&state, "highlight-source-grow").await;
+    let owner = Keys::generate();
+    let open = create_team(&state, &tenant, &owner, &[]).await;
+    let a = page(&state, &tenant, &owner, open).await;
+    let b = page(&state, &tenant, &owner, open).await;
+    let h = open.to_string();
+    let (made, highlight) = mark(&state, &tenant, &owner, open, &a.d, &[text(&a.save)]).await;
+    let first = event_id(made);
+    let set = |prev: String, sources: Vec<String>| {
+        let (state, tenant, owner) = (state.clone(), tenant.clone(), owner.clone());
+        let (highlight, h) = (highlight.clone(), h.clone());
+        async move {
+            let value = format!("[{}]", sources.join(","));
+            send(
+                &state,
+                &tenant,
+                &owner,
+                1851,
+                &[
+                    &["a", &highlight],
+                    &["field", "sources"],
+                    &["value", &value],
+                    &["h", &h],
+                    &["ts", &ms()],
+                    &["prev", &prev],
+                ],
+            )
+            .await
+        }
+    };
+    let grown = event_id(set(first.clone(), vec![text(&a.save), text(&a.root)]).await);
+    coded(&set(grown.clone(), vec![text(&a.root)]).await, BAD);
+    coded(
+        &set(
+            grown.clone(),
+            vec![text(&a.save), text(&a.root), text(&b.save)],
         )
         .await,
-        "invalid: bad-source: a highlight pins a save of its source",
+        BAD,
     );
-    coded(
-        &mark(&state, &tenant, &owner, open, &page_b, &save_a).await,
-        "invalid: bad-source: a highlight pins a save of its source",
+    accepted(&set(grown, vec![text(&a.save), text(&a.root), text(&a.save)]).await);
+
+    // A highlight made without sources never gains them.
+    let d = Uuid::new_v4().to_string();
+    let plain = event_id(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            30852,
+            &[
+                &["d", &d],
+                &["k", "osnova.highlight"],
+                &["h", &h],
+                &["set", "title", "plain"],
+            ],
+        )
+        .await,
     );
+    let plain_address = format!("30852:{}:{d}", owner.public_key().to_hex());
+    let value = format!("[{}]", text(&a.save));
     coded(
-        &mark(&state, &tenant, &owner, open, &page_a, &"ab".repeat(32)).await,
-        "invalid: bad-source: a highlight pins a save of its source",
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &plain_address],
+                &["field", "sources"],
+                &["value", &value],
+                &["h", &h],
+                &["ts", &ms()],
+                &["prev", &plain],
+            ],
+        )
+        .await,
+        BAD,
     );
 }

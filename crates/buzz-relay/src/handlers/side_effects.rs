@@ -1894,7 +1894,7 @@ pub(crate) async fn room_of(
     })
 }
 
-/// Why a highlight filed in `channel_id` may not carry `source`, or `None`.
+/// Why a highlight filed in `channel_id` may not carry `sources`, or `None`.
 ///
 /// Everyone who can read a highlight can always open its source: it is filed
 /// in its source's own team, or its source is read by the whole company (an
@@ -1912,7 +1912,7 @@ pub(crate) async fn highlight_source_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
-    source: &buzz_core::fields::HighlightSource,
+    sources: &buzz_core::fields::HighlightSources,
 ) -> anyhow::Result<Option<String>> {
     let unreadable = || {
         Some(Code::SourceReaders.refuse(
@@ -1920,13 +1920,7 @@ pub(crate) async fn highlight_source_refusal(
              file it in its source's team, or mark a file the whole company reads",
         ))
     };
-    let holders = buzz_core::listing::Holders::new(
-        state
-            .db
-            .file_addresses_holding(tenant.community(), std::slice::from_ref(&source.file))
-            .await?,
-    );
-    let Some(address) = holders.address_of(&source.file).map(str::to_string) else {
+    let Some(address) = address_holding(tenant, state, &sources.file).await? else {
         return Ok(unreadable());
     };
     let Some((root_id, home)) = stored_root_of(tenant, state, &address).await? else {
@@ -1951,45 +1945,142 @@ pub(crate) async fn highlight_source_refusal(
             return Ok(unreadable());
         }
     }
-    if source.pin == root_id {
-        return Ok(None);
-    }
-    let pin = match hex::decode(&source.pin) {
-        Ok(bytes) => {
-            state
-                .db
-                .get_event_by_id_for_event_write(tenant.community(), &bytes)
-                .await?
-        }
-        Err(_) => None,
-    };
-    // A save is a change of the source's text (SPEC §6.10): its one `field`, or
-    // one of its `set`s, is `description`. A title change holds no passage.
-    let saves_it = pin.is_some_and(|stored| {
-        let tag = |name: &str, value: &str| {
-            stored.event.tags.iter().any(|t| {
-                let v = t.as_slice();
-                v.first().is_some_and(|n| n == name) && v.get(1).is_some_and(|x| x == value)
-            })
-        };
-        u32::from(stored.event.kind.as_u16()) == buzz_core::kind::KIND_LL_CHANGE
-            && tag("a", &address)
-            && (tag("field", "description") || tag("set", "description"))
-    });
-    Ok((!saves_it).then(|| {
-        Code::BadSource.refuse(
-            "a highlight pins a save of its source: its first record or a change of its text",
-        )
-    }))
+    passages_refusal(tenant, state, &address, &root_id, &sources.passages).await
 }
 
-/// The id (lowercase hex) of the first record at `address` and the group it is
-/// stored in, if this relay holds it in one.
-async fn stored_root_of(
+/// Why a change of a highlight's sources is refused before it is stored, or
+/// `None`: every passage of the new list must be in the file the highlight
+/// was made from. That the list only grows is checked with the file locked,
+/// where the stored value is read (buzz-db `sources_change_refusal`); its
+/// readers were checked when it was made, and its team and file never change.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read.md
+pub(crate) async fn highlight_sources_change_refusal(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    tags: &[Vec<String>],
+) -> anyhow::Result<Option<String>> {
+    use buzz_core::fields::{parse_sources, value_of, SOURCES_FIELD};
+    let Some(value) = value_of(tags, SOURCES_FIELD) else {
+        return Ok(None);
+    };
+    let Some(highlight) = tags
+        .iter()
+        .find(|t| t.first().is_some_and(|n| n == "a"))
+        .and_then(|t| t.get(1))
+        .filter(|a| a.starts_with("30852:"))
+    else {
+        return Ok(None);
+    };
+    let passages = match parse_sources(value) {
+        Ok(passages) => passages,
+        Err(reason) => return Ok(Some(reason)),
+    };
+    let file = stored_root_event(tenant, state, highlight)
+        .await?
+        .and_then(|root| {
+            let ids: Vec<String> = root
+                .event
+                .tags
+                .iter()
+                .filter(|t| t.as_slice().first().is_some_and(|n| n == "o"))
+                .filter_map(|t| t.as_slice().get(1).cloned())
+                .collect();
+            (ids.len() == 1).then(|| ids[0].clone())
+        });
+    // A highlight made without sources is refused under the lock, in words
+    // that name no file.
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let found = match address_holding(tenant, state, &file).await? {
+        Some(address) => stored_root_of(tenant, state, &address)
+            .await?
+            .map(|(root_id, _)| (address, root_id)),
+        None => None,
+    };
+    let Some((address, root_id)) = found else {
+        return Ok(Some(Code::BadSource.refuse(
+            "a highlight's passages stay in the file it was made from",
+        )));
+    };
+    passages_refusal(tenant, state, &address, &root_id, &passages).await
+}
+
+/// The address this relay holds a file id at, if it holds it at exactly one.
+async fn address_holding(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    file: &str,
+) -> anyhow::Result<Option<String>> {
+    let holders = buzz_core::listing::Holders::new(
+        state
+            .db
+            .file_addresses_holding(tenant.community(), &[file.to_string()])
+            .await?,
+    );
+    Ok(holders.address_of(file).map(str::to_string))
+}
+
+/// Why a passage is not in the file at `address` (`bad-source`), or `None`. A
+/// passage of text pins a save of it: its first record, or a change of its
+/// text (§6.10), since a title change holds no passage. A passage of a comment
+/// names a comment on it: a `kind:1111` whose root is the file.
+async fn passages_refusal(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     address: &str,
-) -> anyhow::Result<Option<(String, Uuid)>> {
+    root_id: &str,
+    passages: &[buzz_core::fields::SourcePassage],
+) -> anyhow::Result<Option<String>> {
+    use buzz_core::fields::SourceAt;
+    for passage in passages {
+        let (id, comment) = match &passage.at {
+            SourceAt::Text { pin, .. } if pin == root_id => continue,
+            SourceAt::Text { pin, .. } => (pin, false),
+            SourceAt::Comment { id } => (id, true),
+        };
+        let stored = match hex::decode(id) {
+            Ok(bytes) => {
+                state
+                    .db
+                    .get_event_by_id_for_event_write(tenant.community(), &bytes)
+                    .await?
+            }
+            Err(_) => None,
+        };
+        let holds = stored.is_some_and(|stored| {
+            let tag = |name: &str, value: &str| {
+                stored.event.tags.iter().any(|t| {
+                    let v = t.as_slice();
+                    v.first().is_some_and(|n| n == name) && v.get(1).is_some_and(|x| x == value)
+                })
+            };
+            let kind = u32::from(stored.event.kind.as_u16());
+            if comment {
+                kind == buzz_core::kind::KIND_COMMENT && (tag("A", address) || tag("a", address))
+            } else {
+                kind == buzz_core::kind::KIND_LL_CHANGE
+                    && tag("a", address)
+                    && (tag("field", "description") || tag("set", "description"))
+            }
+        });
+        if !holds {
+            return Ok(Some(Code::BadSource.refuse(if comment {
+                "a highlight's comment passage names a comment on its file"
+            } else {
+                "a highlight pins a save of its source: its first record or a change of its text"
+            })));
+        }
+    }
+    Ok(None)
+}
+
+/// The first record stored at `address`, if this relay holds one.
+async fn stored_root_event(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+) -> anyhow::Result<Option<StoredEvent>> {
     let mut parts = address.splitn(3, ':');
     let (Some(kind), Some(author), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
         return Ok(None);
@@ -2007,8 +2098,18 @@ async fn stored_root_of(
             ..buzz_db::event::EventQuery::for_community(tenant.community())
         })
         .await?;
-    Ok(found
-        .first()
+    Ok(found.into_iter().next())
+}
+
+/// The id (lowercase hex) of the first record at `address` and the group it is
+/// stored in, if this relay holds it in one.
+async fn stored_root_of(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+) -> anyhow::Result<Option<(String, Uuid)>> {
+    Ok(stored_root_event(tenant, state, address)
+        .await?
         .and_then(|stored| Some((stored.event.id.to_hex(), stored.channel_id?))))
 }
 

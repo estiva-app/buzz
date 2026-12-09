@@ -414,6 +414,48 @@ async fn form_change_refusal(
     Ok(None)
 }
 
+/// Why a change of a highlight's sources is refused, beyond its `prev`: the
+/// list only grows, so its value must be the current one with passages added
+/// at the end. The current value is read here, with the file locked, so two
+/// people adding a passage at once cannot drop each other's.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read.md
+async fn sources_change_refusal(
+    tx: &mut AdmittedTx,
+    event: &Event,
+    change: &Change,
+    root: &fields::Root,
+    heads: &HashMap<String, fields::Head>,
+) -> Result<Option<String>> {
+    if change.file.kind != KIND_NAMED_FILE
+        || !change
+            .fields
+            .iter()
+            .any(|f| f.name == fields::SOURCES_FIELD)
+    {
+        return Ok(None);
+    }
+    let tags: Vec<Vec<String>> = event.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    let Some(next) = fields::value_of(&tags, fields::SOURCES_FIELD) else {
+        return Ok(None);
+    };
+    let head = fields::head_of(heads, root, fields::SOURCES_FIELD);
+    let stored: Option<serde_json::Value> = match hex::decode(&head.id) {
+        Ok(id) => {
+            sqlx::query_scalar("SELECT tags FROM events WHERE community_id = $1 AND id = $2")
+                .bind(tx.community().as_uuid())
+                .bind(id)
+                .fetch_optional(tx.conn())
+                .await?
+        }
+        Err(_) => None,
+    };
+    let stored = stored.map(tags_of).unwrap_or_default();
+    Ok(fields::sources_change_refusal(
+        fields::value_of(&stored, fields::SOURCES_FIELD),
+        next,
+    ))
+}
+
 /// Whether a stored change makes the file's search words change: a convert,
 /// or a field its current type is found by.
 fn converts_to_or_words(change: &Change, current: &FileAddress) -> bool {
@@ -503,7 +545,10 @@ pub(crate) async fn insert_change_checked(
         let current = forms.as_ref().map_or(&change.file, |f| &f.current);
         let refused = match buzz_core::forms::stale_form_conflict(change, current, &form_head) {
             Some(conflict) => Some(conflict),
-            None => form_change_refusal(&mut tx, event, change, &heads).await?,
+            None => match form_change_refusal(&mut tx, event, change, &heads).await? {
+                Some(reason) => Some(reason),
+                None => sources_change_refusal(&mut tx, event, change, root, &heads).await?,
+            },
         };
         if let Some(reason) = refused {
             tx.rollback().await?;

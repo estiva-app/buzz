@@ -792,6 +792,31 @@ pub(crate) async fn refuse_private_team_change(
             anyhow::bail!(Code::VisibilityKept
                 .refuse("an open team stays open and a private team stays private"));
         }
+        // A group that is not a team stays open while a team lists one of
+        // its files, or a file names it as its team by `buzz-channel`: that
+        // list and that file are read by people who would lose the group.
+        // Checked when the 9002 arrives; a list change checks the room again
+        // when it is applied (`apply_folder_command`).
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-group-whose-file-a-team-lists-stays-open.md
+        let to_private = event.tags.iter().any(|t| {
+            let t = t.as_slice();
+            t.first().map(String::as_str) == Some("visibility")
+                && t.get(1).map(String::as_str) == Some("private")
+        });
+        if to_private
+            && channel.visibility == buzz_core::channel::ChannelVisibility::Open.as_str()
+            // Boxed, so every 9002's future stays the size it was.
+            && Box::pin(
+                state
+                    .db
+                    .group_is_listed_or_placed(tenant.community(), channel_id),
+            )
+            .await?
+        {
+            anyhow::bail!(Code::VisibilityKept.refuse(
+                "a group a team lists a file from, or a project names as its team, stays open"
+            ));
+        }
     }
     Ok(())
 }
@@ -3224,6 +3249,16 @@ async fn apply_folder_command(
     if let Some(reason) =
         list_change_refusal(tenant, state, event, channel_id, &current, &holders).await?
     {
+        anyhow::bail!("{reason}: not applied");
+    }
+    // Or a group a new entry is stored in turned private since.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-group-whose-file-a-team-lists-stays-open.md
+    let added: Vec<FolderEntry> = next
+        .iter()
+        .filter(|e| !current.iter().any(|c| c.is(e, &holders)))
+        .cloned()
+        .collect();
+    if let Some(reason) = Box::pin(other_room_refusal(tenant, state, channel_id, &added)).await? {
         anyhow::bail!("{reason}: not applied");
     }
 

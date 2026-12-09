@@ -905,6 +905,65 @@ impl Db {
         Ok(row.map(|(tags,)| Root::folder_of(&tags_of(tags))))
     }
 
+    /// Whether a team's list names a file stored in `group`, or a file stored
+    /// globally names `group` as its team by `buzz-channel` (SPEC §3.1); a
+    /// git repository's `buzz-channel`, which says who reads it, does not.
+    /// A list is each team's latest `kind:30890`, wherever it is stored; it
+    /// names a file by its address (`a`) or, for a file kind, by its id (`o`,
+    /// the file's `d`), each compared exactly, as the list holds them (ingest
+    /// takes only a canonical address). A `buzz-channel` is read in any
+    /// spelling ingest parses as the group's id. A file still held counts, one
+    /// deleted by its own field included; a row removed for good does not.
+    /// One read, run only when a group that is not a team is made private.
+    pub async fn group_is_listed_or_placed(
+        &self,
+        community: CommunityId,
+        group: Uuid,
+    ) -> Result<bool> {
+        let kinds: Vec<i32> = fields::FILE_KINDS.iter().map(|k| *k as i32).collect();
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        let (found,): (bool,) = sqlx::query_as(
+            "WITH lists AS ( \
+               SELECT DISTINCT ON (d_tag) tags FROM events \
+               WHERE community_id = $1 AND kind = $4 AND deleted_at IS NULL \
+               ORDER BY d_tag, created_at DESC \
+             ), entries AS ( \
+               SELECT t->>0 AS tag, t->>1 AS value \
+               FROM lists, jsonb_array_elements(lists.tags) AS t \
+               WHERE t->>0 IN ('a', 'o') \
+             ) \
+             SELECT EXISTS ( \
+               SELECT 1 FROM events e JOIN entries en ON \
+                 (en.tag = 'a' AND en.value = e.kind::text || ':' || encode(e.pubkey, 'hex') || ':' || e.d_tag) \
+                 OR (en.tag = 'o' AND e.kind = ANY($3) AND en.value = e.d_tag) \
+               WHERE e.community_id = $1 AND e.channel_id = $2 \
+                 AND e.d_tag IS NOT NULL AND e.deleted_at IS NULL \
+             ) OR EXISTS ( \
+               SELECT 1 FROM events e \
+               WHERE e.community_id = $1 AND e.deleted_at IS NULL \
+                 AND e.channel_id IS NULL AND e.kind = ANY($3) \
+                 AND e.tags @> '[[\"buzz-channel\"]]'::jsonb \
+                 AND EXISTS ( \
+                   SELECT 1 FROM jsonb_array_elements(e.tags) AS b \
+                   WHERE b->>0 = 'buzz-channel' \
+                     AND regexp_replace(lower(b->>1), '^urn:uuid:|[{}-]', '', 'g') \
+                         = replace($2::text, '-', '') \
+                 ) \
+             )",
+        )
+        .bind(community.as_uuid())
+        .bind(group)
+        .bind(&kinds)
+        .bind(buzz_core::kind::KIND_FOLDER_STATE as i32)
+        .fetch_one(&mut *conn)
+        .await?;
+        Ok(found)
+    }
+
     /// Every address of a file kind written with one of `ids` as its `d`,
     /// deleted versions included (a deleted file still holds its id, §6.1),
     /// each once, as `kind:pubkey:d`. Unbounded by a page: one row per

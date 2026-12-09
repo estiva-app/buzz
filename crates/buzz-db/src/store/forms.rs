@@ -348,6 +348,22 @@ pub(crate) async fn refresh_current(tx: &mut AdmittedTx, kept_under: &[String]) 
 }
 
 impl crate::Db {
+    /// Every address of a first record holding the file `id`, oldest first:
+    /// a converted file's forms, its first form first, whose first record
+    /// starts its lines (§6.15). One address for a file never converted.
+    pub async fn file_form_addresses(
+        &self,
+        community: CommunityId,
+        id: &str,
+    ) -> Result<Vec<String>> {
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        form_addresses(&mut conn, community, id).await
+    }
+
     /// The ids of converted files with a form that is not current among the
     /// first records of `kinds` carrying, for each `(name, values)` in `tags`,
     /// one of `values`; newest first, at most `limit`. They are what the times

@@ -79,6 +79,15 @@ pub enum Code {
     /// A change to a team's visibility: an open team stays open and a private
     /// team private (SPEC §3.3).
     VisibilityKept,
+    /// A highlight's source is malformed: not one `part` naming a file by id
+    /// with its blocks, an `o` that is not that id, two quotes, or no single
+    /// `["e", <save>, "", "marked"]` pin; or a pin that is not one of the
+    /// source's saves (SPEC §6.1, TYPES `osnova.highlight`).
+    BadSource,
+    /// A highlight whose source not everyone who reads it can read: it is
+    /// filed outside its source's team, and its source is not read by the
+    /// whole company; or this relay holds no such source (SPEC §3.3).
+    SourceReaders,
 }
 
 impl Code {
@@ -108,6 +117,8 @@ impl Code {
             Self::FrontOfTeam => "front-of-team",
             Self::MembersOnly => "members-only",
             Self::VisibilityKept => "visibility-kept",
+            Self::BadSource => "bad-source",
+            Self::SourceReaders => "source-readers",
         }
     }
 
@@ -115,7 +126,9 @@ impl Code {
     /// `invalid` for a rule.
     pub const fn prefix(self) -> &'static str {
         match self {
-            Self::NotMember | Self::MembersOnly | Self::AgentNotAdmin => "restricted",
+            Self::NotMember | Self::MembersOnly | Self::AgentNotAdmin | Self::SourceReaders => {
+                "restricted"
+            }
             _ => "invalid",
         }
     }
@@ -152,6 +165,8 @@ impl Code {
             Self::FrontOfTeam,
             Self::MembersOnly,
             Self::VisibilityKept,
+            Self::BadSource,
+            Self::SourceReaders,
         ]
         .into_iter()
         .find(|code| {

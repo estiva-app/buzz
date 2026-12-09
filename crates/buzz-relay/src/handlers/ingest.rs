@@ -4195,12 +4195,42 @@ async fn ingest_event_inner(
         {
             return Err(IngestError::Rejected(reason));
         }
+        // A passage added to a highlight is in the file it was made from.
+        if let Some(reason) = crate::handlers::side_effects::highlight_sources_change_refusal(
+            tenant,
+            state,
+            &tag_lists(&event),
+        )
+        .await
+        .map_err(validation_error)?
+        {
+            return Err(IngestError::Rejected(reason));
+        }
     }
     if kind_u32 == KIND_NAMED_FILE {
         if let Some(reason) =
             buzz_core::fields::named_file_refusal(&tag_lists(&event), &event.content)
         {
             return Err(IngestError::Rejected(reason));
+        }
+        // A highlight and its sources are stored together or refused together.
+        let sources = buzz_core::fields::highlight_sources(&tag_lists(&event))
+            .map_err(IngestError::Rejected)?;
+        if let Some(sources) = sources {
+            let team = channel_id.ok_or_else(|| {
+                IngestError::Rejected(
+                    buzz_core::refusal::Code::SourceReaders
+                        .refuse("a highlight with sources is filed in a team"),
+                )
+            })?;
+            if let Some(reason) = crate::handlers::side_effects::highlight_source_refusal(
+                tenant, state, team, &sources,
+            )
+            .await
+            .map_err(validation_error)?
+            {
+                return Err(IngestError::Rejected(reason));
+            }
         }
     }
     if let Some(reason) = company_folder_archive_refusal(state, tenant.community(), &event).await? {

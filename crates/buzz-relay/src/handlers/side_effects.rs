@@ -805,10 +805,13 @@ pub(crate) async fn refuse_private_team_change(
         });
         if to_private
             && channel.visibility == buzz_core::channel::ChannelVisibility::Open.as_str()
-            && state
-                .db
-                .group_is_listed_or_placed(tenant.community(), channel_id)
-                .await?
+            // Boxed, so every 9002's future stays the size it was.
+            && Box::pin(
+                state
+                    .db
+                    .group_is_listed_or_placed(tenant.community(), channel_id),
+            )
+            .await?
         {
             anyhow::bail!(Code::VisibilityKept.refuse(
                 "a group a team lists a file from, or a project names as its team, stays open"
@@ -3255,7 +3258,7 @@ async fn apply_folder_command(
         .filter(|e| !current.iter().any(|c| c.is(e, &holders)))
         .cloned()
         .collect();
-    if let Some(reason) = other_room_refusal(tenant, state, channel_id, &added).await? {
+    if let Some(reason) = Box::pin(other_room_refusal(tenant, state, channel_id, &added)).await? {
         anyhow::bail!("{reason}: not applied");
     }
 

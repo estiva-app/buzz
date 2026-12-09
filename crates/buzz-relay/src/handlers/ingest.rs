@@ -9018,7 +9018,8 @@ mod postgres_tests {
                 .expect("sign");
             let (state, tenant, auth) = (state.clone(), tenant.clone(), http_auth(keys));
             async move {
-                match ingest_event(&state, &tenant, event, auth).await {
+                // Boxed, so the test keeps its stack small in a debug build.
+                match Box::pin(ingest_event(&state, &tenant, event, auth)).await {
                     Ok(result) => (result.accepted, result.message),
                     Err(error) => (false, format!("{error:?}")),
                 }
@@ -9065,7 +9066,7 @@ mod postgres_tests {
                 .expect("sign");
             let (state, tenant, auth) = (state.clone(), tenant.clone(), http_auth(&agent));
             async move {
-                match ingest_event(&state, &tenant, event, auth).await {
+                match Box::pin(ingest_event(&state, &tenant, event, auth)).await {
                     Ok(result) => (result.accepted, result.message),
                     Err(error) => (false, format!("{error:?}")),
                 }

@@ -2314,7 +2314,11 @@ async fn served_at(
             limit: Some(1),
             ..buzz_db::event::EventQuery::for_community(tenant.community())
         })
-        .await?;
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "reading the file a list names failed");
+            StoreUnavailable("error: the relay could not read the file a list names".into())
+        })?;
     Ok(found.into_iter().next())
 }
 
@@ -2403,6 +2407,17 @@ async fn plan_move(
     // writes in the source, can read. A topic is a `30840` address, or an id
     // this relay holds as one.
     let is_topic = |entry: &FolderEntry| topic_address_of(entry, &holders).is_some();
+    // But an id is a topic only to someone who could open it: one named by an
+    // id the relay holds as a topic the mover cannot open answers as a
+    // made-up id would, before `changed` could tell it exists.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-list-names-only-what-the-server-holds-and-you-could-read.md
+    let by_id: Vec<&FolderEntry> = named
+        .iter()
+        .filter(|n| n.tag != "a" && is_topic(n) && !from.iter().any(|e| e.is(n, &holders)))
+        .collect();
+    if !may_open_topics(tenant, state, event, &by_id, false, &holders).await? {
+        return Ok(Err(Code::NotMember.refuse(FILE_YOU_CANNOT_OPEN)));
+    }
     let plan = match buzz_core::listing::moved(&from, &to, named, is_topic, &holders) {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),

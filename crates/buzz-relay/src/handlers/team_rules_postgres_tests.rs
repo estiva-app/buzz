@@ -1472,7 +1472,8 @@ async fn a_listed_file_you_cannot_read_is_never_taken_off() {
 /// everything listed under it.
 /// Mutation: drop the `may_list` checks in `plan_move` → the private project
 /// lands on the target → RED; pass `true` for the listed entries → the dead
-/// project's move is refused → RED.
+/// project's move is refused → RED; drop the `by_id` check → a private
+/// team's topic named by id answers `changed` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_move_puts_on_the_target_only_what_the_mover_could_read() {
@@ -1508,6 +1509,11 @@ async fn a_move_puts_on_the_target_only_what_the_mover_could_read() {
     accepted(&send(&state, &tenant, &stranger, 30850, &hidden).await);
     let hidden = format!("30850:{}:{hidden_d}", stranger.public_key().to_hex());
     let issue = format!("30851:{me}:{}", Uuid::new_v4());
+    // A topic inside the private team, named by its id from an old link: it
+    // answers as the made-up issue does, never `changed` (Miky, 9 Dec).
+    let (secret_d, _) = new_topic(&state, &tenant, &stranger, &private.to_string()).await;
+    // One the mover can open, not listed by the source: `changed`, as before.
+    let (seen_d, _) = new_topic(&state, &tenant, &owner, &to).await;
 
     let lists = || async {
         (
@@ -1520,6 +1526,7 @@ async fn a_move_puts_on_the_target_only_what_the_mover_could_read() {
         ["a", hidden.as_str()],
         ["o", hidden_d.as_str()],
         ["a", issue.as_str()],
+        ["o", secret_d.as_str()],
     ] {
         let tags: [&[&str]; 3] = [&["from", &from], &["a", &topic], &extra];
         coded(
@@ -1528,6 +1535,12 @@ async fn a_move_puts_on_the_target_only_what_the_mover_could_read() {
         );
         assert_eq!(before, lists().await);
     }
+    let tags: [&[&str]; 3] = [&["from", &from], &["a", &topic], &["o", &seen_d]];
+    refused(
+        &command(&state, &tenant, &owner, &to, "move", &tags).await,
+        "invalid: changed: the team a move leaves does not list",
+    );
+    assert_eq!(before, lists().await);
 
     removed_before_the_close(&state, &tenant, &made.expect("made").event_id).await;
     let tags: [&[&str]; 3] = [&["from", &from], &["a", &topic], &["a", &dead]];

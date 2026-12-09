@@ -8153,10 +8153,10 @@ mod postgres_tests {
     /// with (`validation_error`); the ingest gates before it read the same
     /// table, so they are left out. Only the access check on the file's own
     /// team reads `channel_members` here, which fails: for a topic in
-    /// `may_open_topics`, for a project in `may_read_homes`.
+    /// `may_open_topics`, for a project in `may_list`.
     /// Mutation: map every validation error through `rule_refusal` → the
     /// client is told `error: database error…` as a refusal → RED; answer a
-    /// failed lookup in `may_read_homes` as `Ok(false)` → the project is
+    /// failed lookup in `may_list` as `Ok(false)` → the project is
     /// refused `not-member` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]

@@ -404,10 +404,21 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     );
 
     // An address with the topic's id but another kind, or another author,
-    // is another entry: it absorbs no add by id, and once the topic is
-    // deleted (a live one leaves only by moving), a remove by id takes the
-    // topic off and leaves it.
+    // names no file the relay can hold (one id, one file), so it is not
+    // listed at all (PRI-10); once the topic is deleted (a live one leaves
+    // only by moving), a remove by id takes the topic off.
     let planted = format!("30851:{}:{d}", owner.public_key().to_hex());
+    coded(
+        &send(
+            &state,
+            &tenant,
+            &outsider,
+            1852,
+            &[&["h", &h], &["op", "add"], &["a", &planted]],
+        )
+        .await,
+        "restricted: not-member: you may list only a file you can open",
+    );
     // A topic address under another author that the relay holds nothing at
     // is not listed at all (TEA-9).
     let stranger = format!("30840:{}:{d}", outsider.public_key().to_hex());
@@ -420,14 +431,9 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
             &[&["h", &h], &["op", "add"], &["a", &stranger]],
         )
         .await,
-        "restricted: not-member: you may list only a topic you can open",
+        "restricted: not-member: you may list only a file you can open",
     );
     for (keys, kind, tags) in [
-        (
-            &outsider,
-            1852,
-            vec![vec!["op", "add"], vec!["a", &planted]],
-        ),
         (&outsider, 1852, vec![vec!["op", "add"], vec!["o", &d]]),
         (&outsider, 1852, vec![vec!["op", "remove"], vec!["o", &d]]),
     ] {
@@ -442,10 +448,7 @@ async fn only_members_mark_and_the_listing_keeps_the_mark() {
     }
     assert_eq!(
         entries(listing().await),
-        vec![
-            vec!["a".to_string(), other.clone()],
-            vec!["a".to_string(), planted.clone()],
-        ]
+        vec![vec!["a".to_string(), other.clone()]]
     );
 }
 
@@ -522,7 +525,7 @@ async fn a_topic_is_listed_by_one_team() {
     let (h1, h2) = (first.to_string(), second.to_string());
     let d = Uuid::new_v4().to_string();
     let topic = format!("30840:{}:{d}", owner.public_key().to_hex());
-    let issue = format!("30851:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let issue = new_file(&state, &tenant, &owner, 30851, &h1).await;
     accepted(
         &send(
             &state,
@@ -735,6 +738,22 @@ async fn new_topic_with_root(
     (d, address, made.expect("made").event_id)
 }
 
+/// A new file of `kind` (a project, an issue, a page) made in `h`, and its
+/// address: a list names only a file the relay holds (PRI-10), so a test lists
+/// one it has made.
+pub(crate) async fn new_file(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    kind: u16,
+    h: &str,
+) -> String {
+    let d = Uuid::new_v4().to_string();
+    let tags: [&[&str]; 3] = [&["d", &d], &["h", h], &["title", "file"]];
+    accepted(&send(state, tenant, keys, kind, &tags).await);
+    format!("{kind}:{}:{d}", keys.public_key().to_hex())
+}
+
 /// The topic whose first record is `id` (hex), removed for good the old way,
 /// by a `kind:5` from before every file was kept in order: the relay soft
 /// deleted its first record. A `kind:5` naming a topic is refused since
@@ -781,7 +800,7 @@ async fn a_topic_leaves_a_team_only_by_moving() {
     let other = create_team(&state, &tenant, &owner, &[]).await;
     let h = team.to_string();
     let (d, topic, root) = new_topic_with_root(&state, &tenant, &owner, &h).await;
-    let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let project = new_file(&state, &tenant, &owner, 30850, &h).await;
     for entry in [["a", topic.as_str()], ["a", project.as_str()]] {
         accepted(&command(&state, &tenant, &owner, &h, "add", &[&entry]).await);
     }
@@ -1064,7 +1083,7 @@ async fn an_archived_team_keeps_its_topics() {
 
     // A project still goes into it (pending Miky), and moves out of it and
     // back in (§6.5: an archived team keeps only its topics).
-    let project = format!("30850:{}:{}", owner.public_key().to_hex(), Uuid::new_v4());
+    let project = new_file(&state, &tenant, &owner, 30850, &h).await;
     accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &project]]).await);
     let out: [&[&str]; 2] = [&["from", &h], &["a", &project]];
     accepted(&command(&state, &tenant, &owner, &h_other, "move", &out).await);
@@ -1239,7 +1258,7 @@ async fn a_topic_you_cannot_open_is_never_listed() {
     );
     // An id the relay holds no file at answers as a hidden topic's id does.
     let unknown = Uuid::new_v4().to_string();
-    let want = "restricted: not-member: you may list only a topic you can open";
+    let want = "restricted: not-member: you may list only a file you can open";
     for (op, entry) in [
         ("add", ["a", hidden.as_str()]),
         ("add", ["o", hidden_d.as_str()]),
@@ -1312,7 +1331,7 @@ async fn a_topic_you_cannot_open_is_never_listed() {
 /// member is told `other-room` (record
 /// a-refusal-starts-with-a-reason-code-every-app-reads: an access refusal
 /// comes first).
-/// Mutation: drop `may_read_homes` in `validate_folder_command` → the
+/// Mutation: drop `may_list` in `validate_folder_command` → the
 /// outsider is told `other-room` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -1331,7 +1350,7 @@ async fn a_file_inside_a_private_team_is_unknown_to_someone_outside() {
     for id in [&d, &unknown] {
         coded(
             &command(&state, &tenant, &owner, &h, "add", &[&["o", id]]).await,
-            "restricted: not-member: you may list only a topic you can open",
+            "restricted: not-member: you may list only a file you can open",
         );
     }
     coded(
@@ -1346,6 +1365,191 @@ async fn a_file_inside_a_private_team_is_unknown_to_someone_outside() {
         .await,
         "invalid: other-room: ",
     );
+}
+
+/// A list names only what the relay holds and the signer could read, whatever
+/// its kind (PRI-10; record
+/// a-teams-list-names-only-what-the-server-holds-and-you-could-read): a made-up
+/// project, page or other address, a project inside a private team, and
+/// somebody's author-only reminder all get the one `not-member` answer, in an
+/// `add` or a `set`, and the list stays empty. A project the signer can read
+/// lands, and a made-up address can still be removed.
+/// Mutation: pass an unheld entry in `may_list` → the made-up project lands →
+/// RED; drop the `event_visible_to_reader` check → the reminder lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn what_the_relay_does_not_hold_or_you_could_not_read_is_never_listed() {
+    let (state, tenant, owner, stranger, team) = team("list-holds").await;
+    let h = team.to_string();
+    let them = stranger.public_key().to_hex();
+    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
+    let open = create_team(&state, &tenant, &stranger, &[]).await;
+    let project_in = |group: Uuid| {
+        let d = Uuid::new_v4().to_string();
+        (d.clone(), format!("30850:{them}:{d}"), group.to_string())
+    };
+    let (hidden_d, hidden, private_h) = project_in(private);
+    let (seen_d, seen, open_h) = project_in(open);
+    for (d, h) in [(&hidden_d, &private_h), (&seen_d, &open_h)] {
+        let tags: [&[&str]; 3] = [&["d", d], &["name", "project"], &["h", h]];
+        accepted(&send(&state, &tenant, &stranger, 30850, &tags).await);
+    }
+    let reminder = signed(&stranger, 30300, &[&["d", "r1"]]);
+    let mut auth = http_auth(&stranger);
+    if let crate::handlers::ingest::IngestAuth::Http { scopes, .. } = &mut auth {
+        scopes.push(buzz_auth::Scope::UsersWrite);
+    }
+    accepted(&ingest_event(&state, &tenant, reminder, auth).await);
+
+    let made_up = |kind: &str| format!("{kind}:{them}:{}", Uuid::new_v4());
+    let (project, page, other) = (made_up("30850"), made_up("30842"), made_up("30023"));
+    let reminder = format!("30300:{them}:r1");
+    let want = "restricted: not-member: you may list only a file you can open";
+    for (op, address) in [
+        ("add", &project),
+        ("set", &project),
+        ("add", &page),
+        ("add", &other),
+        ("add", &hidden),
+        ("set", &hidden),
+        ("add", &reminder),
+    ] {
+        coded(
+            &command(&state, &tenant, &owner, &h, op, &[&["a", address]]).await,
+            want,
+        );
+    }
+    assert!(entries(&state, &tenant, team).await.is_empty());
+    accepted(&command(&state, &tenant, &owner, &h, "remove", &[&["a", &project]]).await);
+    accepted(&command(&state, &tenant, &owner, &h, "add", &[&["a", &seen]]).await);
+    assert_eq!(entries(&state, &tenant, team).await.len(), 1);
+}
+
+/// A listed project the signer cannot read is never taken off, by a `remove`
+/// or by a `set` leaving it out, as for a topic (PRI-10): the list does not
+/// change.
+/// Mutation: drop the `gone` check of `may_list` in `list_change_refusal` →
+/// the remove lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_listed_file_you_cannot_read_is_never_taken_off() {
+    let (state, tenant, owner, stranger, team) = team("take-off-hidden").await;
+    let h = team.to_string();
+    // A group with no list, listed while open, then made private (the way
+    // `list_a_hidden_topic` takes): a project inside it is on the team's list.
+    let group = create_channel(&state, &tenant, &stranger, &[])
+        .await
+        .to_string();
+    let d = Uuid::new_v4().to_string();
+    let project: [&[&str]; 3] = [&["d", &d], &["name", "project"], &["h", &group]];
+    accepted(&send(&state, &tenant, &stranger, 30850, &project).await);
+    let stranger_hex = stranger.public_key().to_hex();
+    let add: [&[&str]; 2] = [&["h", &h], &["p", &stranger_hex]];
+    accepted(&send(&state, &tenant, &owner, 9000, &add).await);
+    let address = format!("30850:{stranger_hex}:{d}");
+    accepted(&command(&state, &tenant, &stranger, &h, "add", &[&["a", &address]]).await);
+    let private: [&[&str]; 2] = [&["h", &group], &["visibility", "private"]];
+    accepted(&send(&state, &tenant, &stranger, 9002, &private).await);
+
+    let listed = entries(&state, &tenant, team).await;
+    let want = "restricted: not-member: you may list only a file you can open";
+    coded(
+        &command(&state, &tenant, &owner, &h, "remove", &[&["a", &address]]).await,
+        want,
+    );
+    coded(
+        &command(&state, &tenant, &owner, &h, "set", &[]).await,
+        want,
+    );
+    assert_eq!(listed, entries(&state, &tenant, team).await);
+}
+
+/// A move puts on the target only what the mover could read (PRI-10, found at
+/// the review of estiva-docs#552): naming a listed topic plus a private
+/// team's project (by address or id), or a made-up issue, is refused
+/// `not-member` and changes neither list. A project the source lists that the
+/// relay no longer serves still moves with the topic, so a page moves with
+/// everything listed under it.
+/// Mutation: drop the `may_list` checks in `plan_move` → the private project
+/// lands on the target → RED; pass `true` for the listed entries → the dead
+/// project's move is refused → RED; drop the `by_id` check → a private
+/// team's topic named by id answers `changed` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_move_puts_on_the_target_only_what_the_mover_could_read() {
+    let (state, tenant, owner, stranger, source) = team("move-holds").await;
+    let target = create_team(&state, &tenant, &owner, &[]).await;
+    let (from, to) = (source.to_string(), target.to_string());
+    let me = owner.public_key().to_hex();
+    let (_, topic) = new_topic(&state, &tenant, &owner, &from).await;
+    let dead_d = Uuid::new_v4().to_string();
+    let dead: [&[&str]; 3] = [&["d", &dead_d], &["name", "project"], &["h", &from]];
+    let made = send(&state, &tenant, &owner, 30850, &dead).await;
+    accepted(&made);
+    let dead = format!("30850:{me}:{dead_d}");
+    accepted(
+        &command(
+            &state,
+            &tenant,
+            &owner,
+            &from,
+            "add",
+            &[&["a", &topic], &["a", &dead]],
+        )
+        .await,
+    );
+
+    let private = create_team(&state, &tenant, &stranger, &[&["visibility", "private"]]).await;
+    let hidden_d = Uuid::new_v4().to_string();
+    let hidden: [&[&str]; 3] = [
+        &["d", &hidden_d],
+        &["name", "project"],
+        &["h", &private.to_string()],
+    ];
+    accepted(&send(&state, &tenant, &stranger, 30850, &hidden).await);
+    let hidden = format!("30850:{}:{hidden_d}", stranger.public_key().to_hex());
+    let issue = format!("30851:{me}:{}", Uuid::new_v4());
+    // A topic inside the private team, named by its id from an old link: it
+    // answers as the made-up issue does, never `changed` (Miky, 9 Dec).
+    let (secret_d, _) = new_topic(&state, &tenant, &stranger, &private.to_string()).await;
+    // One the mover can open, not listed by the source: `changed`, as before.
+    let (seen_d, _) = new_topic(&state, &tenant, &owner, &to).await;
+
+    let lists = || async {
+        (
+            entries(&state, &tenant, source).await,
+            entries(&state, &tenant, target).await,
+        )
+    };
+    let before = lists().await;
+    for extra in [
+        ["a", hidden.as_str()],
+        ["o", hidden_d.as_str()],
+        ["a", issue.as_str()],
+        ["o", secret_d.as_str()],
+    ] {
+        let tags: [&[&str]; 3] = [&["from", &from], &["a", &topic], &extra];
+        coded(
+            &command(&state, &tenant, &owner, &to, "move", &tags).await,
+            "restricted: not-member: you may list only a file you can open",
+        );
+        assert_eq!(before, lists().await);
+    }
+    let tags: [&[&str]; 3] = [&["from", &from], &["a", &topic], &["o", &seen_d]];
+    refused(
+        &command(&state, &tenant, &owner, &to, "move", &tags).await,
+        "invalid: changed: the team a move leaves does not list",
+    );
+    assert_eq!(before, lists().await);
+
+    removed_before_the_close(&state, &tenant, &made.expect("made").event_id).await;
+    let tags: [&[&str]; 3] = [&["from", &from], &["a", &topic], &["a", &dead]];
+    accepted(&command(&state, &tenant, &owner, &to, "move", &tags).await);
+    let (left, arrived) = lists().await;
+    assert!(left.is_empty(), "{left:?}");
+    for address in [&topic, &dead] {
+        assert!(arrived.iter().any(|t| &t[1] == address), "{arrived:?}");
+    }
 }
 
 /// With no Company team marked, a topic made outside any team is listed
@@ -1571,7 +1775,7 @@ async fn a_set_never_takes_off_a_topic_you_cannot_open() {
     let listed = entries(&state, &tenant, team).await;
     coded(
         &command(&state, &tenant, &owner, &team.to_string(), "set", &[]).await,
-        "restricted: not-member: you may list only a topic you can open",
+        "restricted: not-member: you may list only a file you can open",
     );
     assert_eq!(listed, entries(&state, &tenant, team).await);
 }
@@ -1595,7 +1799,7 @@ async fn a_topic_you_cannot_open_never_moves() {
     let tags: [&[&str]; 2] = [&["from", &team.to_string()], &["o", &hidden_d]];
     coded(
         &command(&state, &tenant, &owner, &other.to_string(), "move", &tags).await,
-        "restricted: not-member: you may list only a topic you can open",
+        "restricted: not-member: you may list only a file you can open",
     );
     assert_eq!(before, lists().await);
 }

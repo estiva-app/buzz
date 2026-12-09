@@ -9,6 +9,18 @@ use crate::handlers::group_state_postgres_tests::{
     community, create_channel, edit_channel, http_auth, state,
 };
 use crate::handlers::ingest::ingest_event;
+use crate::handlers::team_rules_postgres_tests::{accepted, send};
+
+/// An article by `keys` at `d`, so a list can name it: a list names only a
+/// file the relay holds (PRI-10).
+async fn article(
+    state: &std::sync::Arc<crate::state::AppState>,
+    tenant: &buzz_core::TenantContext,
+    keys: &Keys,
+    d: &str,
+) {
+    accepted(&send(state, tenant, keys, 30023, &[&["d", d], &["title", "doc"]]).await);
+}
 
 /// Count stored events of `kind` in `channel_id`.
 async fn count_kind(
@@ -389,6 +401,7 @@ async fn folder_command_refuses_a_name_and_a_dm() {
     let state = state().await;
     let tenant = community(&state, "folder-command-refusals").await;
     let owner = Keys::generate();
+    article(&state, &tenant, &owner, "doc").await;
     let folder = create_channel(&state, &tenant, &owner, &[]).await;
     let command = |channel: Uuid, extra: &[&str]| {
         let mut tags = vec![
@@ -467,6 +480,9 @@ async fn only_owners_and_admins_start_a_folder_listing() {
     let tenant = community(&state, "folder-listing-starter").await;
     let owner = Keys::generate();
     let member = Keys::generate();
+    for (keys, d) in [(&member, "a"), (&owner, "b"), (&member, "c"), (&owner, "d")] {
+        article(&state, &tenant, keys, d).await;
+    }
     let group = create_channel(&state, &tenant, &owner, &[]).await;
     // The member joins: before its listing the group is no team, so nobody
     // may add them (a 9000 goes into a team only).

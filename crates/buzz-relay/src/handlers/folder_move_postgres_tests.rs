@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::handlers::group_state_postgres_tests::{
     community, create_team, group_state_tags, state,
 };
-use crate::handlers::team_rules_postgres_tests::{accepted, refused, send};
+use crate::handlers::team_rules_postgres_tests::{accepted, new_file, refused, send};
 use crate::state::AppState;
 
 /// A signed event no other in the test shares an id with: one key signing
@@ -92,7 +92,7 @@ async fn teams(label: &str) -> Teams {
         topics.push(format!("30840:{pk}:{d}"));
     }
     let (topic, space) = (topics[0].clone(), topics[1].clone());
-    let project = format!("30850:{pk}:{}", Uuid::new_v4());
+    let project = new_file(&state, &tenant, &owner, 30850, &h).await;
     accepted(
         &send(
             &state,
@@ -144,7 +144,8 @@ async fn a_move_changes_both_listings_in_one_command() {
         project,
     } = teams("folder-move").await;
     let (h, source) = (to.to_string(), from.to_string());
-    let issue = Uuid::new_v4().to_string();
+    let issue = new_file(&state, &tenant, &owner, 30851, &source).await;
+    let issue = issue.rsplit(':').next().unwrap_or_default().to_string();
 
     let moving = signed(
         &owner,
@@ -342,8 +343,8 @@ async fn a_move_refused_under_the_lock_reaches_the_mover_and_stores_nothing() {
 /// carry another team's topic onto a second list. Each is refused and stores
 /// nothing.
 /// Mutations: drop the `source == target` check → the move to itself is
-/// accepted → RED; fold an `a` with an `o` by its `d` alone → the planted
-/// address counts as listing the topic and it lands on the target → RED.
+/// accepted → RED; let a list name an address the relay holds nothing at →
+/// the planted address is listed → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_move_names_two_teams_and_a_planted_address_of_a_topic() {
@@ -382,10 +383,11 @@ async fn a_move_names_two_teams_and_a_planted_address_of_a_topic() {
         )
         .await,
     );
-    // Listed here under an address with the topic's id and another kind: not
-    // the topic, so the source does not list the topic named by its id.
+    // An address with the topic's id and another kind names no file the
+    // relay holds, so it is not listed at all (PRI-10); the source does not
+    // list the topic named by its id.
     let planted = format!("30851:{pk}:{d}");
-    accepted(
+    refused(
         &send(
             &state,
             &tenant,
@@ -394,6 +396,7 @@ async fn a_move_names_two_teams_and_a_planted_address_of_a_topic() {
             &[&["h", &source], &["op", "add"], &["a", &planted]],
         )
         .await,
+        "you may list only a file you can open",
     );
 
     // Out of the team that lists the project and back into it, `from`

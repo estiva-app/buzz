@@ -1845,13 +1845,14 @@ pub(crate) async fn validate_folder_command(
     // someone outside a private team that a topic exists inside it: a topic
     // they cannot open answers as one that does not exist.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
-    // The same holds for a project, an issue or a page named by an id the
-    // relay holds: its group is read as a topic's is.
+    // The same holds for anything else a list names, whatever its kind: one
+    // the relay does not hold, or one the signer could not read, answers
+    // alike.
     let listed: Vec<&FolderEntry> = added.iter().collect();
     if !may_open_topics(tenant, state, event, &listed, true, &holders).await?
-        || !may_read_homes(tenant, state, event, &added, &holders).await?
+        || !may_list(tenant, state, event, &listed, true, &holders).await?
     {
-        anyhow::bail!(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN));
+        anyhow::bail!(Code::NotMember.refuse(FILE_YOU_CANNOT_OPEN));
     }
     if let Some(reason) = other_room_refusal(tenant, state, channel_id, &added).await? {
         anyhow::bail!("{reason}");
@@ -2210,26 +2211,49 @@ async fn other_room_refusal(
     Ok(None)
 }
 
-/// Whether the signer of `event` reads the group each of `entries` is stored
-/// in, whatever the file's kind: as a member, or because the group is open
-/// (a private team's front is). A file the relay holds in no group, or does
-/// not hold, is left to the rules that follow.
-async fn may_read_homes(
+/// Whether the signer of `event` could read everything `entries` name that is
+/// not a topic (topics answer to [`may_open_topics`]), whatever its kind: the
+/// server holds it, and the signer could fetch it themselves, by the read rule
+/// every read path uses ([`super::req::event_visible_to_reader`]: an
+/// author-only event answers anyone else as missing) and as a reader of the
+/// group it is stored in. An entry the server holds nothing at, by address or
+/// by an id held at no address it still serves, is refused when
+/// `unheld_refused` (what a command newly lists) and passed otherwise (what
+/// the list already shows, so a dead entry can still be taken off or moved).
+/// SPEC §3.3.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-list-names-only-what-the-server-holds-and-you-could-read.md
+async fn may_list(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
-    entries: &[FolderEntry],
+    entries: &[&FolderEntry],
+    unheld_refused: bool,
     holders: &buzz_core::listing::Holders,
 ) -> anyhow::Result<bool> {
+    let signer = event.pubkey.to_bytes();
     let mut homes = Vec::new();
     for entry in entries {
+        if topic_address_of(entry, holders).is_some() {
+            continue;
+        }
         let address = match entry.tag.as_str() {
             "a" => Some(entry.value.as_str()),
             _ => holders.address_of(&entry.value),
         };
-        if let Some(address) = address {
-            homes.extend(stored_home_of(tenant, state, address).await?);
+        let held = match address {
+            Some(address) => served_at(tenant, state, address).await?,
+            None => None,
+        };
+        let Some(held) = held else {
+            if unheld_refused {
+                return Ok(false);
+            }
+            continue;
+        };
+        if !super::req::event_visible_to_reader(&held.event, &signer) {
+            return Ok(false);
         }
+        homes.extend(held.channel_id);
     }
     homes.sort_unstable();
     homes.dedup();
@@ -2261,6 +2285,19 @@ async fn stored_home_of(
     state: &Arc<AppState>,
     address: &str,
 ) -> anyhow::Result<Option<Uuid>> {
+    Ok(served_at(tenant, state, address)
+        .await?
+        .and_then(|stored| stored.channel_id))
+}
+
+/// The event this relay still serves at `address` (`<kind>:<pubkey>:<d>`):
+/// a file deleted by its own field is still served; a row removed for good
+/// is not.
+async fn served_at(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+) -> anyhow::Result<Option<StoredEvent>> {
     let mut parts = address.splitn(3, ':');
     let (Some(kind), Some(author), Some(d)) = (parts.next(), parts.next(), parts.next()) else {
         return Ok(None);
@@ -2277,8 +2314,12 @@ async fn stored_home_of(
             limit: Some(1),
             ..buzz_db::event::EventQuery::for_community(tenant.community())
         })
-        .await?;
-    Ok(found.first().and_then(|stored| stored.channel_id))
+        .await
+        .map_err(|e| {
+            warn!(error = %e, "reading the file a list names failed");
+            StoreUnavailable("error: the relay could not read the file a list names".into())
+        })?;
+    Ok(found.into_iter().next())
 }
 
 /// Refuse a group that is never a Folder: a DM, a workflow or system channel.
@@ -2366,6 +2407,17 @@ async fn plan_move(
     // writes in the source, can read. A topic is a `30840` address, or an id
     // this relay holds as one.
     let is_topic = |entry: &FolderEntry| topic_address_of(entry, &holders).is_some();
+    // But an id is a topic only to someone who could open it: one named by an
+    // id the relay holds as a topic the mover cannot open answers as a
+    // made-up id would, before `changed` could tell it exists.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-list-names-only-what-the-server-holds-and-you-could-read.md
+    let by_id: Vec<&FolderEntry> = named
+        .iter()
+        .filter(|n| n.tag != "a" && is_topic(n) && !from.iter().any(|e| e.is(n, &holders)))
+        .collect();
+    if !may_open_topics(tenant, state, event, &by_id, false, &holders).await? {
+        return Ok(Err(Code::NotMember.refuse(FILE_YOU_CANNOT_OPEN)));
+    }
     let plan = match buzz_core::listing::moved(&from, &to, named, is_topic, &holders) {
         Ok(plan) => plan,
         Err(reason) => return Ok(Err(reason)),
@@ -2373,9 +2425,30 @@ async fn plan_move(
     // Every topic named is now one the source lists. A move lists it on the
     // target, so the mover must be able to open it, as for an add.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
+    // So must every other file it names, whatever its kind: one the source
+    // lists moves even when the relay no longer holds it, so a page moves
+    // with everything listed under it; one the source does not list is put
+    // on the target only when the relay holds it.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-teams-list-names-only-what-the-server-holds-and-you-could-read.md
     let moving: Vec<&FolderEntry> = named.iter().collect();
-    if !may_open_topics(tenant, state, event, &moving, false, &holders).await? {
-        return Ok(Err(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN)));
+    let (listed, unlisted): (Vec<&FolderEntry>, Vec<&FolderEntry>) = moving
+        .iter()
+        .partition(|n| from.iter().any(|e| e.is(n, &holders)));
+    if !may_open_topics(tenant, state, event, &moving, false, &holders).await?
+        || !may_list(tenant, state, event, &listed, false, &holders).await?
+        || !may_list(tenant, state, event, &unlisted, true, &holders).await?
+    {
+        return Ok(Err(Code::NotMember.refuse(FILE_YOU_CANNOT_OPEN)));
+    }
+    // Then, as for an add, a file stored in a private team never goes on an
+    // open team's list.
+    let arriving: Vec<FolderEntry> = named
+        .iter()
+        .filter(|n| !to.iter().any(|e| e.is(n, &holders)))
+        .cloned()
+        .collect();
+    if let Some(reason) = other_room_refusal(tenant, state, target, &arriving).await? {
+        return Ok(Err(reason));
     }
     // An archived team keeps its topics: none moves into or out of it, while
     // a project or an issue still does (§6.5).
@@ -2501,10 +2574,10 @@ fn team_archived(team: Uuid) -> String {
     Code::Archived.refuse(format_args!("team {team} {TEAM_ARCHIVED}"))
 }
 
-/// The refusal of an `add`, `set` or `remove` naming a topic the signer
-/// cannot open, or (an `add` or `set`) a topic address the relay holds
-/// nothing at: one answer for both, so it never tells whether a topic exists.
-const TOPIC_YOU_CANNOT_OPEN: &str = "you may list only a topic you can open";
+/// The refusal of an `add`, `set`, `remove` or `move` naming a file the signer
+/// cannot open, of any kind, or one it newly lists that the relay holds
+/// nothing at: one answer for both, so it never tells whether a file exists.
+const FILE_YOU_CANNOT_OPEN: &str = "you may list only a file you can open";
 
 /// The refusal of a first listing of a topic made outside any team, on a
 /// relay with no Company team, by somebody who is not its author.
@@ -2624,12 +2697,15 @@ async fn list_change_refusal(
     // The access refusal comes first, so no later answer tells the signer
     // anything about a topic they cannot open.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-refusal-starts-with-a-reason-code-every-app-reads.md
-    // What a command lists must be a topic the signer can open, and so must
-    // what it takes off (a `remove`, or a `set` leaving it out).
+    // What a command lists must be a file the signer can open, and so must
+    // what it takes off (a `remove`, or a `set` leaving it out), whatever its
+    // kind.
     if !may_open_topics(tenant, state, event, &new, true, holders).await?
         || !may_open_topics(tenant, state, event, &gone, false, holders).await?
+        || !may_list(tenant, state, event, &new, true, holders).await?
+        || !may_list(tenant, state, event, &gone, false, holders).await?
     {
-        return Ok(Some(Code::NotMember.refuse(TOPIC_YOU_CANNOT_OPEN)));
+        return Ok(Some(Code::NotMember.refuse(FILE_YOU_CANNOT_OPEN)));
     }
     let changed: Vec<&FolderEntry> = named.iter().chain(gone.iter().copied()).collect();
     if archive_keeps(tenant, state, &changed, holders).await?

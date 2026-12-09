@@ -859,7 +859,14 @@ pub fn highlight_source(tags: &[Vec<String>]) -> Result<Option<HighlightSource>,
     };
     let file = part.get(1).map(String::as_str).unwrap_or_default();
     let blocks = part.get(2..).unwrap_or_default();
-    if !is_file_id(file) || blocks.is_empty() || blocks.iter().any(String::is_empty) {
+    // A block id is SPEC §13.6.1's `[A-Za-z0-9_-]{1,64}`, so every reader keeps
+    // the run the relay stored.
+    let block_id = |b: &String| {
+        (1..=64).contains(&b.len())
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    };
+    if !is_file_id(file) || blocks.is_empty() || !blocks.iter().all(block_id) {
         return bad("a part names its file by id and lists at least one block");
     }
     if ids != [file] {
@@ -956,6 +963,10 @@ mod highlight_source_tests {
                 ]),
             ),
             ("no blocks", sourced(&[&["o", PAGE], &["part", PAGE], pin])),
+            (
+                "a block id no reader keeps",
+                sourced(&[&["o", PAGE], &["part", PAGE, "b 1"], pin]),
+            ),
             ("no o", sourced(&[&["part", PAGE, "b1"], pin])),
             (
                 "another o",

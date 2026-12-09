@@ -4205,7 +4205,13 @@ async fn ingest_event_inner(
         // A highlight and its source are stored together or refused together.
         let source = buzz_core::fields::highlight_source(&tag_lists(&event))
             .map_err(IngestError::Rejected)?;
-        if let (Some(source), Some(team)) = (source, channel_id) {
+        if let Some(source) = source {
+            let team = channel_id.ok_or_else(|| {
+                IngestError::Rejected(
+                    buzz_core::refusal::Code::SourceReaders
+                        .refuse("a highlight with a source is filed in a team"),
+                )
+            })?;
             if let Some(reason) = crate::handlers::side_effects::highlight_source_refusal(
                 tenant, state, team, &source,
             )

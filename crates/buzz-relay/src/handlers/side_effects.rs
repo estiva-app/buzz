@@ -1932,8 +1932,24 @@ pub(crate) async fn highlight_source_refusal(
     let Some((root_id, home)) = stored_root_of(tenant, state, &address).await? else {
         return Ok(unreadable());
     };
-    if home != channel_id && room_of(tenant, state, home).await? == Room::Inside {
-        return Ok(unreadable());
+    if home != channel_id {
+        // A deleted team answers as a missing file does, so the refusal never
+        // says a file exists or names its team.
+        let inside = match room_of(tenant, state, home).await {
+            Ok(room) => room == Room::Inside,
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<buzz_db::DbError>(),
+                    Some(buzz_db::DbError::ChannelNotFound(_))
+                ) =>
+            {
+                true
+            }
+            Err(e) => return Err(e),
+        };
+        if inside {
+            return Ok(unreadable());
+        }
     }
     if source.pin == root_id {
         return Ok(None);
@@ -1947,16 +1963,23 @@ pub(crate) async fn highlight_source_refusal(
         }
         Err(_) => None,
     };
+    // A save is a change of the source's text (SPEC §6.10): its one `field`, or
+    // one of its `set`s, is `description`. A title change holds no passage.
     let saves_it = pin.is_some_and(|stored| {
-        u32::from(stored.event.kind.as_u16()) == buzz_core::kind::KIND_LL_CHANGE
-            && stored.event.tags.iter().any(|t| {
+        let tag = |name: &str, value: &str| {
+            stored.event.tags.iter().any(|t| {
                 let v = t.as_slice();
-                v.first().is_some_and(|n| n == "a") && v.get(1) == Some(&address)
+                v.first().is_some_and(|n| n == name) && v.get(1).is_some_and(|x| x == value)
             })
+        };
+        u32::from(stored.event.kind.as_u16()) == buzz_core::kind::KIND_LL_CHANGE
+            && tag("a", &address)
+            && (tag("field", "description") || tag("set", "description"))
     });
     Ok((!saves_it).then(|| {
-        Code::BadSource
-            .refuse("a highlight pins a save of its source: its first record or a change of it")
+        Code::BadSource.refuse(
+            "a highlight pins a save of its source: its first record or a change of its text",
+        )
     }))
 }
 

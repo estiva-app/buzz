@@ -151,11 +151,24 @@ async fn a_highlight_is_read_by_no_one_who_cannot_open_its_source() {
         Err(e) => format!("{e:?}"),
     };
     assert_eq!(reason(&missing), reason(&from_open));
+    // A page whose team was deleted answers the same: no team id, no existence.
+    // Mutation: let `room_of`'s ChannelNotFound through → "channel not found" → RED.
+    let gone = create_team(&state, &tenant, &owner, &[]).await;
+    let (gone_page, _, gone_save) = page(&state, &tenant, &owner, gone).await;
+    assert!(state
+        .db
+        .soft_delete_channel(tenant.community(), gone)
+        .await
+        .expect("delete team"));
+    let deleted = mark(&state, &tenant, &owner, open, &gone_page, &gone_save).await;
+    assert_eq!(reason(&deleted), reason(&from_open));
 }
 
-/// A highlight pins one of its source's saves: another page's save, or an
-/// id the relay holds nothing at, is refused `bad-source`.
-/// Mutation: skip the pin check → both land → RED.
+/// A highlight pins one of its source's saves: another page's save, a change
+/// of the page that is not its text, or an id the relay holds nothing at, is
+/// refused `bad-source`.
+/// Mutation: skip the pin check → all land → RED. Mutation: drop the
+/// `description` test → the title change lands → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_highlight_pins_a_save_of_its_own_source() {
@@ -163,9 +176,49 @@ async fn a_highlight_pins_a_save_of_its_own_source() {
     let tenant = community(&state, "highlight-source-pin").await;
     let owner = Keys::generate();
     let open = create_team(&state, &tenant, &owner, &[]).await;
-    let (page_a, _, save_a) = page(&state, &tenant, &owner, open).await;
+    let (page_a, root_a, save_a) = page(&state, &tenant, &owner, open).await;
     let (page_b, _, _) = page(&state, &tenant, &owner, open).await;
     accepted(&mark(&state, &tenant, &owner, open, &page_a, &save_a).await);
+    let renamed = send(
+        &state,
+        &tenant,
+        &owner,
+        1851,
+        &[
+            &[
+                "a",
+                &format!("30842:{}:{page_a}", owner.public_key().to_hex()),
+            ],
+            &["field", "title"],
+            &["value", "renamed"],
+            &["h", &open.to_string()],
+            &[
+                "ts",
+                // The last millisecond of this second: after the page's first
+                // record, and agreeing with the change's `created_at`.
+                &nostr::Timestamp::now()
+                    .as_secs()
+                    .saturating_mul(1000)
+                    .saturating_add(999)
+                    .to_string(),
+            ],
+            &["prev", &root_a],
+        ],
+    )
+    .await;
+    accepted(&renamed);
+    coded(
+        &mark(
+            &state,
+            &tenant,
+            &owner,
+            open,
+            &page_a,
+            &renamed.expect("stored").event_id,
+        )
+        .await,
+        "invalid: bad-source: a highlight pins a save of its source",
+    );
     coded(
         &mark(&state, &tenant, &owner, open, &page_b, &save_a).await,
         "invalid: bad-source: a highlight pins a save of its source",

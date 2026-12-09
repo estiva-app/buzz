@@ -3672,6 +3672,23 @@ async fn handle_agent_profile(
     Ok(())
 }
 
+/// The owner a profile's NIP-OA `auth` tag proves, as the apps read it: one
+/// `["auth", owner, "", sig]` with no conditions, whose signature by the owner
+/// over this agent's key verifies. Anything else names nobody.
+fn profile_owner(event: &Event) -> Option<nostr::PublicKey> {
+    let mut auth = event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .filter(|tag| tag.first().map(String::as_str) == Some("auth"));
+    let tag = auth.next()?;
+    if auth.next().is_some() || tag.len() != 4 || !tag[2].is_empty() {
+        return None;
+    }
+    let json = serde_json::to_string(tag).ok()?;
+    buzz_sdk::nip_oa::verify_auth_tag(&json, &event.pubkey).ok()
+}
+
 /// Kind:0 (NIP-01 profile metadata) side effect — sync profile fields to users table.
 async fn handle_kind0_profile(
     tenant: &TenantContext,
@@ -3720,6 +3737,24 @@ async fn handle_kind0_profile(
             "community" => tenant.host().to_owned()
         )
         .increment(1);
+    }
+
+    // A bot profile's owner line (NIP-OA `auth`, signed by the owner over the
+    // agent's key) is the public proof of whose agent this is, which every app
+    // reads. The relay records it too, so its rules (a person's agent is where
+    // its person is, never a member of a file) go by the same answer as the
+    // apps, for an agent that never signed in with its owner header. First
+    // owner wins, as at sign-in; a different stored owner is left as it is.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-agents-profile-says-whose-it-is.md
+    if content.get("bot").and_then(serde_json::Value::as_bool) == Some(true) {
+        if let Some(owner) = profile_owner(event) {
+            let link =
+                crate::api::relay_members::link_agent_owner(state, tenant, &event.pubkey, &owner)
+                    .await;
+            if link != crate::api::relay_members::OwnerLink::Linked {
+                warn!(agent = %event.pubkey, ?link, "kind:0 owner line not recorded");
+            }
+        }
     }
 
     // Pass all fields as Some — empty string clears the field in the DB.

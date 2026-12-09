@@ -3672,21 +3672,21 @@ async fn handle_agent_profile(
     Ok(())
 }
 
-/// The owner a profile's NIP-OA `auth` tag proves, as the apps read it: one
-/// `["auth", owner, "", sig]` with no conditions, whose signature by the owner
-/// over this agent's key verifies. Anything else names nobody.
+/// The owner a profile's NIP-OA `auth` tags prove, read as the apps read it
+/// (estiva-foundation `protocol/src/owner.ts` `ownerOf`): the first
+/// `["auth", owner, "", sig, …]` with no conditions whose signature by the
+/// owner over this key verifies; elements past the fourth are ignored. A key
+/// cannot be its own owner. Anything else names nobody.
 fn profile_owner(event: &Event) -> Option<nostr::PublicKey> {
-    let mut auth = event
+    event
         .tags
         .iter()
         .map(|tag| tag.as_slice())
-        .filter(|tag| tag.first().map(String::as_str) == Some("auth"));
-    let tag = auth.next()?;
-    if auth.next().is_some() || tag.len() != 4 || !tag[2].is_empty() {
-        return None;
-    }
-    let json = serde_json::to_string(tag).ok()?;
-    buzz_sdk::nip_oa::verify_auth_tag(&json, &event.pubkey).ok()
+        .filter(|tag| tag.len() >= 4 && tag[0] == "auth" && tag[2].is_empty())
+        .find_map(|tag| {
+            let json = serde_json::to_string(&tag[..4]).ok()?;
+            buzz_sdk::nip_oa::verify_auth_tag(&json, &event.pubkey).ok()
+        })
 }
 
 /// Kind:0 (NIP-01 profile metadata) side effect — sync profile fields to users table.
@@ -3739,20 +3739,28 @@ async fn handle_kind0_profile(
         .increment(1);
     }
 
-    // A bot profile's owner line (NIP-OA `auth`, signed by the owner over the
+    // A profile's owner line (NIP-OA `auth`, signed by the owner over the
     // agent's key) is the public proof of whose agent this is, which every app
     // reads. The relay records it too, so its rules (a person's agent is where
     // its person is, never a member of a file) go by the same answer as the
     // apps, for an agent that never signed in with its owner header. First
-    // owner wins, as at sign-in; a different stored owner is left as it is.
+    // owner wins, as at sign-in; a different stored owner is left as it is, and
+    // a later profile without the line clears nothing. A write that fails is an
+    // error, not a warning: the profile is stored, and only a newer one retries.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-agents-profile-says-whose-it-is.md
-    if content.get("bot").and_then(serde_json::Value::as_bool) == Some(true) {
-        if let Some(owner) = profile_owner(event) {
-            let link =
-                crate::api::relay_members::link_agent_owner(state, tenant, &event.pubkey, &owner)
-                    .await;
-            if link != crate::api::relay_members::OwnerLink::Linked {
-                warn!(agent = %event.pubkey, ?link, "kind:0 owner line not recorded");
+    if let Some(owner) = profile_owner(event) {
+        match crate::api::relay_members::link_agent_owner(state, tenant, &event.pubkey, &owner)
+            .await
+        {
+            crate::api::relay_members::OwnerLink::Linked => {}
+            crate::api::relay_members::OwnerLink::Conflict => {
+                warn!(agent = %event.pubkey, "kind:0 owner line names another owner than the stored one");
+            }
+            crate::api::relay_members::OwnerLink::Unavailable => {
+                return Err(anyhow::anyhow!(
+                    "kind:0 owner line of {} could not be recorded",
+                    event.pubkey
+                ));
             }
         }
     }
@@ -7062,6 +7070,79 @@ mod tests {
                 refused,
                 "{kind} {admin}"
             );
+        }
+    }
+}
+
+/// `profile_owner` reads a profile's owner line exactly as the apps' `ownerOf`
+/// does: each row is a tag set and the owner it must name, if any.
+#[cfg(test)]
+mod profile_owner_tests {
+    use super::profile_owner;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    #[test]
+    fn reads_the_owner_line_as_the_apps_do() {
+        let (person, agent, other) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let line = |owner: &Keys, of: &Keys, conditions: &str| -> Vec<String> {
+            let json = buzz_sdk::nip_oa::compute_auth_tag(owner, &of.public_key(), conditions)
+                .expect("sign NIP-OA line");
+            serde_json::from_str(&json).expect("tag JSON")
+        };
+        let valid = line(&person, &agent, "");
+        let mut extra = valid.clone();
+        extra.push("x".into());
+        let mut short = valid.clone();
+        short.truncate(3);
+        let mut forged = valid.clone();
+        forged[1] = other.public_key().to_hex();
+        let person_pk = Some(person.public_key());
+        type Row = (&'static str, Vec<Vec<String>>, Option<nostr::PublicKey>);
+        let rows: Vec<Row> = vec![
+            ("no tag", vec![], None),
+            ("the line", vec![valid.clone()], person_pk),
+            ("elements past the fourth ignored", vec![extra], person_pk),
+            ("three elements", vec![short], None),
+            (
+                "with conditions",
+                vec![line(&person, &agent, "kind=1")],
+                None,
+            ),
+            (
+                "another key's line, copied",
+                vec![line(&person, &other, "")],
+                None,
+            ),
+            ("owner swapped, signature kept", vec![forged], None),
+            (
+                "a conditioned line, then a valid one",
+                vec![line(&person, &agent, "kind=1"), valid.clone()],
+                person_pk,
+            ),
+            (
+                "a copied line, then a valid one",
+                vec![line(&other, &person, ""), valid.clone()],
+                person_pk,
+            ),
+            (
+                "not called auth",
+                vec![{
+                    let mut t = valid.clone();
+                    t[0] = "authx".into();
+                    t
+                }],
+                None,
+            ),
+        ];
+        for (what, tags, want) in rows {
+            let event = EventBuilder::new(Kind::Metadata, "{}")
+                .tags(
+                    tags.iter()
+                        .map(|t| Tag::parse(t.iter().map(String::as_str)).expect("tag")),
+                )
+                .sign_with_keys(&agent)
+                .expect("sign profile");
+            assert_eq!(profile_owner(&event), want, "{what}");
         }
     }
 }

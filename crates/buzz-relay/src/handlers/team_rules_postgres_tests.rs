@@ -230,7 +230,7 @@ async fn a_persons_agent_is_never_added_to_a_file() {
 
     coded(
         &change(&owner, agent_hex.clone(), "true").await,
-        "invalid: agent-not-member: a person's own agent is where its person is and is never added to a file",
+        "invalid: agent-not-member: a person's own agent is where its person is and is never added as a member",
     );
     coded(
         &change(&agent, agent_hex.clone(), "true").await,

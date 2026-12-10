@@ -915,7 +915,10 @@ pub async fn validate_admin_event(
             // owner/admin, or a workspace owner/admin on a team with no owner.
             let target_pubkey =
                 extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
-            let members = state.db.get_members(tenant.community(), channel_id).await?;
+            let members = state
+                .db
+                .members_that_count(tenant.community(), channel_id)
+                .await?;
             if target_pubkey == actor_bytes {
                 // Self-removal: must be an active member; the Company team and
                 // a group that is not a team keep their last owner.
@@ -1304,7 +1307,10 @@ pub async fn validate_admin_event(
             // LEAVE_REQUEST: must be an active member; the Company team and a
             // group that is not a team keep their last owner. Identical rule
             // to kind:9001 self-removal.
-            let members = state.db.get_members(tenant.community(), channel_id).await?;
+            let members = state
+                .db
+                .members_that_count(tenant.community(), channel_id)
+                .await?;
             let keeps_last_owner = keeps_last_owner(tenant, state, &channel).await?;
             channel_authz::decide_self_departure(&members, &actor_bytes, keeps_last_owner)?;
             Ok(())
@@ -4060,7 +4066,12 @@ pub(crate) async fn validate_put_user(
     // signer's own.
     let signer_bytes = event.pubkey.to_bytes().to_vec();
     let actor_bytes = standing_key_or_refuse(tenant, state, channel_id, &signer_bytes).await?;
-    let mut members = state.db.get_members(tenant.community(), channel_id).await?;
+    // An agent's old row in a team is no member here, so the last-owner rule
+    // matches `put_members`'s and a refused step-down is answered refused.
+    let mut members = state
+        .db
+        .members_that_count(tenant.community(), channel_id)
+        .await?;
     let join_role = buzz_db::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
 
     // A third-party add also checks the target's channel_add_policy. Read

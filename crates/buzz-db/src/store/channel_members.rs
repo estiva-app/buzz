@@ -3107,6 +3107,43 @@ mod postgres_tests {
         assert!(is_member(&pool, community, team.id, &owner)
             .await
             .expect("read owner row"));
+
+        // Demoting the agent's old owner row is never demoting the last owner,
+        // and the person stays owner.
+        sqlx::query(
+            "UPDATE channel_members SET role = 'owner', removed_at = NULL, removed_by = NULL \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(community_id)
+        .bind(team.id)
+        .bind(&agent)
+        .execute(&pool)
+        .await
+        .expect("re-seat the agent's old owner row");
+        add_member(
+            &pool,
+            community,
+            team.id,
+            &agent,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("the agent's owner row is no last owner to demote");
+        assert_eq!(
+            get_member_role(&pool, community, team.id, &agent)
+                .await
+                .expect("read agent role")
+                .as_deref(),
+            Some("member")
+        );
+        assert_eq!(
+            get_member_role(&pool, community, team.id, &owner)
+                .await
+                .expect("read owner role")
+                .as_deref(),
+            Some("owner")
+        );
     }
 
     /// PEEK-173: an agent reads and writes the private channels its owner is a

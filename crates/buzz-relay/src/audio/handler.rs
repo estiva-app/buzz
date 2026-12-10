@@ -7975,14 +7975,15 @@ mod tests {
             .await
             .expect("make the team private");
 
-            let join = || {
+            let join_in = |room_id: Uuid| {
                 let state = state.clone();
                 let tenant = tenant.clone();
                 let agent = agent.clone();
                 let agent_hex = agent_key.public_key().to_hex();
+                let parent = (room_id != team_id).then_some(team_id);
                 async move {
                     let admission =
-                        check_membership_for_admission(&state, &tenant, team_id, &agent, None)
+                        check_membership_for_admission(&state, &tenant, room_id, &agent, parent)
                             .await
                             .map_err(|e| match e {
                                 AdmissionRefusal::Denied(reason) => reason.to_string(),
@@ -7995,7 +7996,7 @@ mod tests {
                     commit_participant_join(
                         &state,
                         &tenant,
-                        team_id,
+                        room_id,
                         team_id,
                         &agent_hex,
                         &agent,
@@ -8006,7 +8007,7 @@ mod tests {
                         "1",
                         &admission,
                         &gate,
-                        &Arc::new(crate::audio::room::Room::new(tenant.community(), team_id)),
+                        &Arc::new(crate::audio::room::Room::new(tenant.community(), room_id)),
                         None,
                         None,
                     )
@@ -8015,10 +8016,48 @@ mod tests {
                     .map_err(|e| e.to_string())
                 }
             };
+            let join = || join_in(team_id);
 
             join()
                 .await
                 .expect("the agent joins its person's team huddle without a row of its own");
+
+            // A timed huddle of the private team: the agent has no row in it
+            // and is added on its person's place in the team, re-read at commit.
+            let huddle_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO channels \
+                 (id, community_id, name, channel_type, visibility, created_by, ttl_seconds) \
+                 VALUES ($1, $2, 'noa1-timed-huddle', 'stream', 'private', $3, 3600)",
+            )
+            .bind(huddle_id)
+            .bind(community_uuid)
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .expect("seed the timed huddle");
+            sqlx::query(
+                "INSERT INTO events \
+                 (community_id, id, pubkey, created_at, kind, tags, content, sig, channel_id) \
+                 VALUES ($1, $2, $3, NOW(), 48100, '[]', $4, $5, $6)",
+            )
+            .bind(community_uuid)
+            .bind(Uuid::new_v4().as_bytes().repeat(2))
+            .bind(&person)
+            .bind(serde_json::json!({ "ephemeral_channel_id": huddle_id.to_string() }).to_string())
+            .bind(vec![0u8; 64])
+            .bind(team_id)
+            .execute(&pool)
+            .await
+            .expect("seed the huddle_started link");
+            join_in(huddle_id)
+                .await
+                .expect("the agent joins its person's timed huddle");
+            assert!(state
+                .db
+                .is_member(community, huddle_id, &agent)
+                .await
+                .expect("read the agent's huddle row"));
 
             // Its own row, with its person out of the team: nothing.
             sqlx::query(

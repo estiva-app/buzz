@@ -2529,6 +2529,32 @@ impl Db {
     ) -> Result<TeamStanding> {
         team_standing(&self.pool, community_id, channel_id, signer).await
     }
+
+    /// The channel's active members whose rows count: in a team, without a
+    /// person's own agent's rows, which count for nothing there (SPEC §3.3).
+    /// The relay's validators decide last-owner and role rules on this list,
+    /// so they agree with `put_members` and `remove_member`.
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+    #[datastore_span(name = "members_that_count", system = "postgresql")]
+    pub async fn members_that_count(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+    ) -> Result<Vec<MemberRecord>> {
+        let members = get_members(&self.pool, community_id, channel_id).await?;
+        let keys: Vec<Vec<u8>> = members.iter().map(|m| m.pubkey.clone()).collect();
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let agents =
+            agent_rows_in_team_tx(&mut connection, community_id, channel_id, &keys).await?;
+        Ok(members
+            .into_iter()
+            .filter(|m| !agents.contains(&m.pubkey))
+            .collect())
+    }
 }
 
 impl Db {

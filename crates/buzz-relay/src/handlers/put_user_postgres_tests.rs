@@ -14,6 +14,71 @@ use crate::handlers::group_state_postgres_tests::{
 use crate::handlers::ingest::{ingest_event, IngestError, IngestResult};
 use crate::state::AppState;
 
+/// A team whose only person owner sits beside their agent's old owner row: the
+/// person stepping down is refused as the last owner, answered refused, and
+/// the person stays owner (SPEC §3.3). Mutation: decide on every row, the
+/// agent's included → the validator passes it, `put_members` refuses it, and
+/// the single-person event is answered OK → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn put_user_refuses_a_step_down_beside_an_agents_owner_row() {
+    let state = state().await;
+    let tenant = community(&state, "put-user-agent-owner-row").await;
+    let (owner, agent) = (Keys::generate(), Keys::generate());
+    let channel_id = create_team(&state, &tenant, &owner, &[]).await;
+    let agent_bytes = agent.public_key().to_bytes().to_vec();
+    for key in [agent_bytes.clone(), owner.public_key().to_bytes().to_vec()] {
+        state
+            .db
+            .ensure_user(tenant.community(), &key)
+            .await
+            .expect("ensure user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(
+            tenant.community(),
+            &agent_bytes,
+            &owner.public_key().to_bytes()
+        )
+        .await
+        .expect("prove the agent's person"));
+    // The agent's own owner row, as written before 8 Dec.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'owner')",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel_id)
+    .bind(&agent_bytes)
+    .execute(state.db.pool())
+    .await
+    .expect("seat the agent's old owner row");
+
+    let owner_hex = owner.public_key().to_hex();
+    match ingest(
+        &state,
+        &tenant,
+        put_user(&owner, channel_id, &[&[&owner_hex, "member"]], &[]),
+        &owner,
+    )
+    .await
+    {
+        Err(IngestError::Rejected(message)) => assert!(
+            message.contains("cannot demote the last owner"),
+            "refused for the wrong reason: {message}"
+        ),
+        Err(error) => panic!("expected a rejection, got {error:?}"),
+        Ok(result) => panic!("expected a rejection, got OK {:?}", result.message),
+    }
+    assert_eq!(
+        role_of(&state, &tenant, channel_id, &owner)
+            .await
+            .as_deref(),
+        Some("owner")
+    );
+}
+
 fn put_user(actor: &Keys, channel_id: Uuid, p_tags: &[&[&str]], extra: &[&[&str]]) -> Event {
     let mut tags = vec![Tag::parse(["h", &channel_id.to_string()]).unwrap()];
     for tag in p_tags {

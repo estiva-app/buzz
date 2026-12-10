@@ -2094,6 +2094,33 @@ async fn a_team_a_persons_agent_archived_is_archived_for_its_person() {
     let (fourth, _) = new_topic(&state, &tenant, &steward, &o).await;
     accepted(&archive(ownerless, "true").await);
     accepted(&command(&state, &tenant, &steward, &o, "add", &[&["o", &fourth]]).await);
+
+    // A person not in the workspace: their agent's archive counts for nothing.
+    let loner = Keys::generate();
+    let lonely = create_team(&state, &tenant, &loner, &[]).await;
+    let theirs_agent = Keys::generate();
+    let line = buzz_sdk::nip_oa::compute_auth_tag(&loner, &theirs_agent.public_key(), "")
+        .expect("owner line");
+    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"Claude","bot":true}"#)
+        .tags([buzz_sdk::nip_oa::parse_auth_tag(&line).expect("auth tag")])
+        .sign_with_keys(&theirs_agent)
+        .expect("sign profile");
+    let mut auth = http_auth(&theirs_agent);
+    if let crate::handlers::ingest::IngestAuth::Http { scopes, .. } = &mut auth {
+        scopes.push(buzz_auth::Scope::UsersWrite);
+    }
+    accepted(&ingest_event(&state, &tenant, profile, auth).await);
+    let l = lonely.to_string();
+    let address = format!("39000:{relay}:{lonely}");
+    let tags: [&[&str]; 4] = [
+        &["a", &address],
+        &["field", "archived"],
+        &["value", "true"],
+        &["h", &l],
+    ];
+    accepted(&send(&state, &tenant, &theirs_agent, 1851, &tags).await);
+    let (fifth, _) = new_topic(&state, &tenant, &loner, &l).await;
+    accepted(&command(&state, &tenant, &loner, &l, "add", &[&["o", &fifth]]).await);
 }
 
 /// A `set` that leaves out a listed topic the signer cannot open is refused

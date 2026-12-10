@@ -3310,7 +3310,10 @@ async fn commit_participant_join(
     // Whose place in the lifecycle parent the re-reads below judge: a person's
     // own agent's person, in a team (SPEC §3.3); the huddle's own room keeps
     // the joiner's own row. Read before any lock: who owns an agent never
-    // changes, so it needs no serialization.
+    // changes. Whether the person is still in the workspace is read here
+    // only: no re-read below consults the workspace roster, for a person's
+    // own join either, and leaving the workspace takes no channel lock, so
+    // an agent's join is held to exactly its person's.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
     let parent_key = match state
         .db
@@ -15093,6 +15096,26 @@ mod tests {
             .expect("seed channel member");
         }
 
+        /// Seats `person` on the relay's roster and in the fixture's channel:
+        /// where an agent stands in a team (SPEC §3.3).
+        async fn seat_person(
+            pool: &sqlx::PgPool,
+            tenant: &buzz_core::tenant::TenantContext,
+            channel_id: uuid::Uuid,
+            person: &nostr::Keys,
+        ) {
+            sqlx::query(
+                "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member') \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(tenant.community().as_uuid())
+            .bind(person.public_key().to_hex())
+            .execute(pool)
+            .await
+            .expect("seat the person on the relay");
+            add_channel_member(pool, tenant, channel_id, person).await;
+        }
+
         /// A delegated agent that has only ever authenticated on audio (no
         /// prior `users` row or owner link) gets its owner link stored, and
         /// its socket records that owner, so revoking the owner closes it with
@@ -15111,6 +15134,9 @@ mod tests {
             let (tenant, channel_id, bystander) = seed_audio_fixture(state.db.pool()).await;
             let (agent, owner) = (nostr::Keys::generate(), nostr::Keys::generate());
             add_channel_member(state.db.pool(), &tenant, channel_id, &agent).await;
+            // In a team the agent stands where its person does (SPEC §3.3):
+            // seat the person on the relay and in the team.
+            seat_person(state.db.pool(), &tenant, channel_id, &owner).await;
             let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
                 .expect("sign NIP-OA credential");
             let auth_tag: Vec<String> = serde_json::from_str(&auth_tag).expect("tag JSON");
@@ -15331,6 +15357,9 @@ mod tests {
                 nostr::Keys::generate(),
             );
             add_channel_member(state.db.pool(), &tenant, channel_id, &agent).await;
+            // The stored person stands for the agent in the team (SPEC §3.3),
+            // so the refusal under test is the owner link's, not membership.
+            seat_person(state.db.pool(), &tenant, channel_id, &prior_owner).await;
             for key in [&agent, &prior_owner] {
                 state
                     .db

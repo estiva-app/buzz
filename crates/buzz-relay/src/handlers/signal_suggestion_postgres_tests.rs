@@ -223,30 +223,33 @@ async fn a_project_adds_only_a_signal_every_reader_of_it_reads() {
         .expect("clock")
         .as_millis()
         .to_string();
-    for (listed, value, refused) in [
-        (&private_signal, "true", true),
-        (&open_signal, "true", false),
-        (&private_signal, "false", false),
+    // The last row leaves out `K`, which a change may: the project is the file
+    // it names, so the check still holds. Its own signal, so it follows no
+    // entry and only the readers check can refuse it.
+    let other_private = signal(&state, &tenant, &owner, hiring).await;
+    for (listed, value, refused, said_type) in [
+        (&private_signal, "true", true, true),
+        (&open_signal, "true", false, true),
+        (&private_signal, "false", false, true),
+        (&other_private, "true", true, false),
     ] {
         let field = format!("lists:{listed}");
-        let result = send(
-            &state,
-            &tenant,
-            &owner,
-            1851,
-            &[
-                &["a", &project],
-                &["O", &d],
-                &["K", "osnova.project"],
-                &["h", &h],
-                &["field", &field],
-                &["value", value],
-                &["o", listed],
-                &["ts", &ts],
-                &["prev", &root],
-            ],
-        )
-        .await;
+        let owned: Vec<[&str; 2]> = [
+            ["a", project.as_str()],
+            ["O", d.as_str()],
+            ["h", h.as_str()],
+            ["field", field.as_str()],
+            ["value", value],
+            ["o", listed.as_str()],
+            ["ts", ts.as_str()],
+            ["prev", root.as_str()],
+            ["K", "osnova.project"],
+        ]
+        .into_iter()
+        .filter(|t| said_type || t[0] != "K")
+        .collect();
+        let tags: Vec<&[&str]> = owned.iter().map(|t| t.as_slice()).collect();
+        let result = send(&state, &tenant, &owner, 1851, &tags).await;
         if refused {
             coded(&result, READERS);
         } else {

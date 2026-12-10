@@ -4270,7 +4270,8 @@ async fn ingest_event_inner(
             .map(String::as_str)
     };
     let project_add = kind_u32 == buzz_core::kind::KIND_LL_CHANGE
-        && tag("K") == Some("osnova.project")
+        // The file it names, never the type it says: `K` is optional (review-security).
+        && tag("a").is_some_and(|a| a.starts_with("30850:"))
         && tag("value") == Some("true");
     if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION || project_add {
         let listed: Vec<String> = if project_add {

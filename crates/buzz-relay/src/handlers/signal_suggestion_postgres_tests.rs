@@ -146,6 +146,34 @@ async fn a_signal_is_suggested_only_where_every_reader_of_the_project_reads_it()
         )
         .await,
     );
+    // Every `lists:` answer is checked, not only the first: an open signal
+    // first and the private one second is refused as the private one alone.
+    // Mutation (/land of buzz#91): check only the first `set lists:` tag →
+    // this suggestion lands → RED.
+    let (open_field, private_field) = (
+        format!("lists:{open_signal}"),
+        format!("lists:{private_signal}"),
+    );
+    let open_h = open.to_string();
+    coded(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1853,
+            &[
+                &["a", &open_project],
+                &["O", &open_id],
+                &["K", "osnova.project"],
+                &["h", &open_h],
+                &["set", &open_field, "true"],
+                &["set", &private_field, "true"],
+                &["o", &open_signal],
+            ],
+        )
+        .await,
+        READERS,
+    );
     // A signal the relay does not hold answers word for word as a private one.
     let unknown = Uuid::new_v4().to_string();
     let missing = suggest(
@@ -161,6 +189,70 @@ async fn a_signal_is_suggested_only_where_every_reader_of_the_project_reads_it()
         Err(e) => format!("{e:?}"),
     };
     assert_eq!(reason(&missing), reason(&refused));
+}
+
+/// A person's Add is checked as Claude's suggestion is (Miky, 10 Dec, /land
+/// of HIGH-6): a project lists only a signal everyone who reads it can read.
+/// Taking one off (`value false`) is never refused, so a list can always be
+/// emptied. Mutation: drop `project_add` from the rule → the open project's
+/// Add of the private signal lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_project_adds_only_a_signal_every_reader_of_it_reads() {
+    let state = state().await;
+    let tenant = community(&state, "signal-add-readers").await;
+    let owner = Keys::generate();
+    let open = create_team(&state, &tenant, &owner, &[]).await;
+    let hiring = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let (d, h) = (Uuid::new_v4().to_string(), open.to_string());
+    let root = event_id(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            30850,
+            &[&["d", &d], &["h", &h], &["name", "Launch"]],
+        )
+        .await,
+    );
+    let project = format!("30850:{}:{d}", owner.public_key().to_hex());
+    let private_signal = signal(&state, &tenant, &owner, hiring).await;
+    let open_signal = signal(&state, &tenant, &owner, open).await;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis()
+        .to_string();
+    for (listed, value, refused) in [
+        (&private_signal, "true", true),
+        (&open_signal, "true", false),
+        (&private_signal, "false", false),
+    ] {
+        let field = format!("lists:{listed}");
+        let result = send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[
+                &["a", &project],
+                &["O", &d],
+                &["K", "osnova.project"],
+                &["h", &h],
+                &["field", &field],
+                &["value", value],
+                &["o", listed],
+                &["ts", &ts],
+                &["prev", &root],
+            ],
+        )
+        .await;
+        if refused {
+            coded(&result, READERS);
+        } else {
+            accepted(&result);
+        }
+    }
 }
 
 /// Undo after ✕ (Miky, 10 Dec kickoff): the person deletes their own

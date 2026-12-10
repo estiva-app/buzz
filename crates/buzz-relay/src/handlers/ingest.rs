@@ -4259,13 +4259,32 @@ async fn ingest_event_inner(
             }
         }
     }
-    // A suggestion that a file list another reaches only readers of that file.
-    if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION {
-        let listed: Vec<String> = tag_lists(&event)
-            .iter()
-            .filter(|t| t.first().is_some_and(|n| n == "set"))
-            .filter_map(|t| t.get(1)?.strip_prefix("lists:").map(str::to_string))
-            .collect();
+    // A suggestion that a file list another, and a project's own add of one,
+    // reach only readers of that file (Miky, 10 Dec: the Add is checked as the
+    // suggestion is; taking one off, `value false`, never is).
+    let tags = tag_lists(&event);
+    let tag = |name: &str| {
+        tags.iter()
+            .find(|t| t.first().is_some_and(|n| n == name))
+            .and_then(|t| t.get(1))
+            .map(String::as_str)
+    };
+    let project_add = kind_u32 == buzz_core::kind::KIND_LL_CHANGE
+        && tag("K") == Some("osnova.project")
+        && tag("value") == Some("true");
+    if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION || project_add {
+        let listed: Vec<String> = if project_add {
+            tag("field")
+                .and_then(|f| f.strip_prefix("lists:"))
+                .map(str::to_string)
+                .into_iter()
+                .collect()
+        } else {
+            tags.iter()
+                .filter(|t| t.first().is_some_and(|n| n == "set"))
+                .filter_map(|t| t.get(1)?.strip_prefix("lists:").map(str::to_string))
+                .collect()
+        };
         if !listed.is_empty() {
             let team = channel_id.ok_or_else(|| {
                 IngestError::Rejected(

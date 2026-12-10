@@ -1958,6 +1958,38 @@ pub(crate) async fn highlight_source_refusal(
     passages_refusal(tenant, state, &sources.file, channel_id, &sources.passages).await
 }
 
+/// Why a suggestion that a file list another is refused (`source-readers`),
+/// or `None`: everyone who reads the suggestion's team must read the listed
+/// file, as everyone who reads a highlight must read its source, so a
+/// signal is never offered where its words would reach people who cannot
+/// read its page. The listed file is named by its id (`lists:<d>`); one this
+/// relay does not hold is refused the same way, so the refusal never says a
+/// private file exists (SPEC §6.16, HIGH-6).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-app-that-uses-a-signal-lists-it-on-its-own-file-and-the-add-counts-for-that-files-readers.md
+pub(crate) async fn listed_file_readers_refusal(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    team: Uuid,
+    listed: &str,
+) -> anyhow::Result<Option<String>> {
+    let unreadable = || {
+        Some(Code::SourceReaders.refuse(
+            "everyone who reads a suggestion must read the file it would list: \
+             suggest it in that file's team, or one whose readers all read it",
+        ))
+    };
+    let Some(address) = address_holding(tenant, state, listed).await? else {
+        return Ok(unreadable());
+    };
+    let Some((_, home)) = stored_root_of(tenant, state, &address).await? else {
+        return Ok(unreadable());
+    };
+    if !read_from(tenant, state, home, team).await? {
+        return Ok(unreadable());
+    }
+    Ok(None)
+}
+
 /// Why a change of a highlight's sources is refused before it is stored, or
 /// `None`: every passage of the new list must be in the file the highlight
 /// was made from. That the list only grows is checked with the file locked,

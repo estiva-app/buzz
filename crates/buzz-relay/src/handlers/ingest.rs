@@ -4259,6 +4259,32 @@ async fn ingest_event_inner(
             }
         }
     }
+    // A suggestion that a file list another reaches only readers of that file.
+    if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION {
+        let listed: Vec<String> = tag_lists(&event)
+            .iter()
+            .filter(|t| t.first().is_some_and(|n| n == "set"))
+            .filter_map(|t| t.get(1)?.strip_prefix("lists:").map(str::to_string))
+            .collect();
+        if !listed.is_empty() {
+            let team = channel_id.ok_or_else(|| {
+                IngestError::Rejected(
+                    buzz_core::refusal::Code::SourceReaders
+                        .refuse("a suggestion is filed in its file's team"),
+                )
+            })?;
+            for d in &listed {
+                if let Some(reason) = crate::handlers::side_effects::listed_file_readers_refusal(
+                    tenant, state, team, d,
+                )
+                .await
+                .map_err(validation_error)?
+                {
+                    return Err(IngestError::Rejected(reason));
+                }
+            }
+        }
+    }
     if let Some(reason) = company_folder_archive_refusal(state, tenant.community(), &event).await? {
         return Err(IngestError::Rejected(reason));
     }

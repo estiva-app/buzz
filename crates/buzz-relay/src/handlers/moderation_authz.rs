@@ -121,10 +121,28 @@ pub async fn authorize_moderation_action(
     let channel_role = match (actor_role.as_deref(), action, channel_id) {
         (Some("owner") | Some("admin"), _, _) => None,
         (_, ModerationAction::DeleteMessage | ModerationAction::Kick, Some(channel_id)) => {
-            state
+            // In a team, a person's own agent holds its person's role there;
+            // its own row counts for nothing (SPEC §3.3).
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+            use buzz_db::channel_members::TeamStanding;
+            let standing_key = match state
                 .db
-                .get_member_role(community, channel_id, actor_pubkey)
+                .team_standing(community, channel_id, actor_pubkey)
                 .await?
+            {
+                TeamStanding::Own => Some(actor_pubkey.to_vec()),
+                TeamStanding::Person(person) => Some(person),
+                TeamStanding::Nobody => None,
+            };
+            match standing_key {
+                Some(key) => {
+                    state
+                        .db
+                        .get_member_role(community, channel_id, &key)
+                        .await?
+                }
+                None => None,
+            }
         }
         _ => None,
     };

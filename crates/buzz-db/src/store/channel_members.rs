@@ -849,6 +849,10 @@ pub async fn put_members(
     .map(|row| Ok((row.try_get("pubkey")?, row.try_get("role")?)))
     .collect::<Result<_>>()?;
 
+    // A person's own agent's owner row in a team is no owner (SPEC §3.3): the
+    // last-owner guard neither counts it nor protects it.
+    let agent_rows = agent_rows_in_team_tx(tx.conn(), community_id, channel_id, &involved).await?;
+
     // Owners gained (+) or lost (-) by the decisions so far, against the count
     // before this call, which is read only if a demotion needs it.
     let mut owner_delta: i64 = 0;
@@ -906,8 +910,9 @@ pub async fn put_members(
                 }
             };
 
-        let was_owner = current_role.as_deref() == Some("owner");
-        let is_owner = effective_role == MemberRole::Owner;
+        let counts = !agent_rows.contains(target.pubkey);
+        let was_owner = counts && current_role.as_deref() == Some("owner");
+        let is_owner = counts && effective_role == MemberRole::Owner;
         // Defense-in-depth, mirroring `remove_member`: a demotion must not
         // strip the channel of its last owner, which would leave nobody able
         // to moderate, edit metadata, or re-grant ownership.
@@ -915,15 +920,7 @@ pub async fn put_members(
             let before = match owners_before {
                 Some(count) => count,
                 None => {
-                    let row = sqlx::query(
-                        "SELECT COUNT(*) as cnt FROM channel_members \
-                         WHERE community_id = $1 AND channel_id = $2 AND role = 'owner' AND removed_at IS NULL",
-                    )
-                    .bind(community_id.as_uuid())
-                    .bind(channel_id)
-                    .fetch_one(tx.conn())
-                    .await?;
-                    let count: i64 = row.try_get("cnt")?;
+                    let count = owners_that_count_tx(tx.conn(), community_id, channel_id).await?;
                     *owners_before.insert(count)
                 }
             };
@@ -1081,16 +1078,16 @@ pub async fn remove_member(
         && !get_channel_tx(tx.conn(), community_id, channel_id)
             .await?
             .company;
-    if target_role.as_deref() == Some("owner") && !may_leave_ownerless {
-        let row = sqlx::query(
-            "SELECT COUNT(*) as cnt FROM channel_members \
-             WHERE community_id = $1 AND channel_id = $2 AND role = 'owner' AND removed_at IS NULL",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .fetch_one(tx.conn())
-        .await?;
-        let owner_count: i64 = row.try_get("cnt")?;
+    // A team's last owner is a person: an agent's owner row is neither
+    // counted nor protected (SPEC §3.3).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+    if target_role.as_deref() == Some("owner")
+        && !may_leave_ownerless
+        && agent_rows_in_team_tx(tx.conn(), community_id, channel_id, &[pubkey.to_vec()])
+            .await?
+            .is_empty()
+    {
+        let owner_count = owners_that_count_tx(tx.conn(), community_id, channel_id).await?;
         if owner_count <= 1 {
             return Err(DbError::AccessDenied(
                 "cannot remove the last owner — transfer ownership first".to_string(),
@@ -1843,6 +1840,57 @@ async fn acts_as_owner_of_ownerless_tx(
         .bind(actor)
         .fetch_one(&mut *conn)
         .await?)
+}
+
+/// How many owners `channel_id` has for the last-owner guard: its active owner
+/// rows, less a person's own agent's row in a team. A team's last owner is a
+/// person; an agent's row is never one (SPEC §3.3).
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+async fn owners_that_count_tx(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+) -> Result<i64> {
+    let sql = format!(
+        "SELECT COUNT(*) FROM channel_members cm \
+         JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
+         WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.role = 'owner' \
+           AND cm.removed_at IS NULL AND NOT {agent_row}",
+        agent_row = agent_row_in_team_sql("cm", "c"),
+    );
+    // Built only from constants.
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
+/// Which of `keys` are a person's own agent's rows in `channel_id`, when it is
+/// a team: rows that count for nothing there (SPEC §3.3). Empty outside a team.
+async fn agent_rows_in_team_tx(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    keys: &[Vec<u8>],
+) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let sql = format!(
+        "SELECT u.pubkey FROM users u \
+         JOIN channels c ON c.community_id = u.community_id AND c.id = $2 AND c.deleted_at IS NULL \
+         WHERE u.community_id = $1 AND u.pubkey = ANY($3) AND u.agent_owner_pubkey IS NOT NULL \
+           AND {team}",
+        team = is_team_type_sql("c"),
+    );
+    // Built only from constants.
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(keys)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 /// Transaction-aware variant of [`get_channel`].
@@ -3005,6 +3053,97 @@ mod postgres_tests {
         .await
         .expect("create channel");
         (owner_pk, agent_pk, stranger_pk, channel)
+    }
+
+    /// NOA-1: a team's last owner is a person. A team listing one person
+    /// owner beside their agent's owner row from before 8 Dec refuses demoting
+    /// or removing that person, and lets the agent's row go; a DM's owner rows
+    /// all count.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn test_team_last_owner_is_a_person() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let (owner, agent, _, team) =
+            owner_agent_channel(&pool, community_id, ChannelType::Stream).await;
+        // The agent's own owner row, as written before the relay refused it.
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'owner')",
+        )
+        .bind(community_id)
+        .bind(team.id)
+        .bind(&agent)
+        .execute(&pool)
+        .await
+        .expect("seat the agent's old owner row");
+
+        let err = add_member(
+            &pool,
+            community,
+            team.id,
+            &owner,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect_err("the last person owner must not be demotable");
+        assert!(matches!(err, DbError::AccessDenied(m) if m.contains("last owner")));
+
+        // The agent's own row passes the actor check here (it is an owner row
+        // in the database); the last-owner guard alone refuses.
+        let err = remove_member(&pool, community, team.id, &owner, &agent)
+            .await
+            .expect_err("the last person owner must not be removable");
+        assert!(matches!(err, DbError::AccessDenied(m) if m.contains("last owner")));
+
+        remove_member(&pool, community, team.id, &agent, &owner)
+            .await
+            .expect("the agent's owner row is no last owner");
+        assert!(!is_member(&pool, community, team.id, &agent)
+            .await
+            .expect("read agent row"));
+        assert!(is_member(&pool, community, team.id, &owner)
+            .await
+            .expect("read owner row"));
+
+        // Demoting the agent's old owner row is never demoting the last owner,
+        // and the person stays owner.
+        sqlx::query(
+            "UPDATE channel_members SET role = 'owner', removed_at = NULL, removed_by = NULL \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(community_id)
+        .bind(team.id)
+        .bind(&agent)
+        .execute(&pool)
+        .await
+        .expect("re-seat the agent's old owner row");
+        add_member(
+            &pool,
+            community,
+            team.id,
+            &agent,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("the agent's owner row is no last owner to demote");
+        assert_eq!(
+            get_member_role(&pool, community, team.id, &agent)
+                .await
+                .expect("read agent role")
+                .as_deref(),
+            Some("member")
+        );
+        assert_eq!(
+            get_member_role(&pool, community, team.id, &owner)
+                .await
+                .expect("read owner role")
+                .as_deref(),
+            Some("owner")
+        );
     }
 
     /// PEEK-173: an agent reads and writes the private channels its owner is a

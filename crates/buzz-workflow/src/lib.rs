@@ -153,15 +153,32 @@ impl WorkflowEngine {
         owner_pubkey: &[u8],
         def: &WorkflowDef,
     ) -> Result<(), WorkflowError> {
+        let lookup_failed = |e| {
+            WorkflowError::Unauthorized(format!("owner authority lookup failed (fail-closed): {e}"))
+        };
+        // In a team, a workflow a person's own agent owns runs with its
+        // person's place there; the agent's own row counts for nothing (SPEC
+        // §3.3). An agent whose person has left stands nowhere.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+        let standing_key = match self
+            .db
+            .team_standing(community_id, channel_id, owner_pubkey)
+            .await
+            .map_err(lookup_failed)?
+        {
+            buzz_db::channel_members::TeamStanding::Own => owner_pubkey.to_vec(),
+            buzz_db::channel_members::TeamStanding::Person(person) => person,
+            buzz_db::channel_members::TeamStanding::Nobody => {
+                return Err(WorkflowError::Unauthorized(
+                    "workflow owner lacks current channel authority".into(),
+                ));
+            }
+        };
         let role = self
             .db
-            .get_member_role(community_id, channel_id, owner_pubkey)
+            .get_member_role(community_id, channel_id, &standing_key)
             .await
-            .map_err(|e| {
-                WorkflowError::Unauthorized(format!(
-                    "owner authority lookup failed (fail-closed): {e}"
-                ))
-            })?;
+            .map_err(lookup_failed)?;
         if owner_authority_allows(role.as_deref(), def.requires_elevated_authority()) {
             Ok(())
         } else {
@@ -2102,6 +2119,69 @@ steps:
             owner_runs.len(),
             1,
             "channel owner's call_webhook workflow fires"
+        );
+    }
+
+    /// NOA-1: in a team, a workflow a person's own agent owns runs with its
+    /// person's place there and never with the agent's own row (SPEC §3.3).
+    /// Mutation: reading the agent's own role passes the second team and
+    /// refuses the first.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn owner_authority_of_an_agent_is_its_persons() {
+        let db = setup_db().await;
+        let person = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let other = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let agent = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        // The person owns `theirs`; `other` owns `elsewhere`, which still
+        // lists the agent as an owner from before 8 Dec.
+        let (community, theirs) = setup_channel(&db, &person, &other).await;
+        db.ensure_user(community, &agent).await.expect("agent user");
+        assert!(db
+            .set_agent_owner(community, &agent, &person)
+            .await
+            .expect("prove the agent's person"));
+        let elsewhere = Uuid::new_v4();
+        db.create_channel_with_id(
+            community,
+            elsewhere,
+            &format!("ch-{}", elsewhere.simple()),
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Open,
+            None,
+            &other,
+            None,
+        )
+        .await
+        .expect("create the other team");
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'owner')",
+        )
+        .bind(community.as_uuid())
+        .bind(elsewhere)
+        .bind(&agent)
+        .execute(db.pool())
+        .await
+        .expect("seat the agent's old owner row");
+
+        let engine = WorkflowEngine::new(db, WorkflowConfig::default());
+        let (hook, _) = WorkflowEngine::parse_yaml(concat!(
+            "name: hook\n",
+            "trigger:\n  on: message_posted\n",
+            "steps:\n  - id: s1\n    action: call_webhook\n    url: https://example.com/x\n",
+        ))
+        .expect("parse hook");
+        engine
+            .check_owner_authority(community, theirs, &agent, &hook)
+            .await
+            .expect("the agent's workflow runs where its person owns the team");
+        assert!(
+            engine
+                .check_owner_authority(community, elsewhere, &agent, &hook)
+                .await
+                .is_err(),
+            "the agent's own owner row grants nothing"
         );
     }
 }

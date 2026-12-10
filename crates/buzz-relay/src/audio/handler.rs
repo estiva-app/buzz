@@ -3046,8 +3046,24 @@ async fn check_membership_for_admission(
             })?;
         &parent_record
     };
+    // In a team, a person's own agent joins where its person stands, and its
+    // own row there counts for nothing (SPEC §3.3). The huddle's own room is
+    // not a team: there the agent's own row is its place, as in a DM.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+    let scope_key = match state
+        .db
+        .team_standing(tenant.community(), lifecycle_parent_id, pubkey_bytes)
+        .await
+        .map_err(AdmissionRefusal::Dependency)?
+    {
+        buzz_db::channel_members::TeamStanding::Own => pubkey_bytes.to_vec(),
+        buzz_db::channel_members::TeamStanding::Person(person) => person,
+        buzz_db::channel_members::TeamStanding::Nobody => {
+            return Err(AdmissionRefusal::Denied("not a member"));
+        }
+    };
     let scope_member = state
-        .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
+        .is_member_cached(tenant.community(), lifecycle_parent_id, &scope_key)
         .await
         .map_err(AdmissionRefusal::Dependency)?;
     if (scope_member || write_scope.visibility == "open")
@@ -3055,7 +3071,7 @@ async fn check_membership_for_admission(
             state,
             tenant.community(),
             lifecycle_parent_id,
-            pubkey_bytes,
+            &scope_key,
             write_scope,
             scope_member,
         )
@@ -3067,11 +3083,16 @@ async fn check_membership_for_admission(
         ));
     }
 
-    // Fast path: already a member.
-    let is_member = state
-        .is_member_cached(tenant.community(), channel_id, pubkey_bytes)
-        .await
-        .map_err(AdmissionRefusal::Dependency)?;
+    // Fast path: already a member. In the team itself that is the place
+    // judged above; in a huddle's own room, the caller's own row.
+    let is_member = if channel_id == lifecycle_parent_id {
+        scope_member
+    } else {
+        state
+            .is_member_cached(tenant.community(), channel_id, pubkey_bytes)
+            .await
+            .map_err(AdmissionRefusal::Dependency)?
+    };
 
     // An ephemeral huddle is its own channel with its own roles: a guest of
     // the huddle cannot join it either, even when they may write in the
@@ -3108,18 +3129,11 @@ async fn check_membership_for_admission(
     }
 
     // Auto-add path: private ephemeral channel + caller is member of parent.
-    if channel.ttl_seconds.is_some() {
-        let parent_member = state
-            .is_member_cached(tenant.community(), lifecycle_parent_id, pubkey_bytes)
-            .await
-            .map_err(AdmissionRefusal::Dependency)?;
-
-        if parent_member {
-            return Ok(MembershipAdmission::AutoAddRequired {
-                parent_channel_id: lifecycle_parent_id,
-                channel_created_by: channel.created_by.clone(),
-            });
-        }
+    if channel.ttl_seconds.is_some() && scope_member {
+        return Ok(MembershipAdmission::AutoAddRequired {
+            parent_channel_id: lifecycle_parent_id,
+            channel_created_by: channel.created_by.clone(),
+        });
     }
 
     Err(AdmissionRefusal::Denied("not a member"))
@@ -3293,6 +3307,31 @@ async fn commit_participant_join(
         })?;
     let event_id_hex = event.id.to_hex();
 
+    // Whose place in the lifecycle parent the re-reads below judge: a person's
+    // own agent's person, in a team (SPEC §3.3); the huddle's own room keeps
+    // the joiner's own row. Read before any lock: who owns an agent never
+    // changes, so it needs no serialization.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+    let parent_key = match state
+        .db
+        .team_standing(tenant.community(), parent_channel_id, pubkey_bytes)
+        .await?
+    {
+        buzz_db::channel_members::TeamStanding::Own => pubkey_bytes.to_vec(),
+        buzz_db::channel_members::TeamStanding::Person(person) => person,
+        buzz_db::channel_members::TeamStanding::Nobody => {
+            retire_shadow();
+            return Err(JoinCommitError::MembershipLost);
+        }
+    };
+    let key_in = |scope: Uuid| -> &[u8] {
+        if scope == parent_channel_id {
+            &parent_key
+        } else {
+            pubkey_bytes
+        }
+    };
+
     // 2. Begin a caller-owned DB transaction admitted for this community,
     //    before any channel-row or huddle-link lock below.
     let mut tx = state
@@ -3381,7 +3420,7 @@ async fn commit_participant_join(
         let parent_still_member = buzz_db::channel_members::is_member_in_transaction(
             membership.tx(),
             *parent_id,
-            pubkey_bytes,
+            key_in(*parent_id),
         )
         .await?;
 
@@ -3438,7 +3477,7 @@ async fn commit_participant_join(
         let role = buzz_db::channel_members::active_role_in_transaction(
             membership.tx(),
             scope,
-            pubkey_bytes,
+            key_in(scope),
         )
         .await?;
         let refusal = match role.as_deref() {
@@ -7881,6 +7920,131 @@ mod tests {
             .await
             .expect("count joins");
             assert_eq!(rows, 0, "a refused commit stores no 48101");
+        }
+
+        /// NOA-1: in a team, a person's own agent joins a huddle where its
+        /// person stands, with no row of its own, at the pre-join check and at
+        /// commit; its own row grants nothing once its person is out. SPEC §3.3.
+        /// Mutation: judging the parent on the agent's own key refuses the
+        /// first join.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn huddle_join_by_an_agent_stands_where_its_person_stands() {
+            use chrono::{Duration, Utc};
+            use std::sync::Arc;
+
+            let state = audio_test_state_real_db()
+                .await
+                .expect("postgres-ci provides a database");
+            let pool = state.db.pool().clone();
+            let (tenant, team_id, person_key) = seed_audio_fixture(&pool).await;
+            let community = tenant.community();
+            let community_uuid = *community.as_uuid();
+            let person = person_key.public_key().to_bytes().to_vec();
+            let agent_key = nostr::Keys::generate();
+            let agent = agent_key.public_key().to_bytes().to_vec();
+            for key in [&person, &agent] {
+                state
+                    .db
+                    .ensure_user(community, key)
+                    .await
+                    .expect("ensure user");
+            }
+            assert!(state
+                .db
+                .set_agent_owner(community, &agent, &person)
+                .await
+                .expect("prove the agent's person"));
+            sqlx::query(
+                "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
+            )
+            .bind(community_uuid)
+            .bind(hex::encode(&person))
+            .execute(&pool)
+            .await
+            .expect("seat the person on the relay");
+            sqlx::query(
+                "UPDATE channels SET visibility = 'private' WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_uuid)
+            .bind(team_id)
+            .execute(&pool)
+            .await
+            .expect("make the team private");
+
+            let join = || {
+                let state = state.clone();
+                let tenant = tenant.clone();
+                let agent = agent.clone();
+                let agent_hex = agent_key.public_key().to_hex();
+                async move {
+                    let admission =
+                        check_membership_for_admission(&state, &tenant, team_id, &agent, None)
+                            .await
+                            .map_err(|e| match e {
+                                AdmissionRefusal::Denied(reason) => reason.to_string(),
+                                AdmissionRefusal::Dependency(e) => e.to_string(),
+                            })?;
+                    let gate = crate::nip_fi_gate::SessionAdmissionGate::new(
+                        Utc::now() + Duration::hours(1),
+                        tokio_util::sync::CancellationToken::new(),
+                    );
+                    commit_participant_join(
+                        &state,
+                        &tenant,
+                        team_id,
+                        team_id,
+                        &agent_hex,
+                        &agent,
+                        Uuid::new_v4(),
+                        0,
+                        0,
+                        1,
+                        "1",
+                        &admission,
+                        &gate,
+                        &Arc::new(crate::audio::room::Room::new(tenant.community(), team_id)),
+                        None,
+                        None,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                }
+            };
+
+            join()
+                .await
+                .expect("the agent joins its person's team huddle without a row of its own");
+
+            // Its own row, with its person out of the team: nothing.
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                 VALUES ($1, $2, $3, 'member')",
+            )
+            .bind(community_uuid)
+            .bind(team_id)
+            .bind(&agent)
+            .execute(&pool)
+            .await
+            .expect("seat the agent's old row");
+            sqlx::query(
+                "UPDATE channel_members SET removed_at = NOW() \
+                 WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+            )
+            .bind(community_uuid)
+            .bind(team_id)
+            .bind(&person)
+            .execute(&pool)
+            .await
+            .expect("take the person out of the team");
+            state.invalidate_membership(&tenant, team_id, &person);
+            state.invalidate_membership(&tenant, team_id, &agent);
+            assert_eq!(
+                join().await,
+                Err("not a member".to_string()),
+                "the agent's own row grants nothing"
+            );
         }
 
         // A paired, deny-clean audio AUTH refused by ordinary policy, relay

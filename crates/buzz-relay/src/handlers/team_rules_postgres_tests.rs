@@ -2378,3 +2378,76 @@ async fn an_agent_listed_as_owner_leaves_a_team_with_none() {
         .await,
     );
 }
+
+/// NOA-1: a team-local moderation action by a person's own agent is judged by
+/// its person's role in the team, never by its own row (SPEC §3.3): accepted
+/// in its person's team with no row of its own, refused in a team where only
+/// its own old owner row stands.
+/// Mutation: reading the agent's own role in `authorize_moderation_action`
+/// refuses the first and accepts the second → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_moderators_agent_moderates_where_its_person_does() {
+    use crate::handlers::moderation_authz::{
+        authorize_moderation_action, ModerationAction, ModerationTarget,
+    };
+    let (state, tenant, person, outsider, theirs) = team("agent-moderation").await;
+    let elsewhere = create_team(&state, &tenant, &outsider, &[]).await;
+    let agent = Keys::generate();
+    for keys in [&person, &agent] {
+        state
+            .db
+            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .await
+            .expect("ensure user");
+    }
+    assert!(state
+        .db
+        .set_agent_owner(
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            person.public_key().as_bytes(),
+        )
+        .await
+        .expect("set agent owner"));
+    let pool = state.db.pool().clone();
+    sqlx::query(
+        "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member') \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(person.public_key().to_hex())
+    .execute(&pool)
+    .await
+    .expect("seat the person on the relay");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+         VALUES ($1, $2, $3, 'owner')",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(elsewhere)
+    .bind(agent.public_key().as_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .expect("seat the agent's old owner row");
+
+    let target = [7u8; 32];
+    let actor = agent.public_key().to_bytes();
+    let moderate = |team: Uuid| {
+        authorize_moderation_action(
+            &tenant,
+            &state,
+            &actor,
+            Some(team),
+            ModerationTarget::Event(&target),
+            ModerationAction::DeleteMessage,
+        )
+    };
+    moderate(theirs)
+        .await
+        .expect("the agent moderates where its person owns the team");
+    assert!(
+        moderate(elsewhere).await.is_err(),
+        "the agent's own owner row grants nothing"
+    );
+}

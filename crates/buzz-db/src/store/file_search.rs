@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use buzz_core::fields::{self, FileAddress, Root, DELETED_FIELD, TEXT_FIELD};
 use buzz_core::file_search::{self as words, Text, INDEXED_TYPES};
-use buzz_core::kind::KIND_LL_CHANGE;
+use buzz_core::kind::{KIND_LL_CHANGE, KIND_NAMED_FILE};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -145,6 +145,33 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
     .bind(&file.d)
     .fetch_optional(tx.conn())
     .await?;
+    // A named file has words only when it is a highlight (its `k`, §6.1): as
+    // born and, when converted since, as its current form says too, so a
+    // highlight turned into another named type leaves search.
+    let current_k: Option<String> = if forms.is_some() && file.kind == KIND_NAMED_FILE {
+        sqlx::query_scalar(
+            "SELECT (SELECT t->>1 FROM jsonb_array_elements(tags) t WHERE t->>0 = 'k' LIMIT 1) \
+             FROM events WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
+             AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1",
+        )
+        .bind(community.as_uuid())
+        .bind(file.kind as i32)
+        .bind(&pubkey)
+        .bind(&file.d)
+        .fetch_optional(tx.conn())
+        .await?
+        .flatten()
+    } else {
+        None
+    };
+    let converted_away = forms.is_some()
+        && file.kind == KIND_NAMED_FILE
+        && !words::is_indexed_file(file.kind, current_k.as_deref());
+    let root = root
+        .map(|(id, at, tags, content)| (id, at, tags_of(tags), content))
+        .filter(|(_, _, tags, _)| {
+            !converted_away && words::is_indexed_file(file.kind, first(tags, "k"))
+        });
     let Some((root_id, created_at, root_tags, root_content)) = root else {
         sqlx::query(
             "DELETE FROM file_search WHERE community_id = $1 AND file_kind = $2 \
@@ -158,7 +185,6 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
         .await?;
         return Ok(());
     };
-    let root_tags = tags_of(root_tags);
     let root = Root {
         id: hex::encode(&root_id),
         created_at: created_at.timestamp(),
@@ -453,6 +479,10 @@ impl Db {
             return Ok(BackfillCount::default());
         }
         let kinds: Vec<i32> = vec![kind as i32];
+        // Of named files only highlights are indexed: the others are neither
+        // read again nor counted as missing.
+        const ONLY_HIGHLIGHTS: &str =
+            "(kind <> 30852 OR tags @> jsonb_build_array(jsonb_build_array('k', $3::text)))";
         let count_rows = |pool: sqlx::PgPool| async move {
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM file_search WHERE community_id = $1 AND file_kind = $2",
@@ -464,14 +494,16 @@ impl Db {
         };
         let rows_before = count_rows(self.pool.clone()).await?;
         let addresses: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(
-            "SELECT kind, pubkey, d_tag FROM events \
+            sqlx::AssertSqlSafe(format!("SELECT kind, pubkey, d_tag FROM events \
              WHERE community_id = $1 AND kind = ANY($2) AND deleted_at IS NULL AND d_tag IS NOT NULL \
-             UNION SELECT file_kind, file_pubkey, file_d FROM file_search \
+             AND {ONLY_HIGHLIGHTS} UNION SELECT file_kind, file_pubkey, file_d FROM file_search \
              WHERE community_id = $1 AND file_kind = ANY($2) \
              ORDER BY 1, 2, 3",
+        )),
         )
         .bind(community.as_uuid())
         .bind(&kinds)
+        .bind(words::HIGHLIGHT_TYPE)
         .fetch_all(&self.pool)
         .await?;
         let files: Vec<FileAddress> = addresses
@@ -503,13 +535,17 @@ impl Db {
         let missing: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(DISTINCT (e.kind, e.pubkey, e.d_tag)) FROM events e \
              WHERE e.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
-             AND e.d_tag IS NOT NULL AND {} AND NOT EXISTS (SELECT 1 FROM file_search s \
+             AND e.d_tag IS NOT NULL AND {} AND {} AND NOT EXISTS (SELECT 1 FROM file_search s \
                WHERE s.community_id = e.community_id AND s.file_kind = e.kind \
                AND s.file_pubkey = e.pubkey AND s.file_d = e.d_tag)",
             crate::store::forms::current_form_only("e."),
+            ONLY_HIGHLIGHTS
+                .replace("kind", "e.kind")
+                .replace("tags", "e.tags"),
         )))
         .bind(community.as_uuid())
         .bind(&kinds)
+        .bind(words::HIGHLIGHT_TYPE)
         .fetch_one(&self.pool)
         .await?;
         Ok(BackfillCount {

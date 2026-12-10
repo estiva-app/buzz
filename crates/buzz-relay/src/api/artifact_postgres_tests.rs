@@ -2606,6 +2606,97 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
     assert!(status.is_success() && found(&body).is_empty(), "{body}");
 }
 
+/// HIGH-4, SPEC §6.13: search finds a highlight (a named file whose `k` is
+/// `osnova.highlight`, a To-do or a Journal entry as much as a passage marked
+/// in a page) by its current title, never by an old one or its word; a named
+/// file of another type is never words, and the backfill does not wait on it.
+/// Mutations: drop `is_indexed_file`'s type check → RED (the other type is
+/// found); drop `ONLY_HIGHLIGHTS` from the backfill's missing count → RED
+/// (missing stays 1); index the `word` field → RED ("decision" finds it).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn search_finds_a_highlight_by_its_title_and_no_other_named_type() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs() - 100;
+    let t = tag_of;
+    let h = f.home.to_string();
+    let me = f.owner.public_key().to_hex();
+    let named = |k: &str, title: &str, at: u64| {
+        let d = Uuid::new_v4().to_string();
+        let first = signed(
+            &f.owner,
+            30852,
+            vec![
+                t(&["d", &d]),
+                t(&["k", k]),
+                t(&["h", &h]),
+                t(&["set", "title", title]),
+                t(&["set", "word", "decision"]),
+            ],
+            "",
+            at,
+        );
+        (format!("30852:{me}:{d}"), d, first)
+    };
+    let (mark_a, mark_d, mark) = named("osnova.highlight", "Wombatquux comes first", now);
+    f.publish(&mark).await;
+    let (_, _, other) = named("osnova.candidate", "Wombatquux hire", now + 1);
+    f.publish(&other).await;
+    let rename = signed(
+        &f.owner,
+        1851,
+        vec![
+            t(&["a", &mark_a]),
+            t(&["O", &mark_d]),
+            t(&["K", "osnova.highlight"]),
+            t(&["h", &h]),
+            t(&["set", "title", "Numbatzorp comes first", &mark.id.to_hex()]),
+        ],
+        "",
+        now + 2,
+    );
+    f.publish(&rename).await;
+
+    let count = f
+        .state
+        .db
+        .backfill_file_search(f.community, buzz_core::kind::KIND_NAMED_FILE)
+        .await
+        .unwrap();
+    assert_eq!(count.missing, 0, "{count:?}");
+
+    let found = |body: &Value| -> Vec<String> {
+        body["matches"]
+            .as_array()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|m| m["a"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let search = |typed: &str| json!([{"fields": "newest", "kinds": [30852], "search": typed}]);
+    let (status, body) = f.request("/query", search("numbatzorp")).await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "not listed before its backfill: {body}"
+    );
+    f.state
+        .file_search_ready
+        .mark(buzz_core::kind::KIND_NAMED_FILE);
+    let (status, body) = f.request("/query", search("numbatzorp")).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(found(&body), vec![mark_a], "{body}");
+    for typed in ["wombatquux", "decision"] {
+        let (status, body) = f.request("/query", search(typed)).await;
+        assert!(
+            status.is_success() && found(&body).is_empty(),
+            "{typed}: {body}"
+        );
+    }
+}
+
 /// ATO-2, SPEC §6.15: a To-do converts into an issue in place and back. The
 /// issue form's empty first record lands on the To-do's id; one change sets
 /// `form`, its first `prev` the To-do's first record; the issue's next change

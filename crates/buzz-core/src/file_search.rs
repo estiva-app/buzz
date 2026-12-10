@@ -11,19 +11,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
 
 use crate::fields::{DELETED_FIELD, TEXT_FIELD};
-use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT};
+use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND_NAMED_FILE};
 
 /// The SPEC §13.3 block document, the one labelled text format the relay reads.
 pub const BLOCKS_FORMAT: &str = "estiva-blocks-1";
 
+/// The one named type search finds (§6.1: a named file's type is its first
+/// record's `k`): of the files a named record holds, only highlights are
+/// indexed, so kind 30852 in search means a highlight.
+pub const HIGHLIGHT_TYPE: &str = "osnova.highlight";
+
 /// The types search finds by their words, each by its first-record kind. A
 /// type is listed in NIP-11 `file_search` once every file of it is indexed.
-pub const INDEXED_TYPES: [(u32, &str); 4] = [
+pub const INDEXED_TYPES: [(u32, &str); 5] = [
     (KIND_LL_PROJECT, "osnova.project"),
     (KIND_LL_ISSUE, "osnova.issue"),
     (KIND_DOCUMENT, "osnova.document"),
     (KIND_FILE, "osnova.topic"),
+    (KIND_NAMED_FILE, HIGHLIGHT_TYPE),
 ];
+
+/// Whether a file of `kind` whose first record names type `k` is indexed: a
+/// named file only when it is a highlight, every other indexed kind always.
+pub fn is_indexed_file(kind: u32, k: Option<&str>) -> bool {
+    is_indexed_kind(kind) && (kind != KIND_NAMED_FILE || k == Some(HIGHLIGHT_TYPE))
+}
 
 /// The fields a project's words come from (TYPES.md): its title, summary, key
 /// and text. Status, lead and archived are not words.
@@ -45,6 +57,10 @@ pub const DOCUMENT_WORD_FIELDS: [&str; 4] = ["title", "summary", NO_FIELD, TEXT_
 /// its words, and its conversation is found as messages are.
 pub const TOPIC_WORD_FIELDS: [&str; 4] = ["title", "summary", NO_FIELD, NO_FIELD];
 
+/// The fields a highlight's words come from: its title. Its word, sources and
+/// passages are not words: the passage is found as its page is.
+pub const HIGHLIGHT_WORD_FIELDS: [&str; 4] = ["title", NO_FIELD, NO_FIELD, NO_FIELD];
+
 /// The fields a file of `kind`'s words come from, in the order title,
 /// summary, key, text; [`NO_FIELD`] where the type has none.
 pub fn word_fields(kind: u32) -> [&'static str; 4] {
@@ -52,6 +68,7 @@ pub fn word_fields(kind: u32) -> [&'static str; 4] {
         KIND_LL_ISSUE => ISSUE_WORD_FIELDS,
         KIND_DOCUMENT => DOCUMENT_WORD_FIELDS,
         KIND_FILE => TOPIC_WORD_FIELDS,
+        KIND_NAMED_FILE => HIGHLIGHT_WORD_FIELDS,
         _ => WORD_FIELDS,
     }
 }
@@ -111,6 +128,7 @@ pub fn type_of_kind(kind: u32) -> String {
         crate::kind::KIND_DOCUMENT => "osnova.document".to_owned(),
         KIND_LL_PROJECT => "osnova.project".to_owned(),
         crate::kind::KIND_LL_ISSUE => "osnova.issue".to_owned(),
+        KIND_NAMED_FILE => HIGHLIGHT_TYPE.to_owned(),
         other => format!("kind {other}"),
     }
 }
@@ -447,10 +465,13 @@ mod tests {
         }
         assert!(is_indexed_kind(KIND_LL_PROJECT));
         assert!(is_indexed_kind(KIND_LL_ISSUE));
-        assert!(
-            is_indexed_kind(crate::kind::KIND_DOCUMENT)
-                && !is_indexed_kind(crate::kind::KIND_NAMED_FILE)
-        );
+        assert!(is_indexed_kind(crate::kind::KIND_DOCUMENT));
+        // Of named files, only a highlight: another named type is never words.
+        assert!(is_indexed_file(KIND_NAMED_FILE, Some("osnova.highlight")));
+        assert!(!is_indexed_file(KIND_NAMED_FILE, Some("osnova.decision")));
+        assert!(!is_indexed_file(KIND_NAMED_FILE, None));
+        assert!(is_indexed_file(KIND_LL_ISSUE, None));
+        assert!(!is_indexed_file(9802, Some("osnova.highlight")));
         assert_eq!(type_of_kind(KIND_LL_ISSUE), "osnova.issue");
     }
 
@@ -464,9 +485,9 @@ mod tests {
         assert_eq!(ready.types(), ["osnova.project"]);
         assert!(!ready.is_ready(KIND_LL_ISSUE));
         ready.mark(KIND_LL_ISSUE);
-        ready.mark(crate::kind::KIND_NAMED_FILE);
+        ready.mark(9802);
         assert_eq!(ready.types(), ["osnova.project", "osnova.issue"]);
-        assert!(!ready.is_ready(crate::kind::KIND_NAMED_FILE));
+        assert!(!ready.is_ready(KIND_NAMED_FILE));
         assert!(!ready.is_ready(KIND_DOCUMENT));
         ready.mark(KIND_DOCUMENT);
         ready.mark(KIND_FILE);
@@ -479,6 +500,8 @@ mod tests {
                 "osnova.topic"
             ]
         );
+        ready.mark(KIND_NAMED_FILE);
+        assert_eq!(ready.types().last(), Some(&"osnova.highlight"));
     }
 
     /// A document has no key and a topic no text: a change to a field a type
@@ -496,5 +519,17 @@ mod tests {
         assert!(!changes_words(KIND_DOCUMENT, "key"));
         assert!(!changes_words(KIND_FILE, NO_FIELD));
         assert!(changes_words(KIND_FILE, "summary"));
+    }
+
+    /// A highlight is found by its title: renaming it changes its words and
+    /// deleting it takes it out; its word, sources and passages are never words.
+    #[test]
+    fn a_highlight_is_found_by_its_title() {
+        assert_eq!(word_fields(KIND_NAMED_FILE), ["title", "", "", ""]);
+        assert!(changes_words(KIND_NAMED_FILE, "title"));
+        assert!(changes_words(KIND_NAMED_FILE, DELETED_FIELD));
+        for field in ["word", "summary", "sources", "description"] {
+            assert!(!changes_words(KIND_NAMED_FILE, field), "{field}");
+        }
     }
 }

@@ -51,7 +51,7 @@ Read the one named before touching its behaviour.
 | Edit (`40003`) names exactly one target | Now the same (`single_edit_target`, `EDIT_TARGET_DENIED`) | **Move** | Take upstream's check and drop ours in `ingest.rs`; keep our refusal's test |
 | A reaction or deletion whose `h` names another channel | Refused (#9006) | **Move** | Our apps send no `h` there; SPEC §6.5/§6.6 says what an `h` must be |
 | File ids are random lowercase uuids, unique across kinds | No file ids | **Keep** | |
-| Read state hidden by `read_state_viewer` | `AUTHOR_ONLY_KINDS` works per kind | **Keep** our test, **move** onto upstream's path: call `is_read_state_event` from `is_author_only_event_kind` (`buzz-core/src/kind.rs`). Adding `30078` to the list would hide every app's data | Probe `limit`, `until` and COUNT as another person, on the socket and `/query` |
+| Read state hidden by `read_state_viewer` | `AUTHOR_ONLY_KINDS` works per kind | **Keep** our test, **move** onto upstream's path: call `is_read_state_event` from `is_author_only_event_kind` (`buzz-core/src/kind.rs`). Adding `30078` to the list would hide every app's data. Two more seams: before `LIMIT`, upstream's `push_author_only_visibility` (on `EventQuery.reader`, which replaced the field beside our `read_state_viewer`) returns early when no requested kind is author-only, so it must treat `30078` read state as one; and live delivery (`handlers/event.rs`) | Probe `limit`, `until` and COUNT as another person, on the socket and `/query`; and as QA-2 keep a request open on `kinds:[30078]` while QA-1 reads: nothing arrives |
 
 ### HTTP endpoints and settings
 
@@ -70,13 +70,14 @@ Read the one named before touching its behaviour.
 | Difference | Upstream | Answer | What the merge does |
 | --- | --- | --- | --- |
 | Guests and hidden channels are refused on every channel today (`refuse_unshaped_folder_setting`: `join_role guest`, `unlisted true`, unless built with `guest-and-unlisted`) | Both on (`join_role`, `unlisted`) | **Keep**: a guest crosses "only its members add or mark", and a reaction on an unlisted team would not reach someone outside it | Call our refusal from every upstream path that sets either, the new ones included |
-| Any member adds | New `admin_adds` limits adding to owners | **Keep** | Refuse `admin_adds` in the same function |
+| A non-member never adds someone else (`decide_member_put` in `buzz-core/src/channel.rs`: `actor_role … can_post()`, else `GuestCannotAdd`) | Lets a non-member add on an open channel with the default `join_role = member` | **Keep**: `anyone-may-join-an-open-team-and-only-its-members-add-or-mark` | Keep our line in the conflicting hunk and the `channel_authz.rs` rows that expect `GuestCannotAdd`. Refusing `guest` alone does not keep it |
+| Any member adds to a team | New `admin_adds` limits adding to owners | **Keep** on teams; **move** elsewhere | Refuse `admin_adds` on a team only |
 | `auto_join` (new people added to a channel) | Relay owner or admin sets it | **Move** | Stays on, as upstream has it |
-| Private team front is listed under the team's name | `0083` refuses two listed channels with one name | **Keep** the front listed under its team's name, so `0083` keeps private team names unique too | Refuse a create or rename whose name another team or front holds, with a reason, before any write: a front that fails to follow its team must not leave the two apart |
+| Private team front is listed under the team's name | `0083` refuses two listed channels with one name | **Keep** the front listed under its team's name, so `0083` keeps private team names unique too | `pair_private_team_front` and `follow_team_on_front` copy the name, and `0083` would refuse that copy. So a private team's create or rename is checked against every listed name first, with a reason; and the follow writes name and archive separately, so a refused name never stops an archive reaching the front (Miky, 11 Dec: private teams are unique too) |
 | A private group can't be made open once others were in it (#9307) | Same | **Move** | Runs after our `visibility-kept`, so a team keeps that refusal and its code |
 | Only the owner removes an agent from a DM | Anyone in the DM may (#9727) | **Keep** until twins stage 2 (the agent record) | |
 | A hidden DM comes back only when its person opens it | Comes back when someone else in it writes (`unhide_dm_for_recipients`) | **Move** (Miky, 9 Dec) | Check Peek's DM list shows it again after the merge |
-| An agent follows its person in every access check | Its own access paths, now including live mentions (#10275) and access caches | **Keep** our one definition | Feed history, `/query`, COUNT, live mentions and the caches from it. Probe: QA-1's agent gets a live mention in QA-1's private team, and none after QA-1 leaves |
+| An agent follows its person in every access check | Its own access paths, now including live mentions (#10275) and access caches | **Keep** our one definition | It lives only in the SQL of `get_accessible_channel_ids` (`channel_members.rs`: the owner union and `NOT agent_row_in_team`). Upstream's cached check (`state.rs`, `can_read_channel_cached`) reads two halves, member channels and listed open ones, and no longer calls it: put the agent rule into both halves. Probe within seconds of a change (the cache holds 10 s), and once with an agent row in a team: QA-1's agent reads QA-1's private team, an agent row of its own lets it in nowhere, and it reads nothing there seconds after QA-1 leaves |
 | A removed agent stays out; no whole-DM delete; a team's last owner may leave; admins look after an ownerless team | No equivalent | **Keep** | |
 | A move writes both teams' lists in one action | No lists | **Keep** | |
 
@@ -89,7 +90,7 @@ Read the one named before touching its behaviour.
 | Postgres search with word starts over current fields | Same engine; upstream's OpenSearch change (#10142) does not reach us | **Keep** | |
 | NIP-77 reconciliation, field heads, file list, history, forms | None | **Keep** | |
 | Subscription ids escaped in live frames | Fixed (#9982) | **Move** | Take theirs (`handlers/event.rs`) |
-| Live mentions | New (#10275): a request that opts in with `#t: buzz:mentions` hears mentions in every channel its reader may read; kinds `9`, `40003`, `40007`, `46010`, not `1111` | **Move** | Advertised as upstream has it. Our comment mentions are not in it |
+| Live mentions | New (#10275), off unless `BUZZ_LIVE_MENTIONS_ENABLED`: a request that opts in with `#t: buzz:mentions` hears mentions in every channel its reader may read; kinds `9`, `40003`, `40007`, `46010`, not `1111` | **Move**: off, as upstream ships it | Turning it on is its own change, after the agent rule is in the cached check |
 
 ### Build, deploy and operation
 
@@ -97,10 +98,11 @@ Read the one named before touching its behaviour.
 | --- | --- | --- | --- |
 | Our image (`relay-image.yml`), update timer and `deploy/estiva` | Publishes Block's images and charts | **Keep** | We already pass `BUZZ_SOURCE_SHA`; after the merge, check NIP-11 names the live commit (#9827) |
 | 13 files touched in `desktop/` and `mobile/` | Removed them | **Move** | Delete ours |
-| Erasing an account | Purges the person's messages, reactions, edits and settings; keeps repositories and canvases (#10348); the build fails on an unclassified kind | **Move**, as upstream (Miky, 11 Dec: what a person said goes, the work they did stays) | Content: add `1111`, as upstream erases its own comments (`45003`). Retained: `1851`, `1852`, `1853`, `9101`, `9802`, `30840`, `30842`, `30850`, `30851`, `30852`, `30890` |
+| Erasing an account | Purges the person's messages, reactions, edits and settings; keeps repositories and canvases (#10348); the build fails on an unclassified kind | **Move**, as upstream (Miky, 11 Dec: what a person said goes, comments included; the work they did stays) | Content: add `1111`, as upstream erases its own comments (`45003`). Retained: `1851`, `1852`, `1853`, `9101`, `9802`, `30840`, `30842`, `30850`, `30851`, `30852`, `30890`, `31989`, `31990` |
 | Backfill framework and its admin API (#10314, #10317), auto-join index (#9222) | New | **Move** | Run its migrations in the rehearsal |
 | Webhook gateway (#10295, #10366) | New | **Move** | We do not deploy it |
-| Pins, send later, custom emoji, git governance, membership snapshot | New | **Move**: they stay on, and our apps do not draw them | Using one in an app is its own project |
+| Pins, send later, custom emoji, git governance | New, on | **Move**: they stay on, and our apps do not draw them | Using one in an app is its own project |
+| Membership snapshot and public memberships | New, off unless `BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED` / `BUZZ_MEMBERSHIP_PUBLIC_ENABLED` | **Move**: off, as upstream ships it | |
 
 ## Our writes
 
@@ -113,6 +115,16 @@ form (below, "admission"). Read from code at `1bfd2c2f3a` against upstream
 `1d7cca83ec`: no merge was made and no test run, so **every test below is still
 to be written, and the merge passes only with them**.
 
+Which upstream change replaced each database guard these writes leaned on: the
+write fence, #8326 (every row); community foreign keys, #9740 (every row but the
+front's follow and the private team's copies); `community_id` never assigned,
+#8320 and #9398 (front pairing); `require_channel` and `require_user`, #9404
+(Company team, its list, agent rows, agent owner, file changes); the commit-time
+floor, #8325 (file changes, Company list, team lists); the roster trigger, #8696
+(member snapshot). #9399 replaced a workflow trigger, and no write of ours
+touches workflows. `file_field_heads`, `file_forms` and `file_search` are ours
+and never had a database guard.
+
 | Our write | Check after the merge | Test: do this, and expect |
 | --- | --- | --- |
 | A front follows its team's name and archive (`follow_team_on_front`) | **None as written**: it writes on the pool. Wrap it in admission | In a fenced community: refused, front unchanged |
@@ -123,7 +135,7 @@ to be written, and the merge passes only with them**.
 | An agent's own rows are dropped from a team | Admission. Set `sync_modified_at` | The agent's sync reports the removal. Fenced: refused |
 | An agent's owner is read from its profile | `require_user`, admission (not traced on this path) | An owner with no user row: refused, nothing written |
 | `file_field_heads`, `file_forms`, `file_search` | Admission. Keep all three in `EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` | Purge a community: no rows left. Write while fenced: refused |
-| The hooks that refresh those tables on a delete | **At risk**: upstream moved deletes to `store/event_deletion.rs`, so taking their side drops our hooks | Delete a title change by kind `5` and by `9005`: the old title returns in the list and search, and the deleted words find nothing |
+| The hooks that refresh those tables on a delete | **At risk**: upstream moved deletes to `store/event_deletion.rs`, so taking their side drops our hooks | Delete a title change by kind `5` and by `9005`: the old title returns in the list and search, and the deleted words find nothing. Delete a file by an `a` tag (`soft_delete_by_coordinate` → `reindex_file`, upstream's `remove_coordinate_versions_in_tx`): search finds nothing |
 | File changes and suggestions | Upstream's insert helpers (floor, `require_channel`) | A change dated 961 s ago, or naming a missing channel: refused |
 | Team lists and moves (`30890`) | Admission and the floor | A move whose second write fails changes neither list |
 | A private team's copies of its list are removed | Admission | Fenced: refused |

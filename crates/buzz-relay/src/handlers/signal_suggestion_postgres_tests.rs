@@ -314,6 +314,32 @@ async fn an_issue_lists_only_a_signal_every_reader_of_it_reads() {
             accepted(&result);
         }
     }
+    // The same add is checked when an empty `a` comes before the issue's,
+    // and when it sets `lists:<d>` rather than naming it in `field`.
+    let field = format!("lists:{private_todo}");
+    let empty_a_first: [&[&str]; 9] = [
+        &["a", ""],
+        &["a", issue.as_str()],
+        &["O", d.as_str()],
+        &["h", h.as_str()],
+        &["field", field.as_str()],
+        &["value", "true"],
+        &["o", private_todo.as_str()],
+        &["ts", ts.as_str()],
+        &["prev", root.as_str()],
+    ];
+    coded(
+        &send(&state, &tenant, &owner, 1851, &empty_a_first).await,
+        READERS,
+    );
+    let by_set: [&[&str]; 5] = [
+        &["a", issue.as_str()],
+        &["O", d.as_str()],
+        &["h", h.as_str()],
+        &["set", field.as_str(), "true", root.as_str()],
+        &["ts", ts.as_str()],
+    ];
+    coded(&send(&state, &tenant, &owner, 1851, &by_set).await, READERS);
 }
 
 /// Undo after ✕ (Miky, 10 Dec kickoff): the person deletes their own

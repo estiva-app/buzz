@@ -154,6 +154,32 @@ impl Fixture {
         };
         self.request_as(key, "/events", json!(event)).await
     }
+    /// A first record stored workspace-wide while it names a private team by
+    /// `buzz-channel`: ingest refuses that since PRI-2 (`other-room`), so a
+    /// relay holds one only from before the rule, and the home check still
+    /// has to keep it from people outside the team. Stored the one way left,
+    /// past ingest, with no `h`.
+    async fn store_from_before_the_rule(&self, event: &Event) {
+        let d = event
+            .tags
+            .iter()
+            .find(|t| t.kind().to_string() == "d")
+            .and_then(|t| t.content())
+            .expect("a d tag")
+            .to_owned();
+        let stored = self
+            .state
+            .db
+            .replace_parameterized_event_with_status(self.community, event, &d, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.status,
+            buzz_db::replaceable::ParameterizedReplaceStatus::Inserted,
+            "{:?}",
+            stored.refusal
+        );
+    }
 }
 
 #[tokio::test]
@@ -856,7 +882,7 @@ async fn opening_a_file_reads_one_text_only_for_readers_of_its_home() {
         "",
         now - 100,
     );
-    f.publish(&root).await;
+    f.store_from_before_the_rule(&root).await;
     let a = format!("30850:{}:{d}", f.owner.public_key().to_hex());
     let change = |field: &str, value: &str, prev: &Event, at: u64| {
         signed(
@@ -978,7 +1004,7 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
         "",
         now - 100,
     );
-    f.publish(&project).await;
+    f.store_from_before_the_rule(&project).await;
     let project_a = format!("30850:{owner}:{project_d}");
     let issue_d = Uuid::new_v4().to_string();
     let issue = signed(
@@ -1112,7 +1138,7 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
 /// Estiva: the list read with `search` (SPEC §6.13) answers the signed records
 /// and, beside them, a match per file in rank order, with the words around a
 /// text match; someone who cannot read the project's home finds nothing; a
-/// type that is not indexed is refused, not answered empty.
+/// kind that is no file's is refused, not answered empty.
 /// Mutation: answer from the index without checking the reader's homes →
 /// RED (the peer finds the private project).
 #[tokio::test]
@@ -1220,7 +1246,7 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
         "",
         now - 9,
     );
-    f.publish(&wide).await;
+    f.store_from_before_the_rule(&wide).await;
     let (_, body) = f
         .request_as(&f.peer, "/query", json!([{"kinds": [30850], "#d": [d2]}]))
         .await;
@@ -1234,17 +1260,21 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
     let (_, body) = f.request("/query", search("quokka")).await;
     assert_eq!(body["matches"].as_array().map(Vec::len), Some(1), "{body}");
 
-    // A type that is never indexed is refused; issues, indexed but not yet
-    // filled (only projects are marked here), are asked to wait.
+    // A kind that is no file's is refused, never answered empty; every file
+    // kind is indexed since highlights are (HIGH-4), and issues and highlights,
+    // not yet filled (only projects are marked here), are asked to wait.
     let (status, body) = f
         .request(
             "/query",
-            json!([{"fields": "newest", "kinds": [30852], "search": "zanzib"}]),
+            json!([{"fields": "newest", "kinds": [1], "search": "zanzib"}]),
         )
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.to_string().contains("is not indexed"), "{body}");
-    for kinds in [json!([30851]), json!([30850, 30851])] {
+    assert!(
+        body.to_string().contains("kinds must be file kinds"),
+        "{body}"
+    );
+    for kinds in [json!([30851]), json!([30852]), json!([30850, 30851])] {
         let (status, body) = f
             .request(
                 "/query",
@@ -1393,8 +1423,10 @@ async fn the_company_folder_is_marked_once_and_born_with_a_workspace() {
 }
 
 /// Estiva: the Company Folder (SPEC §3.4) through ingest. A delete, an archive
-/// (by 9002, by a TTL, by a 1851 in either form) and a make-private are
-/// refused, naming the Company Folder; the same on another Folder lands. A
+/// (by 9002, by a TTL, by a 1851 in either form) are refused, naming the
+/// Company Folder, and a make-private is refused naming the Company Folder
+/// before its state is signed, and after it because a team keeps its
+/// visibility (since PRI-2); the same on another Folder lands. A
 /// rename lands and its relay-signed 39000 keeps the mark. A client's mark, on
 /// any Folder with any value, is refused. Mutation: drop the `channel.company`
 /// guard in validate_admin_event → RED (the 9008 lands); drop
@@ -1410,6 +1442,25 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
             .await
             .unwrap(),
         buzz_db::company_folder::CompanyMark::Marked
+    );
+    // Before its state is signed, a team's own visibility rule does not hold
+    // it yet: only the Company team's rule keeps it open.
+    let (_, body) = f
+        .try_publish(&signed(
+            &f.owner,
+            9002,
+            vec![
+                tag_of(&["h", &f.home.to_string()]),
+                tag_of(&["visibility", "private"]),
+            ],
+            "",
+            nostr::Timestamp::now().as_secs(),
+        ))
+        .await;
+    assert!(
+        body.to_string()
+            .contains("invalid: company-team-kept: the Company team is kept for good"),
+        "{body}"
     );
     // Marked, but its state never signed (a start that failed midway): the
     // next start signs its 39000 and its 30890 instead of calling it
@@ -1465,8 +1516,18 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
                 .tags
                 .iter()
                 .any(|t| t.kind().to_string() == "archived");
+        let private = event.kind.as_u16() == 9002
+            && event
+                .tags
+                .iter()
+                .any(|t| t.kind().to_string() == "visibility");
         let want = if flag {
             "invalid: archive-by-field: a team is archived by its archived field"
+        } else if private {
+            // A team keeps its visibility since PRI-2 (a plain group, as in
+            // the controls below, may still change it), so the Company team's
+            // make-private is refused by that rule before its own.
+            "invalid: visibility-kept: an open team stays open"
         } else {
             "invalid: company-team-kept: the Company team is kept for good"
         };

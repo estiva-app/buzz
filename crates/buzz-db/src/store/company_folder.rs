@@ -37,8 +37,9 @@ macro_rules! in_company {
 /// Every workspace member that is not a service, and is not on the roster, is
 /// put on it with a `kind:9000` the relay signs and stores; everyone on the
 /// roster who is no longer in the company is taken off with a `kind:9001`.
-/// An agent admitted through its owner is never put on, and stays while its
-/// owner is in the company. A workspace with no Company team is left alone.
+/// A person's own agent (a key the relay holds an owner for) is never put on,
+/// even one that is a workspace member itself: it stands where its person
+/// stands (SPEC §3.3, §3.4). A workspace with no Company team is left alone.
 /// Returns the stored commands, for the relay to fan out and to republish the
 /// team's `kind:39002` after commit.
 ///
@@ -67,6 +68,8 @@ pub(crate) async fn sync_company_roster(
          WHERE rm.community_id = $1 AND NOT rm.service AND NOT EXISTS ( \
            SELECT 1 FROM channel_members cm WHERE cm.community_id = $1 AND cm.channel_id = $2 \
            AND cm.removed_at IS NULL AND encode(cm.pubkey, 'hex') = rm.pubkey) \
+         AND NOT EXISTS (SELECT 1 FROM users ag WHERE ag.community_id = $1 \
+           AND encode(ag.pubkey, 'hex') = rm.pubkey AND ag.agent_owner_pubkey IS NOT NULL) \
          ORDER BY rm.created_at ASC, rm.pubkey ASC",
     )
     .bind(community.as_uuid())

@@ -1,6 +1,10 @@
 /// NIP-42 authentication handler.
 pub mod admin_action_worker;
 pub mod admin_outbox_worker;
+/// A person's own agent is never on a team's list (SPEC §3.3).
+pub mod agent_rows;
+#[cfg(test)]
+mod agent_rows_postgres_tests;
 pub mod auth;
 /// Pure NIP-29 channel membership-authority decisions (kinds 9000/9001/9022).
 pub mod channel_authz;

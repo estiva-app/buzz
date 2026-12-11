@@ -700,8 +700,9 @@ pub(super) async fn authorize_git_read(
         }
     };
 
+    // A person's own agent reads where its person does (SPEC §3.3).
     match db
-        .get_member_role(community, channel_id, &caller.to_bytes())
+        .standing_role(community, channel_id, &caller.to_bytes())
         .await
     {
         Ok(role) if read_role_allows(role.as_deref()) => Ok(repo_event.event),

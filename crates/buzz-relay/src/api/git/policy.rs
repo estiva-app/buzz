@@ -376,9 +376,10 @@ pub async fn hook_policy_check(
                 return (StatusCode::FORBIDDEN, GIT_NO_CHANNEL_BINDING_BODY).into_response();
             }
             Some(ch_id) => {
+                // A person's own agent pushes with its person's role (SPEC §3.3).
                 match state
                     .db
-                    .get_member_role(community, ch_id, &pusher_bytes)
+                    .standing_role(community, ch_id, &pusher_bytes)
                     .await
                 {
                     Ok(Some(role_str)) => match role_str.parse::<MemberRole>() {

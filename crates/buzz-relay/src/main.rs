@@ -1235,8 +1235,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             buzz_relay::handlers::company_folder::reconcile_company_folder_roster(&company_state)
                 .await;
             // Estiva: no team's list names a person's own agent (SPEC §3.3).
-            // After the Company team's roster, so the two never race on it.
-            buzz_relay::handlers::agent_rows::drop_agent_rows_at_start(&company_state).await;
+            // After the Company team's roster, so the two never race on it at
+            // start; then every few minutes, for as long as the relay runs.
+            buzz_relay::handlers::agent_rows::keep_agent_rows_off(&company_state).await;
         });
     }
 

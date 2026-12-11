@@ -97,6 +97,13 @@ async fn an_agent_comes_off_every_teams_list_and_keeps_its_dms() {
         .expect("make it a DM");
     old_row(&state, &tenant, team, &agent, "owner").await;
     old_row(&state, &tenant, dm, &agent, "member").await;
+    let deleted = create_team(&state, &tenant, &person, &[]).await;
+    old_row(&state, &tenant, deleted, &agent, "member").await;
+    assert!(state
+        .db
+        .soft_delete_channel(tenant.community(), deleted)
+        .await
+        .expect("delete the team"));
     assert!(names(
         &group_state_tags(&state, &tenant, team, 39002).await,
         &agent
@@ -132,6 +139,31 @@ async fn an_agent_comes_off_every_teams_list_and_keeps_its_dms() {
         Some("owner"),
         "the agent acts with its person's role"
     );
+    // With its row gone, the agent still sets the team's topic where its
+    // person may; a key with no person and no row may not.
+    let topic = |keys: &Keys| {
+        EventBuilder::new(Kind::Custom(9002), "")
+            .tags([
+                Tag::parse(["h", &team.to_string()]).expect("h"),
+                Tag::parse(["topic", "Q4 plan"]).expect("topic"),
+            ])
+            .sign_with_keys(keys)
+            .expect("sign 9002")
+    };
+    crate::handlers::side_effects::validate_admin_event(&tenant, 9002, &topic(&agent), &state)
+        .await
+        .unwrap_or_else(|e| panic!("the agent's topic change was refused: {e}"));
+    assert!(
+        crate::handlers::side_effects::validate_admin_event(
+            &tenant,
+            9002,
+            &topic(&Keys::generate()),
+            &state
+        )
+        .await
+        .is_err(),
+        "a stranger changed the topic"
+    );
     let removals: i64 =
         sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND kind = 9001")
             .bind(tenant.community().as_uuid())
@@ -143,6 +175,18 @@ async fn an_agent_comes_off_every_teams_list_and_keeps_its_dms() {
         drop_agent_rows(&tenant, &state, None).await.expect("again"),
         0,
         "nothing is left to take off"
+    );
+    // A deleted team is never picked: its lists cannot be republished, so a
+    // pick would fail and be retried on every pass.
+    let relay = state.relay_keypair.public_key().to_bytes();
+    assert_eq!(
+        state
+            .db
+            .agent_row_groups(tenant.community(), None, &relay)
+            .await
+            .expect("groups"),
+        Vec::<Uuid>::new(),
+        "a group is still picked"
     );
 }
 
@@ -188,4 +232,52 @@ async fn a_key_learnt_to_be_an_agent_comes_off_the_list() {
     let tags = group_state_tags(&state, &tenant, team, 39002).await;
     assert!(!names(&tags, &agent), "the agent is still listed");
     assert!(names(&tags, &person));
+}
+
+/// A list left naming a row the relay took off, because its republish failed,
+/// is republished by the next pass: the row taken off is the retry record.
+/// Mutation: drop the stale-list clause from `agent_row_groups` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_left_naming_a_dropped_agent_is_republished_by_the_next_pass() {
+    let (state, tenant, person, agent, team) = person_and_agent("noa3-retry").await;
+    state
+        .db
+        .set_agent_owner(
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            person.public_key().as_bytes(),
+        )
+        .await
+        .expect("set agent owner");
+    old_row(&state, &tenant, team, &agent, "member").await;
+    let relay = state.relay_keypair.public_key().to_bytes();
+    // The row comes off and the republish never happens, as when it fails.
+    let rows = state
+        .db
+        .drop_agent_rows_in_group(tenant.community(), team, None, &relay)
+        .await
+        .expect("take the row off");
+    assert_eq!(rows.len(), 1);
+    assert!(names(
+        &group_state_tags(&state, &tenant, team, 39002).await,
+        &agent
+    ));
+
+    drop_agent_rows(&tenant, &state, None)
+        .await
+        .expect("next pass");
+
+    let tags = group_state_tags(&state, &tenant, team, 39002).await;
+    assert!(!names(&tags, &agent), "the stale list was not republished");
+    assert!(names(&tags, &person));
+    assert_eq!(
+        state
+            .db
+            .agent_row_groups(tenant.community(), None, &relay)
+            .await
+            .expect("groups"),
+        Vec::<Uuid>::new(),
+        "a republished group is picked again"
+    );
 }

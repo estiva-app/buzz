@@ -1112,19 +1112,7 @@ pub async fn validate_admin_event(
                 Ok(())
             } else {
                 // topic/purpose: any member whose role may post (never a
-                // guest). A person's own agent changes them where its person
-                // may, with its person's role (SPEC §3.3).
-                let actor_bytes = match state
-                    .db
-                    .team_standing(tenant.community(), channel_id, &actor_bytes)
-                    .await?
-                {
-                    buzz_db::channel_members::TeamStanding::Own => actor_bytes,
-                    buzz_db::channel_members::TeamStanding::Person(person) => person,
-                    buzz_db::channel_members::TeamStanding::Nobody => {
-                        return Err(anyhow::anyhow!("not a member"));
-                    }
-                };
+                // guest).
                 let is_member = state
                     .is_member_cached(tenant.community(), channel_id, &actor_bytes)
                     .await?;
@@ -4042,13 +4030,14 @@ async fn handle_kind0_profile(
         {
             crate::api::relay_members::OwnerLink::Linked => {
                 // A key listed on a team before the relay knew whose agent it
-                // is comes off the list now (SPEC §3.3); the next start
-                // retries one that fails.
+                // is comes off the list now (SPEC §3.3). An owner recorded at
+                // sign-in, and a group that fails here, are taken by the
+                // relay's periodic pass.
                 let agent = event.pubkey.to_bytes();
                 if let Err(e) =
                     crate::handlers::agent_rows::drop_agent_rows(tenant, state, Some(&agent)).await
                 {
-                    warn!(agent = %event.pubkey, error = %e, "agent's rows not taken off the teams' lists; retried at the next start");
+                    warn!(agent = %event.pubkey, error = %e, "agent's rows not taken off the teams' lists; retried by the periodic pass");
                 }
             }
             crate::api::relay_members::OwnerLink::Conflict => {

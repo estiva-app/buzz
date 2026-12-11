@@ -876,6 +876,27 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
         repo_id: &str,
         binding_tags: Vec<nostr::Tag>,
     ) -> axum::response::Response {
+        push_response(
+            state,
+            community,
+            keys,
+            &keys.public_key(),
+            repo_id,
+            binding_tags,
+        )
+        .await
+    }
+
+    /// Announce `repo_id` as `keys` with the given tags, then push to it as
+    /// `pusher` and return the response.
+    async fn push_response(
+        state: &Arc<AppState>,
+        community: buzz_core::CommunityId,
+        keys: &nostr::Keys,
+        pusher: &nostr::PublicKey,
+        repo_id: &str,
+        binding_tags: Vec<nostr::Tag>,
+    ) -> axum::response::Response {
         use nostr::{EventBuilder, Kind, Tag};
 
         let mut tags = vec![Tag::parse(["d", repo_id]).unwrap()];
@@ -895,7 +916,7 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             repo_id: repo_id.to_string(),
             repo_owner: owner_hex.clone(),
             community_id: community.as_uuid().to_string(),
-            pusher_pubkey: owner_hex,
+            pusher_pubkey: pusher.to_hex(),
             ref_updates: vec![HookRefUpdate {
                 old_oid: "0".repeat(40),
                 new_oid: "2".repeat(40),
@@ -919,6 +940,114 @@ printf '%s' "$HMAC_INPUT" | openssl dgst -sha256 -hmac "{secret}" -hex 2>/dev/nu
             .await
             .expect("read body");
         (status, String::from_utf8(bytes.to_vec()).expect("utf-8"))
+    }
+
+    /// A person's own agent, listed on no team (SPEC §3.3), pushes to a
+    /// team's repo with its person's role, and is refused once its person
+    /// leaves the team. Mutation: read the pusher's own row → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_agent_pushes_with_its_persons_role() {
+        use nostr::{Keys, Tag};
+
+        let state = policy_test_state().await;
+        let host = format!("policy-{}.example", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(&host)
+            .await
+            .expect("community")
+            .id;
+        let (announcer, person, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+        let person_pk = person.public_key().to_bytes().to_vec();
+        for keys in [&announcer, &person, &agent] {
+            state
+                .db
+                .ensure_user(community, keys.public_key().as_bytes())
+                .await
+                .expect("user");
+        }
+        state
+            .db
+            .set_agent_owner(community, agent.public_key().as_bytes(), &person_pk)
+            .await
+            .expect("agent owner");
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(community.as_uuid())
+        .bind(person.public_key().to_hex())
+        .execute(state.db.pool())
+        .await
+        .expect("seat the person on the relay");
+        let channel = uuid::Uuid::new_v4();
+        state
+            .db
+            .create_channel_with_id(
+                community,
+                channel,
+                &format!("ch-{}", channel.simple()),
+                buzz_db::channel::ChannelType::Stream,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                announcer.public_key().as_bytes(),
+                None,
+            )
+            .await
+            .expect("channel");
+        state
+            .db
+            .add_member(
+                community,
+                channel,
+                &person_pk,
+                buzz_core::channel::MemberRole::Member,
+                Some(&person_pk),
+            )
+            .await
+            .expect("member");
+        let binding = || vec![Tag::parse(["buzz-channel", &channel.to_string()]).unwrap()];
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+
+        let (status, body) = body_string(
+            push_response(
+                &state,
+                community,
+                &announcer,
+                &agent.public_key(),
+                &repo,
+                binding(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the agent's push was refused: {body}"
+        );
+
+        state
+            .db
+            .remove_member(community, channel, &person_pk, &person_pk)
+            .await
+            .expect("the person leaves");
+        let repo = format!("repo-{}", uuid::Uuid::new_v4().simple());
+        let (status, body) = body_string(
+            push_response(
+                &state,
+                community,
+                &announcer,
+                &agent.public_key(),
+                &repo,
+                binding(),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "not a channel member");
     }
 
     /// The tri-state trap the resolver exists to prevent: a broken (malformed

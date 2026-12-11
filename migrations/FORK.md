@@ -1,3 +1,146 @@
+# Our fork and upstream Buzz
+
+`estiva-app/buzz` (`nfb-demo-kinds`) against `block/buzz`, written for the
+catch-up from merge base `6861e18a86`, compared with upstream `1d7cca83ec`
+(11 Dec 2026).
+
+**The default is to move to upstream's way.** A keep names its reason: an
+Accepted decision record, or something upstream does not do. A later run adds a
+row for each new difference and does not argue a kept one again without a new
+fact. A move that changes what a person sees or what goes on the wire goes to
+Miky first.
+
+## Standing keep list
+
+Records are in
+[estiva-docs/decisions](https://github.com/estiva-app/estiva-docs/tree/main/decisions).
+Read the one named before touching its behaviour.
+
+| What we keep | Records |
+| --- | --- |
+| Anyone in the company joins an open team; only its members add someone or mark its spaces | `anyone-may-join-an-open-team-and-only-its-members-add-or-mark` |
+| A private team is two rooms, and a team's visibility never changes | `a-private-team-has-a-front-room-and-an-inside-room`, `a-private-teams-id-is-its-inside-room`, `on-a-private-teams-front-anyone-adds-and-only-its-members-change` |
+| A team is a group the relay lists; its list names only what its writer could read; it is archived by its field | `a-folder-is-a-group-the-relay-lists`, `only-a-groups-owners-and-admins-make-it-a-folder`, `a-teams-list-names-only-what-the-server-holds-and-you-could-read`, `a-group-whose-file-a-team-lists-stays-open`, `a-team-is-archived-only-by-its-field`, `a-topic-always-has-a-team-and-moves-in-one-action` |
+| The Company team, and service keys that are on no team | `every-workspace-has-one-company-folder-the-relay-marks-and-keeps`, `everyone-in-the-company-is-on-the-company-teams-list-and-the-relay-keeps-it`, `a-service-key-is-let-in-but-is-not-in-the-company` |
+| A person's agent is with them wherever they are and is never a member beside them | `a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them`, `naming-a-persons-agent-places-its-person`, `the-relay-reads-whose-agent-a-key-is-from-its-current-profile`, `a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role` |
+| A reaction names whose message it reacts to | `a-reaction-names-whose-message-it-reacts-to` |
+| A file is its fields, each kept in order by the relay | `every-file-is-an-artifact-the-relay-keeps-in-order`, `a-file-is-its-fields-each-kept-in-order-by-the-relay`, `a-file-can-say-only-admins-write-it-and-the-relay-keeps-to-it` |
+| Nobody deletes a whole DM | `nobody-deletes-a-whole-dm` |
+| Search matches word starts, quoted phrases and a minus, over current fields | `search-matches-every-word-as-a-word-start`, `a-minus-before-a-phrase-leaves-the-phrase-out`, `search-looks-in-the-base-and-every-field-an-added-app-marks-as-words`, `search-finds-a-file-by-the-words-of-its-current-fields` |
+| Refusals start with a reason code; a busy relay says so; a live request hears what asking again would return | `a-busy-relay-says-it-is-busy`, `a-request-kept-open-hears-what-asking-again-would-return` |
+| A device copy catches up with NIP-77 | `a-copy-on-the-device-catches-up-with-nip-77`, `a-file-list-catches-up-with-nip-77-too` |
+| Read state is served only to its owner | none: SPEC §11.6. Upstream has no rule for it |
+
+## Differences
+
+### Migrations
+
+| Difference | Upstream | Answer | What the merge does |
+| --- | --- | --- | --- |
+| Ours are 1001–1010 | Stopped numbering at 0126; new ones are 14-digit UTC timestamps (#10284), enforced by `just migration-lint` | **Move** for new ones. **Keep** the ten applied ones: their versions and checksums are recorded | Number our next migration with a timestamp; let the lint allow 1001–1010 |
+| Triggers and functions in our migrations | No new triggers, functions or foreign keys (`docs/database.md`) | **Move** | No new ones. See "Our writes" below for the checks that move into code |
+| `0083` makes listed open channel names unique | Same | **Move** (Miky, 9 Dec: names are unique, archived teams included) | Clear duplicates before it runs |
+
+### Kinds
+
+| Difference | Upstream | Answer | What the merge does |
+| --- | --- | --- | --- |
+| `1111`, `9802`, `1851`, `1853`, `9101`, `30840`, `30842`, `30850`, `30851`, `30852`, `31989`, `31990` accepted with their scope rules | Does not accept them | **Keep**: upstream does not do it | Classify each for erasure (below) |
+| `1852` folder command and `30890` folder state | No equivalent | **Keep** | |
+| Kind `30841` refused | Accepts nothing there | **Keep** | |
+| Edit (`40003`) names exactly one target | Takes more than one `e` | **Keep**: upstream does not do it | |
+| A reaction or deletion whose `h` names another channel | Refused (#9006) | **Move** | Our apps send no `h` there; SPEC §6.5/§6.6 says what an `h` must be |
+| File ids are random lowercase uuids, unique across kinds | No file ids | **Keep** | |
+| Read state hidden by `read_state_viewer` | `AUTHOR_ONLY_KINDS` works per kind | **Keep** our test, **move** onto upstream's path: call `is_read_state_event` from `is_author_only`. Adding `30078` to the list would hide every app's data | Probe `limit`, `until` and COUNT as another person, on the socket and `/query` |
+
+### HTTP endpoints and settings
+
+| Difference | Upstream | Answer | What the merge does |
+| --- | --- | --- | --- |
+| `GET /api/members` ("who is in the building"), used by Estiva ID | Not offered | **Keep**: upstream does not do it | |
+| `/buzz/v1` | Off unless `BUZZ_V1_ENABLED=true` | **Move** (off) | NIP-11 must not advertise it |
+| Groups (named lists of people) | On by default (#10277) | **Keep off** (Miky, 11 Dec) | Set `BUZZ_GROUPS_ENABLED=false`; NIP-11 stops listing `buzz-groups`; park for its own project |
+| `BUZZ_COMPANY_FOLDER`, `BUZZ_SERVICE_KEYS` | None | **Keep** | |
+| `BUZZ_MAX_TIMESTAMP_DRIFT_SECS` and the settable commit-time floor | Floor moved from a trigger into code (#8326) | **Keep** the settings | Check the floor still reads our value |
+| `BUZZ_ERROR_TEST_PUBKEYS`, Sentry error reports | None | **Keep**: upstream does not do it | |
+| CORS exposes `Retry-After` and `Date` to listed origins | Not exposed | **Keep**: upstream does not do it | |
+
+### Membership and team rules
+
+| Difference | Upstream | Answer | What the merge does |
+| --- | --- | --- | --- |
+| Only members add to an open team | `join_role = member` lets a non-member add; anyone joins an open channel | **Keep** | Refuse a `join_role` other than the default on a team |
+| Any member adds | `admin_adds` limits adding to owners | **Keep** | Refuse `admin_adds` on a team |
+| A team's reads include reactions and mentions on it | `unlisted` leaves a channel out of reads that name no channel | **Keep**: a reaction on an unlisted team would not reach a non-member | Refuse `unlisted` on a team |
+| `auto_join` (new people added to a channel) | Relay owner or admin sets it | **Move** | Stays on, as upstream has it |
+| Private team front is listed under the team's name | `0083` refuses two listed channels with one name | **Keep** the front listed, and store it under its team's id | No access code forks. Our apps draw the team's name, not the front's |
+| A private group can't be made open once others were in it (#9307) | Same | **Move** | Runs after our `visibility-kept`, so a team keeps that refusal and its code |
+| Only the owner removes an agent from a DM | Anyone in the DM may (#9727) | **Keep** until twins stage 2 (the agent record) | |
+| A hidden DM stays hidden | Comes back when the other person writes | **Move** (Miky, 9 Dec) | Peek's Screener path for hidden DMs changes with it |
+| An agent follows its person in every access check | Its own access paths, now including live mentions (#10275) and access caches | **Keep** our one definition | Feed history, `/query`, COUNT, live mentions and the caches from it. Probe: QA-1's agent gets a live mention in QA-1's private team, and none after QA-1 leaves |
+| A removed agent stays out; no whole-DM delete; a team's last owner may leave; admins look after an ownerless team | No equivalent | **Keep** | |
+| A move writes both teams' lists in one action | No lists | **Keep** | |
+
+### Reads, search and live updates
+
+| Difference | Upstream | Answer | What the merge does |
+| --- | --- | --- | --- |
+| Tag filters reach SQL before `LIMIT` | Now does this too (#9339, #9342, #10211) | **Move** to upstream's code where it covers ours | Keep ours only for tags theirs leaves out |
+| A live request hears what asking again would return | Routes by each filter's own scope (#8519) | **Move**, keeping our record's behaviour | |
+| Postgres search with word starts over current fields | Same engine; upstream's OpenSearch change (#10142) does not reach us | **Keep** | |
+| NIP-77 reconciliation, field heads, file list, history, forms | None | **Keep** | |
+| Subscription ids escaped in live frames | Fixed (#9982) | **Move** | Take theirs (`handlers/event.rs`) |
+| Live mentions | New and on (#10275); its kinds leave out `1111` | **Move** | Stays on. Our comment mentions are not in it |
+
+### Build, deploy and operation
+
+| Difference | Upstream | Answer | What the merge does |
+| --- | --- | --- | --- |
+| Our image (`relay-image.yml`), update timer and `deploy/estiva` | Publishes Block's images and charts | **Keep** | Pass `BUZZ_SOURCE_SHA` as a build argument, so NIP-11 names the live commit (#9827) |
+| 13 files touched in `desktop/` and `mobile/` | Removed them | **Move** | Delete ours |
+| Erasing an account | Purges the person's messages, reactions, edits and settings; keeps repositories and canvases (#10348); the build fails on an unclassified kind | **Move**, as upstream (Miky, 11 Dec: what a person said goes, the work they did stays) | Content: add `1111`, as upstream erases its own comments (`45003`). Retained: `1851`, `1852`, `1853`, `9101`, `9802`, `30840`, `30842`, `30850`, `30851`, `30852`, `30890` |
+| Backfill framework and its admin API (#10314, #10317), auto-join index (#9222) | New | **Move** | Run its migrations in the rehearsal |
+| Webhook gateway (#10295, #10366) | New | **Move** | We do not deploy it |
+| Pins, send later, custom emoji, git governance, membership snapshot | New | **Move**: they stay on, and our apps do not draw them | Using one in an app is its own project |
+
+## Our writes
+
+The checks upstream moved out of the database, and what our own writes must pass
+after the merge.
+
+Upstream replaced the write-fence triggers (`0090`) and community foreign keys
+with one admission step, `begin_community_write_transaction` or its event
+form (below, "admission"). Read from code at `1bfd2c2f3a` against upstream
+`1d7cca83ec`: no merge was made and no test run, so **every test below is still
+to be written, and the merge passes only with them**.
+
+| Our write | Check after the merge | Test: do this, and expect |
+| --- | --- | --- |
+| A front follows its team's name and archive (`follow_team_on_front`) | **None as written**: it writes on the pool. Wrap it in admission | In a fenced community: refused, front unchanged |
+| A private team's front is created and paired (`pair_private_team_front`) | Admission | In a quiescing community: refused, no front row |
+| A service key is added or marked (`add_relay_member`, `mark_relay_services`) | Admission. Keep `service` and `ON CONFLICT DO UPDATE` over upstream's `DO NOTHING` | Fenced: refused. Marking an existing member sets `service` |
+| The Company team is made and marked | Admission. Move the insert after it | A new community has one Company team with one owner. Marking in a fenced one: refused |
+| The Company team's list follows the workspace | Admission and the commit-time floor. Set `sync_modified_at` on remove and revive | A removed member's activity and artifact sync report the removal. Fenced: refused |
+| An agent's own rows are dropped from a team | Admission. Set `sync_modified_at` | The agent's sync reports the removal. Fenced: refused |
+| An agent's owner is read from its profile | `require_user`, admission (not traced on this path) | An owner with no user row: refused, nothing written |
+| `file_field_heads`, `file_forms`, `file_search` | Admission. Keep all three in `EXPECTED_SCOPED_TABLES` and `PURGE_SCOPED_TABLES` | Purge a community: no rows left. Write while fenced: refused |
+| The hooks that refresh those tables on a delete | **At risk**: upstream moved deletes to `store/event_deletion.rs`, so taking their side drops our hooks | Delete a title change by kind `5` and by `9005`: the old title returns in the list and search, and the deleted words find nothing |
+| File changes and suggestions | Upstream's insert helpers (floor, `require_channel`) | A change dated 961 s ago, or naming a missing channel: refused |
+| Team lists and moves (`30890`) | Admission and the floor | A move whose second write fails changes neither list |
+| A private team's copies of its list are removed | Admission | Fenced: refused |
+| A private team's member snapshot (`39002`) | `validate_channel_roster_snapshot` | Change members twice: one live snapshot. A list that differs from `channel_members`: refused |
+
+Also for the merge:
+
+- **Scope lint.** Upstream's `buzz-scope-lint` reports errors on our SQL. Mark
+  the statements built at run time `// scope-lint: manual:` after reading each,
+  and keep `// scope-lint: fleet:` on the large-roster query, which crosses
+  communities on purpose.
+- **`auto_join` does not know services or private fronts.** Not verified:
+  turn it on, add a service key, and expect it on no team.
+- **Compile errors expected** where our writes pass a community and upstream's
+  helpers take a `WriteScope`.
+
 # Estiva fork migrations
 
 `estiva-app/buzz` (`nfb-demo-kinds`) carries ten migrations of its own on top
@@ -55,8 +198,9 @@ database dump taken before it.
 
 ## Next fork migration
 
-Number it 1011. Never edit an applied one, even its comments: sqlx checksums the file,
-and an image whose 1002 differs from the recorded one refuses to start. Keep `schema/tables/public/*.sql`,
-`scripts/maintenance/nip_rs_search_allowlist.sql` (for search changes) and the
-migration test in `crates/buzz-db/src/runtime/migration.rs` in step, as
-`docs/database.md` asks.
+Number it with a 14-digit UTC timestamp, as upstream does since #10284. Never
+edit an applied one, even its comments: sqlx checksums the file, and an image
+whose 1002 differs from the recorded one refuses to start. Keep
+`schema/tables/public/*.sql`, `scripts/maintenance/nip_rs_search_allowlist.sql`
+(for search changes) and the migration test in
+`crates/buzz-db/src/runtime/migration.rs` in step, as `docs/database.md` asks.

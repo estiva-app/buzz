@@ -3,7 +3,9 @@
 -- Captured from production's schema before the merge (migrations/REHEARSAL.md).
 -- Inert on its own: the trigger acts only when a connection sets buzz.created_at_floor,
 -- and upstream's relay at 6ceb682bbe no longer sets it (it checks the floor in code,
--- replica_fence.rs). To make it bite, also run ALTER DATABASE buzz SET buzz.created_at_floor = '<secs>'.
+-- replica_fence.rs). To make it bite, the relay must set it on its writer pool only, as
+-- the fork did (runtime/mod.rs); never database-wide, or backfills and admin writes of
+-- older events are refused too.
 -- Use: copy into migrations/ as a new 14-digit timestamped migration and release it; never
 -- roll the image back (FORK.md, "Undo is forward only"). A trigger on events takes ACCESS
 -- EXCLUSIVE on every partition: run it in a quiet minute, or out of band before the release.

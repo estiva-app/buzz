@@ -12,9 +12,12 @@ before the merge, so the deploy cannot stop the relay. Run on 11 Dec 2026.
   `0074`–`0126` and 12 timestamped ones.
 - **The copy:** `pg_dump -Fc` of production restored into a throwaway
   `postgres:17-alpine` container on the box (193 MB, 47,560 events, 83
-  migrations applied up to `1010`). No data left the box. The dump is kept as
-  `/root/buzz-pre-buz2.dump`: restoring it is the only way back past this
-  catch-up (FORK.md, "Undo is forward only").
+  migrations applied up to `1010`). No data left the box, and the dump and the copy
+  were deleted once the rehearsal ended. The way back past this catch-up is
+  a dump taken minutes before the deploy (FORK.md, "Undo is forward only"):
+  BUZ-3 takes it, keeps it root-only on the box, and deletes it once
+  production is verified on the merge, so deleted data is not kept longer
+  than the rollback needs.
 - **The run:** upstream's own runner, `buzz_db::migration::run_migrations`, at
   `6ceb682bbe` with our `1001`–`1010` files added byte for byte, called as the
   relay calls it on start.

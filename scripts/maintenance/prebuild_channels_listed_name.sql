@@ -10,7 +10,9 @@
 --
 -- Until the merge deploys, the running relay does not check names itself: a
 -- create or rename onto a taken name fails with a database error instead of a
--- clean refusal. Run this on the day of the merge.
+-- clean refusal. A private team renamed onto a taken name renames its inside
+-- but not its front, so the front keeps its old name. Run this minutes before
+-- the merge, not hours.
 
 \echo == duplicates (the script stops here if any remain)
 SELECT community_id, lower(name), count(*)
@@ -39,3 +41,22 @@ CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_channels_listed_name
 SELECT i.indisvalid, i.indisready, i.indislive, pg_get_indexdef(i.indexrelid)
 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
 WHERE c.relname = 'idx_channels_listed_name';
+-- Stop loudly unless 0083 will accept it: a failed or cancelled concurrent build
+-- leaves an invalid index that IF NOT EXISTS would skip on a re-run.
+BEGIN;
+SET LOCAL search_path = public, pg_catalog;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relname = 'idx_channels_listed_name'
+          AND i.indisvalid AND i.indisready AND i.indislive
+          AND pg_get_indexdef(i.indexrelid) =
+              'CREATE UNIQUE INDEX idx_channels_listed_name ON public.channels USING btree (community_id, lower((name)::text)) WHERE ((visibility = ''open''::channel_visibility) AND (NOT unlisted) AND (channel_type = ANY (ARRAY[''stream''::channel_type, ''forum''::channel_type])) AND (deleted_at IS NULL))'
+    ) THEN
+        RAISE EXCEPTION 'idx_channels_listed_name is missing, invalid or differs from 0083: DROP INDEX CONCURRENTLY idx_channels_listed_name, then run this again';
+    END IF;
+END $$;
+COMMIT;

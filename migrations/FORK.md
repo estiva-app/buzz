@@ -48,10 +48,10 @@ Read the one named before touching its behaviour.
 | `1111`, `9802`, `1851`, `1853`, `9101`, `30840`, `30842`, `30850`, `30851`, `30852`, `31989`, `31990` accepted with their scope rules | Does not accept them | **Keep**: upstream does not do it | Classify each for erasure (below) |
 | `1852` folder command and `30890` folder state | No equivalent | **Keep** | |
 | Kind `30841` refused | Accepts nothing there | **Keep** | |
-| Edit (`40003`) names exactly one target | Takes more than one `e` | **Keep**: upstream does not do it | |
+| Edit (`40003`) names exactly one target | Now the same (`single_edit_target`, `EDIT_TARGET_DENIED`) | **Move** | Take upstream's check and drop ours in `ingest.rs`; keep our refusal's test |
 | A reaction or deletion whose `h` names another channel | Refused (#9006) | **Move** | Our apps send no `h` there; SPEC §6.5/§6.6 says what an `h` must be |
 | File ids are random lowercase uuids, unique across kinds | No file ids | **Keep** | |
-| Read state hidden by `read_state_viewer` | `AUTHOR_ONLY_KINDS` works per kind | **Keep** our test, **move** onto upstream's path: call `is_read_state_event` from `is_author_only`. Adding `30078` to the list would hide every app's data | Probe `limit`, `until` and COUNT as another person, on the socket and `/query` |
+| Read state hidden by `read_state_viewer` | `AUTHOR_ONLY_KINDS` works per kind | **Keep** our test, **move** onto upstream's path: call `is_read_state_event` from `is_author_only_event_kind` (`buzz-core/src/kind.rs`). Adding `30078` to the list would hide every app's data | Probe `limit`, `until` and COUNT as another person, on the socket and `/query` |
 
 ### HTTP endpoints and settings
 
@@ -69,11 +69,10 @@ Read the one named before touching its behaviour.
 
 | Difference | Upstream | Answer | What the merge does |
 | --- | --- | --- | --- |
-| Only members add to an open team | `join_role = member` lets a non-member add; anyone joins an open channel | **Keep** | Refuse a `join_role` other than the default on a team |
-| Any member adds | `admin_adds` limits adding to owners | **Keep** | Refuse `admin_adds` on a team |
-| A team's reads include reactions and mentions on it | `unlisted` leaves a channel out of reads that name no channel | **Keep**: a reaction on an unlisted team would not reach a non-member | Refuse `unlisted` on a team |
+| Guests and hidden channels are refused on every channel today (`refuse_unshaped_folder_setting`: `join_role guest`, `unlisted true`, unless built with `guest-and-unlisted`) | Both on (`join_role`, `unlisted`) | **Keep**: a guest crosses "only its members add or mark", and a reaction on an unlisted team would not reach someone outside it | Call our refusal from every upstream path that sets either, the new ones included |
+| Any member adds | New `admin_adds` limits adding to owners | **Keep** | Refuse `admin_adds` in the same function |
 | `auto_join` (new people added to a channel) | Relay owner or admin sets it | **Move** | Stays on, as upstream has it |
-| Private team front is listed under the team's name | `0083` refuses two listed channels with one name | **Keep** the front listed, and store it under its team's id | No access code forks. Our apps draw the team's name, not the front's |
+| Private team front is listed under the team's name | `0083` refuses two listed channels with one name | **Keep** the front listed under its team's name, so `0083` keeps private team names unique too | Refuse a create or rename whose name another team or front holds, with a reason, before any write: a front that fails to follow its team must not leave the two apart |
 | A private group can't be made open once others were in it (#9307) | Same | **Move** | Runs after our `visibility-kept`, so a team keeps that refusal and its code |
 | Only the owner removes an agent from a DM | Anyone in the DM may (#9727) | **Keep** until twins stage 2 (the agent record) | |
 | A hidden DM stays hidden | Comes back when the other person writes | **Move** (Miky, 9 Dec) | Peek's Screener path for hidden DMs changes with it |
@@ -90,13 +89,13 @@ Read the one named before touching its behaviour.
 | Postgres search with word starts over current fields | Same engine; upstream's OpenSearch change (#10142) does not reach us | **Keep** | |
 | NIP-77 reconciliation, field heads, file list, history, forms | None | **Keep** | |
 | Subscription ids escaped in live frames | Fixed (#9982) | **Move** | Take theirs (`handlers/event.rs`) |
-| Live mentions | New and on (#10275); its kinds leave out `1111` | **Move** | Stays on. Our comment mentions are not in it |
+| Live mentions | New (#10275): a request that opts in with `#t: buzz:mentions` hears mentions in every channel its reader may read; kinds `9`, `40003`, `40007`, `46010`, not `1111` | **Move** | Advertised as upstream has it. Our comment mentions are not in it |
 
 ### Build, deploy and operation
 
 | Difference | Upstream | Answer | What the merge does |
 | --- | --- | --- | --- |
-| Our image (`relay-image.yml`), update timer and `deploy/estiva` | Publishes Block's images and charts | **Keep** | Pass `BUZZ_SOURCE_SHA` as a build argument, so NIP-11 names the live commit (#9827) |
+| Our image (`relay-image.yml`), update timer and `deploy/estiva` | Publishes Block's images and charts | **Keep** | We already pass `BUZZ_SOURCE_SHA`; after the merge, check NIP-11 names the live commit (#9827) |
 | 13 files touched in `desktop/` and `mobile/` | Removed them | **Move** | Delete ours |
 | Erasing an account | Purges the person's messages, reactions, edits and settings; keeps repositories and canvases (#10348); the build fails on an unclassified kind | **Move**, as upstream (Miky, 11 Dec: what a person said goes, the work they did stays) | Content: add `1111`, as upstream erases its own comments (`45003`). Retained: `1851`, `1852`, `1853`, `9101`, `9802`, `30840`, `30842`, `30850`, `30851`, `30852`, `30890` |
 | Backfill framework and its admin API (#10314, #10317), auto-join index (#9222) | New | **Move** | Run its migrations in the rehearsal |

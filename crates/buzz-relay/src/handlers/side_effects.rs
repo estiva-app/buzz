@@ -2888,10 +2888,61 @@ async fn archive_keeps(
         .is_empty())
 }
 
-/// Whether the team is archived (SPEC §3.2 `archived`, §6.5): its `kind:9002`
-/// archived it, or the newest `archived` change on its address that carries
-/// its own `h`, from one of its owners or admins, is `true`. A private team's
-/// front is archived exactly when its team is (SPEC §3).
+/// The owner each of `keys` is an agent of, by its newest stored profile
+/// (SPEC §6.5; [`profile_owner`]). A key with no profile, or whose newest
+/// profile names nobody, is absent.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+async fn profile_owners(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    keys: Vec<Vec<u8>>,
+) -> anyhow::Result<std::collections::HashMap<Vec<u8>, Vec<u8>>> {
+    let mut owners = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return Ok(owners);
+    }
+    let limit = i64::try_from(keys.len().saturating_mul(4)).unwrap_or(i64::MAX);
+    let profiles = state
+        .db
+        .query_events(&buzz_db::event::EventQuery {
+            kinds: Some(vec![0]),
+            authors: Some(keys),
+            limit: Some(limit),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await?;
+    let mut newest: std::collections::HashMap<Vec<u8>, &Event> = std::collections::HashMap::new();
+    for stored in &profiles {
+        let event = &stored.event;
+        let key = event.pubkey.to_bytes().to_vec();
+        let newer = newest.get(&key).is_none_or(|seen| {
+            (event.created_at, std::cmp::Reverse(event.id))
+                > (seen.created_at, std::cmp::Reverse(seen.id))
+        });
+        if newer {
+            newest.insert(key, event);
+        }
+    }
+    for (key, event) in newest {
+        if let Some(owner) = bot_profile_owner(event) {
+            owners.insert(key, owner.to_bytes().to_vec());
+        }
+    }
+    Ok(owners)
+}
+
+/// Whether the team is archived (SPEC §3.2 `archived`, §3.3, §6.5): its
+/// `kind:9002` archived it, or the newest `archived` change on its address that
+/// carries its own `h` is `true`, counting only a change by one of the people
+/// among its owners and admins, by a person's own agent whose person is one of
+/// them and is in the workspace, or, on a team none of whose owners is a
+/// person, by the workspace's owners and admins (signer alone). An agent's own
+/// row counts for nothing. Whose agent a key is comes from its newest profile,
+/// the answer every app reads. A private team's front is archived exactly when
+/// its team is (SPEC §3).
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
 async fn team_is_archived(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -2907,31 +2958,90 @@ async fn team_is_archived(
     if channel.archived_at.is_some() {
         return Ok(true);
     }
-    let members = state.db.get_members(tenant.community(), team).await?;
-    let ownerless = !members.iter().any(|m| m.role == "owner");
-    let mut admins: Vec<Vec<u8>> = members
-        .into_iter()
-        .filter(|m| m.role == "owner" || m.role == "admin")
-        .map(|m| m.pubkey)
-        .collect();
-    // A team with no owner is looked after by the workspace's owners and
-    // admins, whose archive counts as its own owners' would.
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
-    if ownerless && holds_folder_state(tenant, state, team).await? {
-        for steward in state.db.list_relay_members(tenant.community()).await? {
-            if steward.role == "owner" || steward.role == "admin" {
-                if let Ok(pubkey) = hex::decode(&steward.pubkey) {
-                    admins.push(pubkey);
-                }
-            }
-        }
-    }
     let address = format!(
         "{}:{}:{team}",
         buzz_core::kind::KIND_NIP29_GROUP_METADATA,
         state.relay_keypair.public_key().to_hex()
     );
-    archived_by(tenant, state, address, admins, Some(team)).await
+    let members = state.db.get_members(tenant.community(), team).await?;
+    let rows: Vec<(Vec<u8>, bool)> = members
+        .into_iter()
+        .filter(|m| m.role == "owner" || m.role == "admin")
+        .map(|m| (m.pubkey, m.role == "owner"))
+        .collect();
+    // Whose profiles decide it: the listed keys, and each key that signed an
+    // archive change on the team (an agent that may archive for its person),
+    // as every reader reads them.
+    let mut keys: Vec<Vec<u8>> = rows.iter().map(|(key, _)| key.clone()).collect();
+    keys.extend(archive_authors(tenant, state, &address, team).await?);
+    keys.sort();
+    keys.dedup();
+    let owner_of = profile_owners(tenant, state, keys).await?;
+    let people: Vec<Vec<u8>> = rows
+        .iter()
+        .filter(|(key, _)| !owner_of.contains_key(key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let person_owner = rows
+        .iter()
+        .any(|(key, owner)| *owner && !owner_of.contains_key(key));
+    let mut authors = people.clone();
+    // A person's own agent counts as its person, while its person is in the
+    // workspace; its own row on the list counts for nothing (SPEC §3.3).
+    for (agent, owner) in &owner_of {
+        if people.contains(owner)
+            && state
+                .db
+                .is_relay_member(tenant.community(), &hex::encode(owner))
+                .await?
+        {
+            authors.push(agent.clone());
+        }
+    }
+    // A team with no owner is looked after by the workspace's owners and
+    // admins, whose archive counts as its own owners' would, judged on the
+    // signer alone: their agents do not count, and neither does an agent the
+    // roster still names, since an agent holds no workspace role.
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-team-with-no-owner-is-looked-after-by-the-workspaces-admins.md
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md
+    if !person_owner && holds_folder_state(tenant, state, team).await? {
+        let workspace = state.db.list_relay_members(tenant.community()).await?;
+        let stewards: Vec<Vec<u8>> = workspace
+            .iter()
+            .filter(|m| m.role == "owner" || m.role == "admin")
+            .filter_map(|m| hex::decode(&m.pubkey).ok())
+            .collect();
+        let agents = profile_owners(tenant, state, stewards.clone()).await?;
+        authors.extend(stewards.into_iter().filter(|key| !agents.contains_key(key)));
+    }
+    archived_by(tenant, state, address, authors, Some(team)).await
+}
+
+/// The keys that signed a `kind:1851` changing `archived` on `address` in the
+/// team's own channel, in either form: those whose profiles may make them a
+/// listed person's agent. Read as the readers read them, by the change.
+async fn archive_authors(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    address: &str,
+    team: Uuid,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut authors = Vec::new();
+    for form in ["field", "set"] {
+        let found = state
+            .db
+            .query_events(&buzz_db::event::EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_LL_CHANGE as i32]),
+                channel_id: Some(team),
+                tag_values: vec![("a".into(), vec![address.to_owned()])],
+                custom_tag: Some((form.into(), "archived".into())),
+                limit: Some(500),
+                ..buzz_db::event::EventQuery::for_community(tenant.community())
+            })
+            .await?;
+        authors.extend(found.iter().map(|c| c.event.pubkey.to_bytes().to_vec()));
+    }
+    Ok(authors)
 }
 
 /// Whether the newest `kind:1851` naming `address` in its `a` that changes
@@ -3836,6 +3946,23 @@ fn profile_owner(event: &Event) -> Option<nostr::PublicKey> {
             let json = serde_json::to_string(&tag[..4]).ok()?;
             buzz_sdk::nip_oa::verify_auth_tag(&json, &event.pubkey).ok()
         })
+}
+
+/// The owner a profile names as the apps' `parseProfile` reads it (SPEC §6.5):
+/// only a profile marked `"bot": true` names one, by [`profile_owner`].
+/// Used for the archive count; linking an agent at sign-in keeps
+/// `profile_owner` until the relay's other rules move to the profile
+/// (95b5da6c).
+fn bot_profile_owner(event: &Event) -> Option<nostr::PublicKey> {
+    let bot = serde_json::from_str::<serde_json::Value>(&event.content)
+        .ok()
+        .and_then(|content| content.get("bot").and_then(serde_json::Value::as_bool))
+        == Some(true);
+    if bot {
+        profile_owner(event)
+    } else {
+        None
+    }
 }
 
 /// Kind:0 (NIP-01 profile metadata) side effect — sync profile fields to users table.
@@ -7232,7 +7359,7 @@ mod tests {
 /// does: each row is a tag set and the owner it must name, if any.
 #[cfg(test)]
 mod profile_owner_tests {
-    use super::profile_owner;
+    use super::{bot_profile_owner, profile_owner};
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     #[test]
@@ -7288,15 +7415,31 @@ mod profile_owner_tests {
                 None,
             ),
         ];
-        for (what, tags, want) in rows {
-            let event = EventBuilder::new(Kind::Metadata, "{}")
+        let profile = |content: &str, tags: &[Vec<String>]| {
+            EventBuilder::new(Kind::Metadata, content)
                 .tags(
                     tags.iter()
                         .map(|t| Tag::parse(t.iter().map(String::as_str)).expect("tag")),
                 )
                 .sign_with_keys(&agent)
-                .expect("sign profile");
-            assert_eq!(profile_owner(&event), want, "{what}");
+                .expect("sign profile")
+        };
+        for (what, tags, want) in rows {
+            assert_eq!(
+                profile_owner(&profile(r#"{"bot":true}"#, &tags)),
+                want,
+                "{what}"
+            );
         }
+        // SPEC §6.5: for the archive count only a profile marked bot names an
+        // owner, as the apps read it; linking at sign-in still reads the line.
+        for content in ["{}", r#"{"bot":false}"#, r#"{"bot":"true"}"#, "not json"] {
+            let unmarked = profile(content, std::slice::from_ref(&valid));
+            assert_eq!(bot_profile_owner(&unmarked), None, "{content}");
+            assert!(profile_owner(&unmarked).is_some(), "{content}");
+        }
+        assert!(
+            bot_profile_owner(&profile(r#"{"bot":true}"#, std::slice::from_ref(&valid))).is_some()
+        );
     }
 }

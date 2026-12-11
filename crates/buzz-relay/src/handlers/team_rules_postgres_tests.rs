@@ -1975,6 +1975,154 @@ async fn a_move_into_an_archived_team_says_nothing_of_a_topic_you_cannot_open() 
     }
 }
 
+/// 85a28cac: a person's own agent, not on the team's list, archives a team its
+/// person owns, and the relay refuses what an archived team refuses, as every
+/// app shows it archived; its restore counts too. On a team where the agent's
+/// own old owner row stands beside a person who is not its own, its archive
+/// counts for nothing. Whose agent it is comes from its profile.
+/// Mutations: drop the agents loop in `team_is_archived` → the add lands in
+/// the archived team → RED; count listed keys without reading their profiles →
+/// the agent row's archive counts and the second team refuses → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_team_a_persons_agent_archived_is_archived_for_its_person() {
+    let (state, tenant, person, other, team) = team("agent-archive").await;
+    let agent = Keys::generate();
+    for keys in [&person, &other] {
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(keys.public_key().to_hex())
+        .execute(state.db.pool())
+        .await
+        .expect("seat the person in the workspace");
+    }
+    let line =
+        buzz_sdk::nip_oa::compute_auth_tag(&person, &agent.public_key(), "").expect("owner line");
+    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"Claude","bot":true}"#)
+        .tags([buzz_sdk::nip_oa::parse_auth_tag(&line).expect("auth tag")])
+        .sign_with_keys(&agent)
+        .expect("sign profile");
+    let mut auth = http_auth(&agent);
+    if let crate::handlers::ingest::IngestAuth::Http { scopes, .. } = &mut auth {
+        scopes.push(buzz_auth::Scope::UsersWrite);
+    }
+    accepted(&ingest_event(&state, &tenant, profile, auth).await);
+
+    let relay = state.relay_keypair.public_key().to_hex();
+    let archive = |team: Uuid, value: &'static str| {
+        let (state, tenant, agent) = (state.clone(), tenant.clone(), agent.clone());
+        let relay = relay.clone();
+        async move {
+            let (h, address) = (team.to_string(), format!("39000:{relay}:{team}"));
+            let tags: [&[&str]; 4] = [
+                &["a", &address],
+                &["field", "archived"],
+                &["value", value],
+                &["h", &h],
+            ];
+            // An archive a little before its restore, so the two never tie on
+            // the second and the newest is the one the step means.
+            let ago = if value == "true" { 30 } else { 0 };
+            let change = EventBuilder::new(Kind::Custom(1851), "")
+                .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+                .custom_created_at(nostr::Timestamp::from(
+                    nostr::Timestamp::now().as_secs() - ago,
+                ))
+                .sign_with_keys(&agent)
+                .expect("sign");
+            Box::pin(ingest_event(&state, &tenant, change, http_auth(&agent))).await
+        }
+    };
+    let h = team.to_string();
+    let (first, _) = new_topic(&state, &tenant, &person, &h).await;
+    accepted(&archive(team, "true").await);
+    coded(
+        &command(&state, &tenant, &person, &h, "add", &[&["o", &first]]).await,
+        &format!("invalid: archived: team {team} is archived"),
+    );
+    accepted(&archive(team, "").await);
+    accepted(&command(&state, &tenant, &person, &h, "add", &[&["o", &first]]).await);
+
+    // Its own owner row, beside a person who is not its own: its archive is nobody's.
+    let theirs = create_team(&state, &tenant, &other, &[]).await;
+    state
+        .db
+        .add_member(
+            tenant.community(),
+            theirs,
+            agent.public_key().as_bytes(),
+            buzz_db::channel::MemberRole::Owner,
+            Some(other.public_key().as_bytes()),
+        )
+        .await
+        .expect("the agent's old owner row");
+    accepted(&archive(theirs, "true").await);
+    let (third, _) = new_topic(&state, &tenant, &other, &theirs.to_string()).await;
+    accepted(
+        &command(
+            &state,
+            &tenant,
+            &other,
+            &theirs.to_string(),
+            "add",
+            &[&["o", &third]],
+        )
+        .await,
+    );
+
+    // A team with no owner: the workspace's admins look after it, and an agent
+    // the roster still names as an admin is not one of them (it holds no
+    // workspace role), so its archive is nobody's.
+    let steward = workspace_admin(&state, &tenant).await;
+    let _ = state
+        .db
+        .add_relay_member(
+            tenant.community(),
+            &agent.public_key().to_hex(),
+            "admin",
+            None,
+            &state.relay_keypair,
+        )
+        .await
+        .expect("a stale admin row for the agent");
+    let ownerless = create_team(&state, &tenant, &other, &[]).await;
+    let o = ownerless.to_string();
+    accepted(&send(&state, &tenant, &other, 9022, &[&["h", &o]]).await);
+    let (fourth, _) = new_topic(&state, &tenant, &steward, &o).await;
+    accepted(&archive(ownerless, "true").await);
+    accepted(&command(&state, &tenant, &steward, &o, "add", &[&["o", &fourth]]).await);
+
+    // A person not in the workspace: their agent's archive counts for nothing.
+    let loner = Keys::generate();
+    let lonely = create_team(&state, &tenant, &loner, &[]).await;
+    let theirs_agent = Keys::generate();
+    let line = buzz_sdk::nip_oa::compute_auth_tag(&loner, &theirs_agent.public_key(), "")
+        .expect("owner line");
+    let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"Claude","bot":true}"#)
+        .tags([buzz_sdk::nip_oa::parse_auth_tag(&line).expect("auth tag")])
+        .sign_with_keys(&theirs_agent)
+        .expect("sign profile");
+    let mut auth = http_auth(&theirs_agent);
+    if let crate::handlers::ingest::IngestAuth::Http { scopes, .. } = &mut auth {
+        scopes.push(buzz_auth::Scope::UsersWrite);
+    }
+    accepted(&ingest_event(&state, &tenant, profile, auth).await);
+    let l = lonely.to_string();
+    let address = format!("39000:{relay}:{lonely}");
+    let tags: [&[&str]; 4] = [
+        &["a", &address],
+        &["field", "archived"],
+        &["value", "true"],
+        &["h", &l],
+    ];
+    accepted(&send(&state, &tenant, &theirs_agent, 1851, &tags).await);
+    let (fifth, _) = new_topic(&state, &tenant, &loner, &l).await;
+    accepted(&command(&state, &tenant, &loner, &l, "add", &[&["o", &fifth]]).await);
+}
+
 /// A `set` that leaves out a listed topic the signer cannot open is refused
 /// `not-member`, as a `remove` of it is, and changes no list (TEA-9 security
 /// review).

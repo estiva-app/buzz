@@ -34,10 +34,14 @@ so no index needs building out of band, except the one below.
 - **Before the merge:** run `scripts/maintenance/prebuild_channels_listed_name.sql`
   on production, on the day, after the count reads 0. From then the database
   refuses a duplicate, and `0083` only verifies the index.
-- **Timing caveat.** The copy had no traffic. On deploy the old relay has
-  stopped before the new one migrates, so nothing else holds a lock; a
-  migration that waits on one would refuse within 1 s and the relay would
-  restart, not hang.
+- **Rehearsed too:** the prebuild run on a fresh copy, then the migrator:
+  `0083` found the prebuilt index valid and its definition exact, and
+  recorded success (88 ms).
+- **Timing caveat.** The copy had no traffic. On deploy the box's
+  `/opt/buzz/update.sh` runs `docker compose up -d --force-recreate relay`,
+  which stops the old relay before the new one starts and migrates, so no
+  relay holds a lock then. A migration that sets a lock budget refuses when
+  it runs out; one that sets none would wait.
 
 ## Forward undo
 
@@ -46,12 +50,17 @@ that drops a guard our own writes leaned on (FORK.md, "Our writes"). Each was
 captured from production's schema before migrating, then applied on the
 migrated copy inside a transaction and rolled back: all seven apply together in
 148 ms, restore 34 triggers and the five keys our writes use, and leave
-nothing behind.
+nothing behind. In the same transaction, writes went through each restored
+trigger (`buz2` writes to channels, members, a message and a 39002 roster):
+ordinary writes pass, and a write to a missing community or a channel moved
+to another community is refused, where the copy without the undos allows
+both. The first run caught the fence calling `community_deletion_lock_key()`,
+which `0094` drops; the `0090` draft now restores it first.
 
 | Draft | Restores | Left out |
 | --- | --- | --- |
-| `0089` | the commit-time floor on events | |
-| `0090` | the write fence on 31 tables, with its functions | `delivery_log`, `subscriptions`: upstream drops both tables later |
+| `0089` | the commit-time floor on events; inert unless `buzz.created_at_floor` is set, which upstream's relay no longer does (it checks the floor in code) | |
+| `0090` | the write fence on 31 tables, with its functions and `community_deletion_lock_key()` | `delivery_log`, `subscriptions`: upstream drops both tables later |
 | `0095` | the roster trigger on 39002 snapshots | |
 | `0096` | `trg_channels_community_id_immutable` | upstream's community-deletion guards: ours never touch them |
 | `0102` | five keys from members, read frontiers, threads and an agent's owner | |

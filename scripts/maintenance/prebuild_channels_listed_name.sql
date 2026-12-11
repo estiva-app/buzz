@@ -12,12 +12,23 @@
 -- create or rename onto a taken name fails with a database error instead of a
 -- clean refusal. Run this on the day of the merge.
 
-\echo == duplicates (must be 0 rows)
+\echo == duplicates (the script stops here if any remain)
 SELECT community_id, lower(name), count(*)
 FROM public.channels
 WHERE visibility = 'open' AND NOT unlisted
   AND channel_type IN ('stream', 'forum') AND deleted_at IS NULL
 GROUP BY 1, 2 HAVING count(*) > 1;
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM public.channels
+        WHERE visibility = 'open' AND NOT unlisted
+          AND channel_type IN ('stream', 'forum') AND deleted_at IS NULL
+        GROUP BY community_id, lower(name) HAVING count(*) > 1
+    ) THEN
+        RAISE EXCEPTION 'duplicate listed names remain (listed above): rename them first; no index was built';
+    END IF;
+END $$;
 
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_channels_listed_name
     ON public.channels (community_id, lower(name))

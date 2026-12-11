@@ -4,6 +4,13 @@
 -- Use: copy into migrations/ as a new 14-digit timestamped migration and release it; never
 -- roll the image back (FORK.md, "Undo is forward only"). A trigger on events takes ACCESS
 -- EXCLUSIVE on every partition: run it in a quiet minute, or out of band before the release.
+-- The fence calls community_deletion_lock_key(), which upstream 0094 drops: restored first.
+CREATE OR REPLACE FUNCTION public.community_deletion_lock_key(target uuid) RETURNS bigint
+    LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+    AS $$
+    SELECT hashtextextended('buzz-community-deletion:' || target::text, 0)
+$$;
+
 CREATE OR REPLACE FUNCTION public.assert_community_write_allowed(target uuid)
  RETURNS void
  LANGUAGE plpgsql

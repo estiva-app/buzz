@@ -1,6 +1,9 @@
 -- Forward undo for upstream 0089_retire_created_at_floor.sql (BUZ-2 draft; never run unless the merged relay needs it).
 -- Restores the commit-time floor on events (a change dated in the past is refused). Our file changes, the Company list and team lists leaned on it (FORK.md, Our writes).
 -- Captured from production's schema before the merge (migrations/REHEARSAL.md).
+-- Inert on its own: the trigger acts only when a connection sets buzz.created_at_floor,
+-- and upstream's relay at 6ceb682bbe no longer sets it (it checks the floor in code,
+-- replica_fence.rs). To make it bite, also run ALTER DATABASE buzz SET buzz.created_at_floor = '<secs>'.
 -- Use: copy into migrations/ as a new 14-digit timestamped migration and release it; never
 -- roll the image back (FORK.md, "Undo is forward only"). A trigger on events takes ACCESS
 -- EXCLUSIVE on every partition: run it in a quiet minute, or out of band before the release.

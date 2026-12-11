@@ -75,7 +75,7 @@ Read the one named before touching its behaviour.
 | Private team front is listed under the team's name | `0083` refuses two listed channels with one name | **Keep** the front listed under its team's name, so `0083` keeps private team names unique too | Refuse a create or rename whose name another team or front holds, with a reason, before any write: a front that fails to follow its team must not leave the two apart |
 | A private group can't be made open once others were in it (#9307) | Same | **Move** | Runs after our `visibility-kept`, so a team keeps that refusal and its code |
 | Only the owner removes an agent from a DM | Anyone in the DM may (#9727) | **Keep** until twins stage 2 (the agent record) | |
-| A hidden DM stays hidden | Comes back when the other person writes | **Move** (Miky, 9 Dec) | Peek's Screener path for hidden DMs changes with it |
+| A hidden DM comes back only when its person opens it | Comes back when someone else in it writes (`unhide_dm_for_recipients`) | **Move** (Miky, 9 Dec) | Check Peek's DM list shows it again after the merge |
 | An agent follows its person in every access check | Its own access paths, now including live mentions (#10275) and access caches | **Keep** our one definition | Feed history, `/query`, COUNT, live mentions and the caches from it. Probe: QA-1's agent gets a live mention in QA-1's private team, and none after QA-1 leaves |
 | A removed agent stays out; no whole-DM delete; a team's last owner may leave; admins look after an ownerless team | No equivalent | **Keep** | |
 | A move writes both teams' lists in one action | No lists | **Keep** | |

@@ -167,11 +167,18 @@ impl Fixture {
             .and_then(|t| t.content())
             .expect("a d tag")
             .to_owned();
-        self.state
+        let stored = self
+            .state
             .db
             .replace_parameterized_event_with_status(self.community, event, &d, None)
             .await
             .unwrap();
+        assert_eq!(
+            stored.status,
+            buzz_db::replaceable::ParameterizedReplaceStatus::Inserted,
+            "{:?}",
+            stored.refusal
+        );
     }
 }
 
@@ -1416,8 +1423,10 @@ async fn the_company_folder_is_marked_once_and_born_with_a_workspace() {
 }
 
 /// Estiva: the Company Folder (SPEC §3.4) through ingest. A delete, an archive
-/// (by 9002, by a TTL, by a 1851 in either form) and a make-private are
-/// refused, naming the Company Folder; the same on another Folder lands. A
+/// (by 9002, by a TTL, by a 1851 in either form) are refused, naming the
+/// Company Folder, and a make-private is refused naming the Company Folder
+/// before its state is signed, and after it because a team keeps its
+/// visibility (since PRI-2); the same on another Folder lands. A
 /// rename lands and its relay-signed 39000 keeps the mark. A client's mark, on
 /// any Folder with any value, is refused. Mutation: drop the `channel.company`
 /// guard in validate_admin_event → RED (the 9008 lands); drop
@@ -1433,6 +1442,25 @@ async fn the_company_folder_is_kept_and_only_the_relay_marks_it() {
             .await
             .unwrap(),
         buzz_db::company_folder::CompanyMark::Marked
+    );
+    // Before its state is signed, a team's own visibility rule does not hold
+    // it yet: only the Company team's rule keeps it open.
+    let (_, body) = f
+        .try_publish(&signed(
+            &f.owner,
+            9002,
+            vec![
+                tag_of(&["h", &f.home.to_string()]),
+                tag_of(&["visibility", "private"]),
+            ],
+            "",
+            nostr::Timestamp::now().as_secs(),
+        ))
+        .await;
+    assert!(
+        body.to_string()
+            .contains("invalid: company-team-kept: the Company team is kept for good"),
+        "{body}"
     );
     // Marked, but its state never signed (a start that failed midway): the
     // next start signs its 39000 and its 30890 instead of calling it

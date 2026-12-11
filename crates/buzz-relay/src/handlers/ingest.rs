@@ -4259,27 +4259,36 @@ async fn ingest_event_inner(
             }
         }
     }
-    // A suggestion that a file list another, and a project's own add of one,
+    // A suggestion that a file list another, and a project's or an issue's own add of one,
     // reach only readers of that file (Miky, 10 Dec: the Add is checked as the
     // suggestion is; taking one off, `value false`, never is).
     let tags = tag_lists(&event);
+    // The first value that is not empty, as readers take it (`parse_change`, interop's `tagOf`):
+    // an empty `a` before the real one must not hide the change from this check.
     let tag = |name: &str| {
         tags.iter()
-            .find(|t| t.first().is_some_and(|n| n == name))
-            .and_then(|t| t.get(1))
+            .filter(|t| t.first().is_some_and(|n| n == name))
+            .filter_map(|t| t.get(1))
+            .find(|v| !v.is_empty())
             .map(String::as_str)
     };
     let project_add = kind_u32 == buzz_core::kind::KIND_LL_CHANGE
         // The file it names, never the type it says: `K` is optional (review-security).
-        && tag("a").is_some_and(|a| a.starts_with("30850:"))
-        && tag("value") == Some("true");
+        // A project, or since HIGH-7 an issue made from a To-do (SPEC §6.14).
+        && tag("a").is_some_and(|a| a.starts_with("30850:") || a.starts_with("30851:"));
     if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION || project_add {
         let listed: Vec<String> = if project_add {
-            tag("field")
-                .and_then(|f| f.strip_prefix("lists:"))
-                .map(str::to_string)
-                .into_iter()
-                .collect()
+            // Its `field` set to `true`, and any `lists:` it sets to `true` (§6.14 folds both).
+            let by_field = (tag("value") == Some("true"))
+                .then(|| tag("field").and_then(|f| f.strip_prefix("lists:")))
+                .flatten()
+                .map(str::to_string);
+            let by_set = tags
+                .iter()
+                .filter(|t| t.first().is_some_and(|n| n == "set"))
+                .filter(|t| t.get(2).is_some_and(|v| v == "true"))
+                .filter_map(|t| t.get(1)?.strip_prefix("lists:").map(str::to_string));
+            by_field.into_iter().chain(by_set).collect()
         } else {
             tags.iter()
                 .filter(|t| t.first().is_some_and(|n| n == "set"))

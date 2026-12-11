@@ -2498,7 +2498,122 @@ pub async fn agent_owned_teams(
         .collect()
 }
 
+/// The groups [`drop_agent_rows_in_group`] has work in, or only those of
+/// `agent` when one is named: a team or conversation space (a stream or
+/// forum, never a DM, never a deleted group) whose stored list still holds a
+/// person's own agent, and one whose newest relay-signed `kind:39002` still
+/// names a row the relay took off. The second is the durable retry: a list
+/// that was not republished after its rows came off is found again here.
+pub async fn agent_row_groups(
+    pool: &PgPool,
+    community_id: CommunityId,
+    agent: Option<&[u8]>,
+    relay_pubkey: &[u8],
+) -> Result<Vec<Uuid>> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let sql = format!(
+        "SELECT DISTINCT cm.channel_id FROM channel_members cm \
+         JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
+         WHERE cm.community_id = $1 AND c.deleted_at IS NULL \
+           AND ($2::bytea IS NULL OR cm.pubkey = $2) AND {agent_row} \
+           AND (cm.removed_at IS NULL \
+             OR (cm.removed_by = $3 AND EXISTS (SELECT 1 FROM events e \
+               WHERE e.community_id = cm.community_id AND e.channel_id = cm.channel_id \
+                 AND e.kind = 39002 AND e.deleted_at IS NULL \
+                 AND e.tags @> jsonb_build_array(jsonb_build_array('p', encode(cm.pubkey, 'hex'))) \
+                 AND e.created_at = (SELECT MAX(l.created_at) FROM events l \
+                   WHERE l.community_id = cm.community_id AND l.channel_id = cm.channel_id \
+                     AND l.kind = 39002 AND l.deleted_at IS NULL)))) \
+         ORDER BY cm.channel_id",
+        agent_row = agent_row_in_team_sql("cm", "c"),
+    );
+    // Built only from constants.
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(agent)
+        .bind(relay_pubkey)
+        .fetch_all(&mut *connection)
+        .await?)
+}
+
+/// Take every person's own agent off `group`'s stored list, or only `agent`'s
+/// row when one is named, and return each row taken off as `(agent, role)`.
+/// Each row is marked removed by the relay, with no `kind:9001`: the agent
+/// stands where its person stands, so no removal is written into a team's
+/// history. An agent is a key the relay holds an owner for, the same test
+/// access reads ([`agent_row_in_team_sql`]). Undone by clearing `removed_at`
+/// on the rows returned. Changed under the group's membership lock, in one
+/// transaction; the caller republishes the group.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+pub async fn drop_agent_rows_in_group(
+    pool: &PgPool,
+    community_id: CommunityId,
+    group: Uuid,
+    agent: Option<&[u8]>,
+    relay_pubkey: &[u8],
+) -> Result<Vec<(Vec<u8>, String)>> {
+    let sql = format!(
+        "UPDATE channel_members cm SET removed_at = NOW(), removed_by = $4 \
+         FROM channels c \
+         WHERE c.community_id = cm.community_id AND c.id = cm.channel_id \
+           AND cm.community_id = $1 AND cm.channel_id = $2 AND cm.removed_at IS NULL \
+           AND c.deleted_at IS NULL \
+           AND ($3::bytea IS NULL OR cm.pubkey = $3) AND {agent_row} \
+         RETURNING cm.pubkey, cm.role::text AS role",
+        agent_row = agent_row_in_team_sql("cm", "c"),
+    );
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    acquire_channel_membership_lock(tx.conn(), community_id, group).await?;
+    // Built only from constants.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community_id.as_uuid())
+        .bind(group)
+        .bind(agent)
+        .bind(relay_pubkey)
+        .fetch_all(tx.conn())
+        .await?;
+    tx.commit().await?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("pubkey")?, row.try_get("role")?)))
+        .collect()
+}
+
 impl Db {
+    /// Groups with agent rows to take off or a list left naming one; see
+    /// [`agent_row_groups`].
+    #[datastore_span(name = "agent_row_groups", system = "postgresql")]
+    pub async fn agent_row_groups(
+        &self,
+        community_id: CommunityId,
+        agent: Option<&[u8]>,
+        relay_pubkey: &[u8],
+    ) -> Result<Vec<Uuid>> {
+        agent_row_groups(&self.pool, community_id, agent, relay_pubkey).await
+    }
+
+    /// Take people's own agents off one group's stored list; see
+    /// [`drop_agent_rows_in_group`].
+    #[datastore_span(name = "drop_agent_rows_in_group", system = "postgresql")]
+    pub async fn drop_agent_rows_in_group(
+        &self,
+        community_id: CommunityId,
+        group: Uuid,
+        agent: Option<&[u8]>,
+        relay_pubkey: &[u8],
+    ) -> Result<Vec<(Vec<u8>, String)>> {
+        drop_agent_rows_in_group(&self.pool, community_id, group, agent, relay_pubkey).await
+    }
+
     /// Teams an owned agent owns and its person does not; see
     /// [`agent_owned_teams`].
     #[datastore_span(name = "agent_owned_teams", system = "postgresql")]
@@ -2528,6 +2643,28 @@ impl Db {
         signer: &[u8],
     ) -> Result<TeamStanding> {
         team_standing(&self.pool, community_id, channel_id, signer).await
+    }
+
+    /// The active role of whoever stands for `signer` in the channel: its
+    /// person's, for a person's own agent in a team (none once the person has
+    /// left the workspace), else its own (SPEC §3.3). For a check that would
+    /// otherwise read the signer's own row, which an agent no longer has.
+    ///
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
+    pub async fn standing_role(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        signer: &[u8],
+    ) -> Result<Option<String>> {
+        match self.team_standing(community_id, channel_id, signer).await? {
+            TeamStanding::Own => self.get_member_role(community_id, channel_id, signer).await,
+            TeamStanding::Person(person) => {
+                self.get_member_role(community_id, channel_id, &person)
+                    .await
+            }
+            TeamStanding::Nobody => Ok(None),
+        }
     }
 
     /// The channel's active members whose rows count: in a team, without a
@@ -3315,8 +3452,9 @@ mod postgres_tests {
             "and the write grant with it"
         );
 
-        // Leaving the workspace: every inherited channel goes at once; the
-        // direct one stays.
+        // Leaving the workspace: every inherited channel goes at once, and an
+        // old row of the agent's own in a team keeps nothing (SPEC §3.3: it
+        // stands where its person stands, and its own row counts for nothing).
         sqlx::query("DELETE FROM relay_members WHERE community_id = $1 AND pubkey = $2")
             .bind(community_id)
             .bind(hex::encode(&owner_pk))
@@ -3331,8 +3469,8 @@ mod postgres_tests {
             "inherited access ends with the seat"
         );
         assert!(
-            ids.contains(&direct.id),
-            "direct membership is the agent's own"
+            !ids.contains(&direct.id),
+            "an agent's own row in a team grants nothing"
         );
         assert!(
             !get_accessible_channels(&pool, community, &agent_pk, None, None)

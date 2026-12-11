@@ -700,8 +700,9 @@ pub(super) async fn authorize_git_read(
         }
     };
 
+    // A person's own agent reads where its person does (SPEC §3.3).
     match db
-        .get_member_role(community, channel_id, &caller.to_bytes())
+        .standing_role(community, channel_id, &caller.to_bytes())
         .await
     {
         Ok(role) if read_role_allows(role.as_deref()) => Ok(repo_event.event),
@@ -3606,8 +3607,33 @@ mod sec005_postgres_tests {
             "non-member must be denied"
         );
 
-        // Member removed → denied. THE finding-005 exploit shape.
+        // The member's own agent, with no row of its own (SPEC §3.3: no list
+        // names a person's agent), reads where its person stands.
+        let agent = Keys::generate().public_key();
         let member_pk = member.to_bytes().to_vec();
+        f.db.ensure_user(f.community, agent.as_bytes())
+            .await
+            .expect("agent user");
+        f.db.set_agent_owner(f.community, agent.as_bytes(), &member_pk)
+            .await
+            .expect("agent owner");
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member') \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(f.community.as_uuid())
+        .bind(member.to_hex())
+        .execute(f.db.pool())
+        .await
+        .expect("seat the person on the relay");
+        assert!(
+            authorize_git_read(&f.db, f.community, &agent, &f.owner_hex, &f.repo)
+                .await
+                .is_ok(),
+            "a member's agent must read with its person's standing"
+        );
+
+        // Member removed → denied. THE finding-005 exploit shape.
         f.db.remove_member(f.community, f.channel, &member_pk, &member_pk)
             .await
             .expect("self-remove");
@@ -3616,6 +3642,12 @@ mod sec005_postgres_tests {
                 .await
                 .is_err(),
             "removed member must be denied"
+        );
+        assert!(
+            authorize_git_read(&f.db, f.community, &agent, &f.owner_hex, &f.repo)
+                .await
+                .is_err(),
+            "a removed member's agent must be denied"
         );
 
         // No repo-owner bypass: the announcement author is not a channel

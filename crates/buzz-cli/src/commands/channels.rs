@@ -26,6 +26,19 @@ fn extract_channel_metadata(e: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+/// Whether `e` carries a tag named `name`, with `value` as its value when one
+/// is given.
+fn has_tag(e: &serde_json::Value, name: &str, value: Option<&str>) -> bool {
+    e.get("tags")
+        .and_then(|t| t.as_array())
+        .is_some_and(|tags| {
+            tags.iter().any(|t| {
+                t.get(0).and_then(|v| v.as_str()) == Some(name)
+                    && value.is_none_or(|v| t.get(1).and_then(|x| x.as_str()) == Some(v))
+            })
+        })
+}
+
 pub async fn cmd_list_channels(
     client: &BuzzClient,
     visibility: Option<&str>,
@@ -35,20 +48,35 @@ pub async fn cmd_list_channels(
 ) -> Result<(), CliError> {
     let effective_limit = limit.unwrap_or(500);
     let events = if member == Some(true) {
-        // Step 1: find channel IDs where we're a member (kind:39002)
+        // Step 1: find channel IDs where we're a member (kind:39002). A
+        // person's own agent is on no team's list: its teams are its
+        // person's (SPEC §3.3), and only a DM lists the agent itself, so the
+        // person's own DMs are left out.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
         let my_pk = client.keys().public_key().to_hex();
+        let mut keys = vec![my_pk.clone()];
+        keys.extend(client.auth_tag_owner_hex());
         let member_filter = serde_json::json!({
             "kinds": [39002],
-            "#p": [my_pk],
+            "#p": keys,
         });
         let member_events = client
             .query_paginated(member_filter, effective_limit)
             .await?;
-        let channel_ids: Vec<String> = member_events
-            .iter()
-            .map(extract_d_tag)
-            .filter(|id| !id.is_empty())
-            .collect();
+        let mut channel_ids: Vec<String> = Vec::new();
+        let mut named: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for event in &member_events {
+            let id = extract_d_tag(event);
+            if id.is_empty() {
+                continue;
+            }
+            if has_tag(event, "p", Some(my_pk.as_str())) {
+                named.insert(id.clone());
+            }
+            if !channel_ids.contains(&id) {
+                channel_ids.push(id);
+            }
+        }
         if channel_ids.is_empty() {
             println!("[]");
             return Ok(());
@@ -58,9 +86,11 @@ pub async fn cmd_list_channels(
             "kinds": [39000],
             "#d": channel_ids,
         });
-        client
+        let mut metadata = client
             .query_paginated(metadata_filter, effective_limit)
-            .await?
+            .await?;
+        metadata.retain(|e| named.contains(&extract_d_tag(e)) || !has_tag(e, "t", Some("dm")));
+        metadata
     } else {
         let filter = serde_json::json!({
             "kinds": [39000],

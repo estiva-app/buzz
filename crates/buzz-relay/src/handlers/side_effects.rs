@@ -4028,7 +4028,18 @@ async fn handle_kind0_profile(
         match crate::api::relay_members::link_agent_owner(state, tenant, &event.pubkey, &owner)
             .await
         {
-            crate::api::relay_members::OwnerLink::Linked => {}
+            crate::api::relay_members::OwnerLink::Linked => {
+                // A key listed on a team before the relay knew whose agent it
+                // is comes off the list now (SPEC §3.3). An owner recorded at
+                // sign-in, and a group that fails here, are taken by the
+                // relay's periodic pass.
+                let agent = event.pubkey.to_bytes();
+                if let Err(e) =
+                    crate::handlers::agent_rows::drop_agent_rows(tenant, state, Some(&agent)).await
+                {
+                    warn!(agent = %event.pubkey, error = %e, "agent's rows not taken off the teams' lists; retried by the periodic pass");
+                }
+            }
             crate::api::relay_members::OwnerLink::Conflict => {
                 warn!(agent = %event.pubkey, "kind:0 owner line names another owner than the stored one");
             }

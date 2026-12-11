@@ -178,6 +178,58 @@ pub(crate) fn channel_type_from_tags(tags: &[serde_json::Value]) -> String {
 /// that was offline when the channel was reaped and so missed the CLOSED.
 /// A channel with no metadata event is preserved as `unknown`; security
 /// consumers must lazy-resolve it or fail closed rather than assuming stream.
+/// The owner a NIP-OA `auth` tag (`["auth", <owner hex>, <conditions>, <sig>]`)
+/// names, as lowercase hex.
+fn auth_tag_owner_hex(tag: &nostr::Tag) -> Option<String> {
+    let fields = tag.as_slice();
+    if fields.first().map(String::as_str) != Some("auth") {
+        return None;
+    }
+    let owner = nostr::PublicKey::from_hex(fields.get(1)?).ok()?;
+    Some(owner.to_hex())
+}
+
+/// The groups the kind:39002 lists in `events` are for, in order, each once;
+/// and those whose list does not name `agent_hex` itself, which the agent
+/// reaches only through its person.
+pub(crate) fn member_channel_ids(
+    events: &[serde_json::Value],
+    agent_hex: &str,
+) -> (Vec<Uuid>, std::collections::HashSet<Uuid>) {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut named = std::collections::HashSet::new();
+    for ev in events {
+        let Some(tags) = ev.get("tags").and_then(|t| t.as_array()) else {
+            continue;
+        };
+        let field = |tag: &serde_json::Value, i: usize| {
+            tag.as_array()
+                .and_then(|a| a.get(i))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        };
+        let Some(id) = tags
+            .iter()
+            .find(|t| field(t, 0).as_deref() == Some("d"))
+            .and_then(|t| field(t, 1))
+            .and_then(|d| d.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        if tags.iter().any(|t| {
+            field(t, 0).as_deref() == Some("p") && field(t, 1).as_deref() == Some(agent_hex)
+        }) {
+            named.insert(id);
+        }
+        if seen.insert(id) {
+            ids.push(id);
+        }
+    }
+    let through_owner = seen.difference(&named).copied().collect();
+    (ids, through_owner)
+}
+
 pub(crate) fn merge_discovered_channels(
     channel_uuids: Vec<Uuid>,
     meta_events: &serde_json::Value,
@@ -824,45 +876,36 @@ impl HarnessRelay {
 
     /// Discover channels the agent is a member of.
     ///
-    /// Queries kind:39002 (NIP-29 group members) events where `#p` includes
-    /// the agent pubkey to find channel memberships, then queries kind:39000
-    /// (group metadata) for channel names and types.
+    /// Queries kind:39002 (NIP-29 group members) events where `#p` names the
+    /// agent or the person its NIP-OA `auth` tag names, then queries
+    /// kind:39000 (group metadata) for channel names and types. A person's own
+    /// agent is on no team's list: it stands where its person stands (SPEC
+    /// §3.3), so its teams are its person's. Only a DM lists the agent itself,
+    /// and the person's own DMs are left out.
+    ///
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-with-them-wherever-they-are-and-is-never-a-member-beside-them.md
     pub async fn discover_channels(&self) -> Result<HashMap<Uuid, ChannelInfo>, RelayError> {
         use nostr::{Alphabet, SingleLetterTag};
 
         let rest = self.rest_client();
         let pk_hex = self.keys.public_key().to_hex();
+        let owner_hex = self.auth_tag.as_ref().and_then(auth_tag_owner_hex);
 
-        // Step 1: Find all channels where agent is a member (kind:39002 with #p tag).
+        // Step 1: Find the lists that name the agent or its person (kind:39002 with #p tag).
         let p_tag = SingleLetterTag::lowercase(Alphabet::P);
+        let mut keys = vec![pk_hex.clone()];
+        keys.extend(owner_hex.clone());
         let member_filter = nostr::Filter::new()
             .kind(Kind::Custom(
                 buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as u16,
             ))
-            .custom_tags(p_tag, [pk_hex.as_str()]);
+            .custom_tags(p_tag, keys);
         let member_events = rest.query(&[member_filter]).await?;
 
         let member_arr = member_events
             .as_array()
             .ok_or_else(|| RelayError::Http("expected JSON array from /query (members)".into()))?;
-
-        // Extract channel UUIDs from #d tags.
-        let mut channel_uuids: Vec<Uuid> = Vec::new();
-        for ev in member_arr {
-            if let Some(tags) = ev.get("tags").and_then(|t| t.as_array()) {
-                for tag in tags {
-                    if let Some(arr) = tag.as_array() {
-                        if arr.first().and_then(|v| v.as_str()) == Some("d") {
-                            if let Some(d_val) = arr.get(1).and_then(|v| v.as_str()) {
-                                if let Ok(uuid) = d_val.parse::<Uuid>() {
-                                    channel_uuids.push(uuid);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let (channel_uuids, through_owner) = member_channel_ids(member_arr, &pk_hex);
 
         if channel_uuids.is_empty() {
             debug!("discovered 0 channel(s)");
@@ -879,8 +922,10 @@ impl HarnessRelay {
             .custom_tags(d_tag, d_values);
         let meta_events = rest.query(&[meta_filter]).await?;
 
-        // Step 3: Build the final subscribe set, skipping archived channels.
-        let map = merge_discovered_channels(channel_uuids, &meta_events);
+        // Step 3: Build the final subscribe set, skipping archived channels
+        // and the person's own DMs.
+        let mut map = merge_discovered_channels(channel_uuids, &meta_events);
+        map.retain(|id, info| !(through_owner.contains(id) && info.channel_type == "dm"));
 
         debug!("discovered {} channel(s)", map.len());
         Ok(map)
@@ -4446,6 +4491,35 @@ mod tests {
             }
         }
         serde_json::json!({ "tags": tags })
+    }
+
+    #[test]
+    fn member_channel_ids_marks_the_groups_only_the_person_is_listed_in() {
+        let agent = "aa".repeat(32);
+        let person = "bb".repeat(32);
+        let (team, dm, both) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let list = |id: Uuid, keys: &[&str]| {
+            let mut tags = vec![serde_json::json!(["d", id.to_string()])];
+            tags.extend(keys.iter().map(|k| serde_json::json!(["p", k])));
+            serde_json::json!({ "tags": tags })
+        };
+        let events = [
+            list(team, &[&person]),
+            list(dm, &[&agent, &"cc".repeat(32)]),
+            list(both, &[&person, &agent]),
+            list(team, &[&person]),
+        ];
+        let (ids, through_owner) = member_channel_ids(&events, &agent);
+        assert_eq!(ids, vec![team, dm, both]);
+        assert_eq!(through_owner, [team].into_iter().collect());
+    }
+
+    #[test]
+    fn auth_tag_owner_hex_reads_only_an_auth_tag() {
+        let owner = nostr::Keys::generate().public_key();
+        let tag = |name: &str| nostr::Tag::parse([name, &owner.to_hex(), "", "sig"]).expect("tag");
+        assert_eq!(auth_tag_owner_hex(&tag("auth")), Some(owner.to_hex()));
+        assert_eq!(auth_tag_owner_hex(&tag("p")), None);
     }
 
     #[test]

@@ -4259,7 +4259,7 @@ async fn ingest_event_inner(
             }
         }
     }
-    // A suggestion that a file list another, and a project's own add of one,
+    // A suggestion that a file list another, and a project's or an issue's own add of one,
     // reach only readers of that file (Miky, 10 Dec: the Add is checked as the
     // suggestion is; taking one off, `value false`, never is).
     let tags = tag_lists(&event);
@@ -4271,7 +4271,8 @@ async fn ingest_event_inner(
     };
     let project_add = kind_u32 == buzz_core::kind::KIND_LL_CHANGE
         // The file it names, never the type it says: `K` is optional (review-security).
-        && tag("a").is_some_and(|a| a.starts_with("30850:"))
+        // A project, or since HIGH-7 an issue made from a To-do (SPEC §6.14).
+        && tag("a").is_some_and(|a| a.starts_with("30850:") || a.starts_with("30851:"))
         && tag("value") == Some("true");
     if kind_u32 == buzz_core::kind::KIND_ESTIVA_SUGGESTION || project_add {
         let listed: Vec<String> = if project_add {

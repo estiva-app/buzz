@@ -258,6 +258,64 @@ async fn a_project_adds_only_a_signal_every_reader_of_it_reads() {
     }
 }
 
+/// An issue made from a To-do lists it, as a project does (HIGH-7; record
+/// a-file-made-from-a-signal-lists-it-and-the-using-file-keeps-its-answer-beside-its-add):
+/// the issue's entry is checked for readers as a project's is, before its
+/// title carries the To-do's words. Mutation: check only `30850:` → the open
+/// issue's entry listing the private To-do lands → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_issue_lists_only_a_signal_every_reader_of_it_reads() {
+    let state = state().await;
+    let tenant = community(&state, "signal-issue-readers").await;
+    let owner = Keys::generate();
+    let open = create_team(&state, &tenant, &owner, &[]).await;
+    let hiring = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let (d, h) = (Uuid::new_v4().to_string(), open.to_string());
+    // Its first record has no words yet: the title comes after the entry.
+    let root = event_id(
+        send(
+            &state,
+            &tenant,
+            &owner,
+            30851,
+            &[&["d", &d], &["title", ""], &["h", &h]],
+        )
+        .await,
+    );
+    let issue = format!("30851:{}:{d}", owner.public_key().to_hex());
+    let private_todo = signal(&state, &tenant, &owner, hiring).await;
+    let open_todo = signal(&state, &tenant, &owner, open).await;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis()
+        .to_string();
+    for (listed, value, refused) in [
+        (&private_todo, "true", true),
+        (&open_todo, "true", false),
+        (&private_todo, "false", false),
+    ] {
+        let field = format!("lists:{listed}");
+        let tags: [&[&str]; 8] = [
+            &["a", issue.as_str()],
+            &["O", d.as_str()],
+            &["h", h.as_str()],
+            &["field", field.as_str()],
+            &["value", value],
+            &["o", listed.as_str()],
+            &["ts", ts.as_str()],
+            &["prev", root.as_str()],
+        ];
+        let result = send(&state, &tenant, &owner, 1851, &tags).await;
+        if refused {
+            coded(&result, READERS);
+        } else {
+            accepted(&result);
+        }
+    }
+}
+
 /// Undo after ✕ (Miky, 10 Dec kickoff): the person deletes their own
 /// "not for this project", and the relay takes it.
 #[tokio::test]

@@ -22,7 +22,7 @@ use sqlx::{Postgres, QueryBuilder, Row};
 use uuid::Uuid;
 
 use crate::store::fields::{load_changes, lock_file, tags_of};
-use crate::{AdmittedTx, Db, Result};
+use crate::{CommunityTx, Db, Result};
 
 /// The SQL of a person's typed search, written by `buzz-search`, which owns
 /// SPEC §5.2's matching rule, for this query to place.
@@ -106,7 +106,7 @@ fn first<'a>(tags: &'a [Vec<String>], name: &str) -> Option<&'a str> {
 /// A file of a kind that is not indexed is left alone; one with no live first
 /// record loses its row. A converted file is found as its current form only,
 /// whichever form `file` names (§6.15).
-pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
+pub(crate) async fn reindex_file(tx: &mut CommunityTx, file: &FileAddress) -> Result<()> {
     lock_file(tx, file).await?;
     let community = tx.community();
     let forms = crate::store::forms::forms_of(tx.conn(), community, &file.d).await?;
@@ -279,14 +279,26 @@ pub(crate) async fn reindex_file(tx: &mut AdmittedTx, file: &FileAddress) -> Res
 
 /// Rewrite the row of the file whose first record or change `event_id` is,
 /// after a deletion removed it (`kind:5` by id, `9005`).
-pub(crate) async fn reindex_after_deletion(tx: &mut AdmittedTx, event_id: &[u8]) -> Result<()> {
+pub(crate) async fn reindex_after_deletion(
+    tx: &mut CommunityTx,
+    event_id: &[u8],
+    kind: i32,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    match u32::try_from(kind) {
+        Ok(KIND_LL_CHANGE) => {}
+        Ok(kind) if words::is_indexed_kind(kind) => {}
+        _ => return Ok(()),
+    }
+    // `created_at` is the partition key: the read stays in the event's month.
     let row: Option<(i32, Vec<u8>, Option<String>, serde_json::Value)> = sqlx::query_as(
         "SELECT kind, pubkey, d_tag, \
            jsonb_path_query_array(tags, 'strict $[*] ? (@.size() >= 2 && @[0] == \"a\")') \
-         FROM events WHERE community_id = $1 AND id = $2",
+         FROM events WHERE community_id = $1 AND id = $2 AND created_at = $3",
     )
     .bind(tx.community().as_uuid())
     .bind(event_id)
+    .bind(created_at)
     .fetch_optional(tx.conn())
     .await?;
     let Some((kind, pubkey, d_tag, a_tags)) = row else {
@@ -325,6 +337,7 @@ impl Db {
         }
         let mut tx = self.search_transaction().await?;
         let mut qb =
+            // scope-lint: manual: checked by hand: binds community_id = $1
             QueryBuilder::<Postgres>::new("SELECT s.file_kind, s.file_pubkey, s.file_d, ARRAY[");
         for (i, (_, weight)) in MATCH_FIELDS.iter().enumerate() {
             if i > 0 {
@@ -401,6 +414,7 @@ impl Db {
             return Ok(HashMap::new());
         }
         let mut tx = self.search_transaction().await?;
+        // scope-lint: manual: checked by hand: binds community_id = $1
         let mut qb = QueryBuilder::<Postgres>::new(
             "SELECT s.file_kind, s.file_pubkey, s.file_d, ts_headline('simple', s.search_text, sq.any_query, ",
         );
@@ -494,6 +508,7 @@ impl Db {
         };
         let rows_before = count_rows(self.pool.clone()).await?;
         let addresses: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(
+            // scope-lint: manual: checked by hand: binds community_id = $1
             sqlx::AssertSqlSafe(format!("SELECT kind, pubkey, d_tag FROM events \
              WHERE community_id = $1 AND kind = ANY($2) AND deleted_at IS NULL AND d_tag IS NOT NULL \
              AND {ONLY_HIGHLIGHTS} UNION SELECT file_kind, file_pubkey, file_d FROM file_search \
@@ -532,7 +547,9 @@ impl Db {
         let rows_after = count_rows(self.pool.clone()).await?;
         // A record of a file whose current form is another one is not this
         // kind's to index: `reindex_file` indexes the current form instead.
+        // scope-lint: manual: checked by hand: binds community_id = $1
         let missing: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            // scope-lint: manual: checked by hand: binds community_id = $1
             "SELECT count(DISTINCT (e.kind, e.pubkey, e.d_tag)) FROM events e \
              WHERE e.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
              AND e.d_tag IS NOT NULL AND {} AND {} AND NOT EXISTS (SELECT 1 FROM file_search s \

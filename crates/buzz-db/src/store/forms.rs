@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::store::artifact::OLD_FILE_KINDS;
 use crate::store::fields::{load_changes, tags_of};
-use crate::{AdmittedTx, Result};
+use crate::{CommunityTx, Result};
 
 /// A converted file's first and current form.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,7 +186,7 @@ pub(crate) enum NewForm {
 /// Check a first record of a file kind whose `d` a file holds as a new form of
 /// that file (§6.15), under the id's lock the caller holds, and record the
 /// file's forms when it is one.
-pub(crate) async fn check_new_form(tx: &mut AdmittedTx, event: &Event, d: &str) -> Result<NewForm> {
+pub(crate) async fn check_new_form(tx: &mut CommunityTx, event: &Event, d: &str) -> Result<NewForm> {
     let community = tx.community();
     let other: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM channels WHERE community_id = $1 AND id = $2) \
@@ -282,7 +282,7 @@ pub(crate) async fn check_new_form(tx: &mut AdmittedTx, event: &Event, d: &str) 
 /// Whether the file whose first form is `first` is deleted: its `deleted`
 /// field's current change says `true` (§6.5).
 async fn is_deleted(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     first: &FirstRecord,
     address: &FileAddress,
 ) -> Result<bool> {
@@ -312,7 +312,7 @@ async fn is_deleted(
 /// Make `current` the file's current form, once a `form` change naming it is
 /// stored. A file whose `form` names its first form while it has no other
 /// keeps no row.
-pub(crate) async fn set_current(tx: &mut AdmittedTx, d: &str, current: &str) -> Result<()> {
+pub(crate) async fn set_current(tx: &mut CommunityTx, d: &str, current: &str) -> Result<()> {
     sqlx::query("UPDATE file_forms SET current_form = $3 WHERE community_id = $1 AND d = $2")
         .bind(tx.community().as_uuid())
         .bind(d)
@@ -325,7 +325,7 @@ pub(crate) async fn set_current(tx: &mut AdmittedTx, d: &str, current: &str) -> 
 /// After a fold of `kept_under` again (a change was deleted), make each
 /// converted file's current form the one its `form` field's kept current
 /// change names, else its first form.
-pub(crate) async fn refresh_current(tx: &mut AdmittedTx, kept_under: &[String]) -> Result<()> {
+pub(crate) async fn refresh_current(tx: &mut CommunityTx, kept_under: &[String]) -> Result<()> {
     sqlx::query(
         "UPDATE file_forms ff SET current_form = COALESCE(( \
            SELECT COALESCE( \
@@ -390,6 +390,7 @@ impl crate::Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
+        // scope-lint: manual: checked by hand: binds ff.community_id = $1
         let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(kinds)

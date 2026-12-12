@@ -18,6 +18,8 @@ use buzz_core::fields::{self, FileAddress, Root};
 use buzz_core::file_search;
 use buzz_core::TenantContext;
 use buzz_db::fields::{ListedRoot, NewestChanges};
+
+use super::ProvenCaller;
 use buzz_db::file_search::{FileHit, FileSearchQuery};
 use serde_json::{json, Value};
 
@@ -136,7 +138,7 @@ pub(crate) const CATCH_UP_IDS_PER_READ: usize = IDS_PER_READ;
 async fn other_forms(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     raw_filters: &[Value],
     listed: &[Value],
 ) -> Result<Vec<Value>, QueryError> {
@@ -193,7 +195,7 @@ async fn other_forms(
         return Ok(Vec::new());
     }
     let have: HashSet<&str> = listed.iter().filter_map(|e| str_of(e, "id")).collect();
-    let more = read(state, tenant, pubkey, filters).await?;
+    let more = read(state, tenant, caller, filters).await?;
     Ok(more
         .into_iter()
         .filter(|e| str_of(e, "id").is_some_and(|id| !have.contains(id)))
@@ -208,12 +210,12 @@ const OTHER_FORMS_LIMIT: i64 = 1000;
 fn read<'a>(
     state: &'a Arc<AppState>,
     tenant: &'a TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &'a ProvenCaller,
     filters: Vec<Value>,
 ) -> Reentry<'a> {
     Box::pin(async move {
         let body = serde_json::to_vec(&filters).map_err(|e| internal_error(&e.to_string()))?;
-        let Json(events) = super::query_member_events(state, tenant, &body, pubkey).await?;
+        let Json(events) = super::query_member_events(state, tenant, &body, caller).await?;
         match events {
             Value::Array(events) => Ok(events),
             _ => Err(internal_error("fields: /query did not answer a list")),
@@ -274,35 +276,35 @@ pub(crate) fn listed_from(
 pub(crate) async fn query(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     raw_filters: &[Value],
 ) -> Option<QueryResult> {
     if !requested(raw_filters) {
         return None;
     }
-    Some(answer(state, tenant, pubkey, raw_filters).await)
+    Some(answer(state, tenant, caller, raw_filters).await)
 }
 
 async fn answer(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     raw_filters: &[Value],
 ) -> QueryResult {
     let mode = validate(raw_filters)?;
     if let Some(search) = search_request(raw_filters)? {
-        return search_answer(state, tenant, pubkey, search).await;
+        return search_answer(state, tenant, caller, search).await;
     }
-    let mut roots = read(state, tenant, pubkey, root_filters(raw_filters)).await?;
+    let mut roots = read(state, tenant, caller, root_filters(raw_filters)).await?;
     if mode == Mode::Times {
-        roots.extend(other_forms(state, tenant, pubkey, raw_filters, &roots).await?);
+        roots.extend(other_forms(state, tenant, caller, raw_filters, &roots).await?);
     }
     let listed: Vec<(Value, ListedRoot)> = roots
         .into_iter()
         .filter_map(|event| listed_root(&event).map(|listed| (event, listed)))
         .collect();
     if mode == Mode::Times {
-        return times_answer(state, tenant, pubkey, listed).await;
+        return times_answer(state, tenant, caller, listed).await;
     }
     // The files whose text is asked for: those a filter with `"text": true`
     // names by `#d`.
@@ -311,7 +313,7 @@ async fn answer(
         .filter(|f| f.get(TEXT_KEY) == Some(&Value::Bool(true)))
         .flat_map(|f| strings_of(f, "#d").unwrap_or_default())
         .collect();
-    let (events, _) = with_newest_changes(state, tenant, pubkey, listed, &text_for).await?;
+    let (events, _) = with_newest_changes(state, tenant, caller, listed, &text_for).await?;
     Ok(Json(Value::Array(events)))
 }
 
@@ -337,7 +339,7 @@ fn root_filters(raw_filters: &[Value]) -> Vec<Value> {
 async fn text_readable(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     listed: &[(Value, ListedRoot)],
     text_for: &HashSet<String>,
 ) -> Result<HashSet<FileAddress>, QueryError> {
@@ -350,7 +352,7 @@ async fn text_readable(
         return Ok(HashSet::new());
     }
     let homes: HashSet<uuid::Uuid> = state
-        .get_accessible_channel_ids_cached(tenant.community(), &pubkey.to_bytes())
+        .get_accessible_channel_ids_cached(tenant.community(), &caller.pubkey.to_bytes())
         .await
         .map_err(|e| internal_error(&format!("text: channel access lookup: {e}")))?
         .into_iter()
@@ -375,11 +377,11 @@ async fn text_readable(
 async fn with_newest_changes(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     listed: Vec<(Value, ListedRoot)>,
     text_for: &HashSet<String>,
 ) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
-    let (newest, changes, _) = current_changes(state, tenant, pubkey, &listed, text_for).await?;
+    let (newest, changes, _) = current_changes(state, tenant, caller, &listed, text_for).await?;
     let (roots, out_changes) = keep_listed(listed, &newest, &changes, tags_of);
     let kept = roots.iter().map(|(_, file)| file.clone()).collect();
     let mut out: Vec<Value> = roots.into_iter().map(|(event, _)| event).collect();
@@ -433,7 +435,7 @@ pub(crate) fn keep_listed<'c, R, C>(
 async fn current_changes(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     listed: &[(Value, ListedRoot)],
     text_for: &HashSet<String>,
 ) -> Result<
@@ -456,7 +458,7 @@ async fn current_changes(
         )
         .await
         .map_err(|e| db_read_error("fields: newest changes", &e))?;
-    let with_text = text_readable(state, tenant, pubkey, listed, text_for).await?;
+    let with_text = text_readable(state, tenant, caller, listed, text_for).await?;
     for (file, newest) in &mut newest {
         if let Some(text) = newest.text.take().filter(|_| with_text.contains(file)) {
             newest.ids.push(text);
@@ -476,7 +478,7 @@ async fn current_changes(
             "ids": chunk,
             "limit": chunk.len(),
         });
-        for event in read(state, tenant, pubkey, vec![filter]).await? {
+        for event in read(state, tenant, caller, vec![filter]).await? {
             if let Some(id) = str_of(&event, "id") {
                 changes.insert(id.to_owned(), event);
             }
@@ -498,12 +500,12 @@ async fn current_changes(
 async fn times_answer(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     listed: Vec<(Value, ListedRoot)>,
 ) -> QueryResult {
     let every: HashSet<String> = listed.iter().map(|(_, l)| l.file.d.clone()).collect();
     let (newest, changes, with_text) =
-        current_changes(state, tenant, pubkey, &listed, &every).await?;
+        current_changes(state, tenant, caller, &listed, &every).await?;
     let mut files = Vec::with_capacity(listed.len());
     for (event, listed) in &listed {
         let text = with_text.contains(&listed.file);
@@ -627,7 +629,7 @@ fn strings_of(filter: &Value, key: &str) -> Option<Vec<String>> {
 async fn search_answer(
     state: &Arc<AppState>,
     tenant: &TenantContext,
-    pubkey: nostr::PublicKey,
+    caller: &ProvenCaller,
     (filter, text): (&Value, &str),
 ) -> QueryResult {
     // Until the backfill has rewritten every row, a row may still hold words
@@ -672,7 +674,7 @@ async fn search_answer(
     };
     let community = tenant.community();
     let homes = state
-        .get_accessible_channel_ids_cached(community, &pubkey.to_bytes())
+        .get_accessible_channel_ids_cached(community, &caller.pubkey.to_bytes())
         .await
         .map_err(|e| internal_error(&format!("search: channel access lookup: {e}")))?;
     let query = FileSearchQuery {
@@ -707,7 +709,7 @@ async fn search_answer(
         f.insert("limit".to_owned(), json!(hits.len()));
     }
     let mut roots: HashMap<FileAddress, (Value, ListedRoot)> =
-        read(state, tenant, pubkey, vec![root_filter])
+        read(state, tenant, caller, vec![root_filter])
             .await?
             .into_iter()
             .filter_map(|event| listed_root(&event).map(|l| (l.file.clone(), (event, l))))
@@ -718,7 +720,7 @@ async fn search_answer(
         .take(limit)
         .collect();
     let (events, kept) =
-        with_newest_changes(state, tenant, pubkey, picked, &HashSet::new()).await?;
+        with_newest_changes(state, tenant, caller, picked, &HashSet::new()).await?;
 
     let by_file: HashMap<&FileAddress, &FileHit> = hits.iter().map(|h| (&h.file, h)).collect();
     let in_text: Vec<FileAddress> = kept

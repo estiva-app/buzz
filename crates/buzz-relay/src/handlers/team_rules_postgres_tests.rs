@@ -205,14 +205,13 @@ async fn a_persons_agent_is_never_added_to_a_file() {
     for keys in [&person, &agent] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), keys.public_key().as_bytes())
             .await
             .expect("ensure user");
     }
     assert!(state
         .db
-        .set_agent_owner(
-            tenant.community(),
+        .set_agent_owner(buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             person.public_key().as_bytes(),
         )
@@ -273,6 +272,7 @@ async fn a_bot_profiles_owner_line_makes_it_its_persons_agent() {
         pubkey: keys.public_key(),
         scopes: vec![buzz_auth::scope::Scope::UsersWrite],
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: None,
     };
     accepted(
         &ingest_event(
@@ -647,7 +647,7 @@ async fn a_topic_is_listed_by_one_team() {
     // Nor where the add is applied, when it got past validation.
     let late = list(&other_owner, &h2, "add", &["o", &d]);
     let applied =
-        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &late, &state).await;
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &late, &state, None).await;
     assert!(
         applied
             .as_ref()
@@ -707,7 +707,7 @@ async fn an_outsiders_mark_is_not_applied_after_validation() {
         &[&["h", &h], &["op", "add"], &["a", &topic, "", "space"]],
     );
     let applied =
-        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &mark, &state).await;
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &mark, &state, None).await;
     assert!(
         applied
             .as_ref()
@@ -842,7 +842,7 @@ async fn removed_before_the_close(state: &AppState, tenant: &TenantContext, id: 
     let id = hex::decode(id).expect("event id");
     assert!(state
         .db
-        .soft_delete_event_and_update_thread(tenant.community(), &id, None, None)
+        .soft_delete_event_and_update_thread(buzz_db::Scope::Community(tenant.community()), &id, None, None)
         .await
         .expect("soft delete"));
 }
@@ -1152,7 +1152,7 @@ async fn an_archived_team_keeps_its_topics() {
         0,
     );
     let applied =
-        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &late, &state).await;
+        crate::handlers::side_effects::handle_side_effects(&tenant, 1852, &late, &state, None).await;
     assert!(
         applied
             .as_ref()
@@ -1241,7 +1241,7 @@ async fn a_team_is_archived_only_by_its_field() {
         async move {
             state
                 .db
-                .get_channel(tenant.community(), channel)
+                .get_channel(buzz_db::Scope::Channel(tenant.community(), channel))
                 .await
                 .expect("channel")
                 .archived_at
@@ -1620,6 +1620,7 @@ async fn a_group_whose_file_a_team_lists_stays_open() {
         pubkey: owner.public_key(),
         scopes: vec![buzz_auth::Scope::ReposWrite],
         auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+        issuer: None,
     };
     accepted(
         &Box::pin(ingest_event(
@@ -1642,7 +1643,7 @@ async fn a_group_whose_file_a_team_lists_stays_open() {
     let add = signed(&owner, 1852, &[&["h", &h], &["op", "add"], &["a", &file]]);
     accepted(&private(&stale).await);
     let applied = Box::pin(crate::handlers::side_effects::handle_side_effects(
-        &tenant, 1852, &add, &state,
+        &tenant, 1852, &add, &state, None,
     ))
     .await;
     assert!(
@@ -2050,9 +2051,7 @@ async fn a_team_a_persons_agent_archived_is_archived_for_its_person() {
     let theirs = create_team(&state, &tenant, &other, &[]).await;
     state
         .db
-        .add_member(
-            tenant.community(),
-            theirs,
+        .add_member(buzz_db::Scope::Channel(tenant.community(), theirs),
             agent.public_key().as_bytes(),
             buzz_db::channel::MemberRole::Owner,
             Some(other.public_key().as_bytes()),
@@ -2079,8 +2078,7 @@ async fn a_team_a_persons_agent_archived_is_archived_for_its_person() {
     let steward = workspace_admin(&state, &tenant).await;
     let _ = state
         .db
-        .add_relay_member(
-            tenant.community(),
+        .add_relay_member(buzz_db::Scope::Home(tenant.community()),
             &agent.public_key().to_hex(),
             "admin",
             None,
@@ -2246,7 +2244,7 @@ async fn a_teams_last_owner_leaves_and_the_workspaces_admins_look_after_it() {
     let roles = || async {
         let mut roles: Vec<(String, String)> = state
             .db
-            .get_members(tenant.community(), team)
+            .get_members(buzz_db::Scope::Channel(tenant.community(), team))
             .await
             .expect("members")
             .into_iter()
@@ -2379,8 +2377,7 @@ async fn workspace_admin(state: &Arc<AppState>, tenant: &TenantContext) -> Keys 
     let steward = Keys::generate();
     let _ = state
         .db
-        .add_relay_member(
-            tenant.community(),
+        .add_relay_member(buzz_db::Scope::Home(tenant.community()),
             &steward.public_key().to_hex(),
             "admin",
             None,
@@ -2489,14 +2486,13 @@ async fn an_agent_listed_as_owner_leaves_a_team_with_none() {
     for keys in [&owner, &agent] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), keys.public_key().as_bytes())
             .await
             .expect("user");
     }
     assert!(state
         .db
-        .set_agent_owner(
-            tenant.community(),
+        .set_agent_owner(buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             owner.public_key().as_bytes(),
         )
@@ -2504,9 +2500,7 @@ async fn an_agent_listed_as_owner_leaves_a_team_with_none() {
         .expect("set agent owner"));
     state
         .db
-        .add_member(
-            tenant.community(),
-            team,
+        .add_member(buzz_db::Scope::Channel(tenant.community(), team),
             agent.public_key().as_bytes(),
             buzz_db::channel::MemberRole::Owner,
             Some(owner.public_key().as_bytes()),
@@ -2545,14 +2539,13 @@ async fn a_moderators_agent_moderates_where_its_person_does() {
     for keys in [&person, &agent] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), keys.public_key().as_bytes())
             .await
             .expect("ensure user");
     }
     assert!(state
         .db
-        .set_agent_owner(
-            tenant.community(),
+        .set_agent_owner(buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             person.public_key().as_bytes(),
         )

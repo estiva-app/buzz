@@ -557,9 +557,7 @@ async fn change_of(
 
 /// `ids` as a copy holds them: each with its own `created_at`.
 async fn held_as_published(f: &Fixture, ids: &[String]) -> Vec<(u64, String)> {
-    f.state
-        .db
-        .query_events(&buzz_db::EventQuery {
+    f.state.db.query_events(buzz_db::Scope::Community(f.tenant.community()), &buzz_db::EventQuery {
             ids: Some(ids.iter().map(|id| hex::decode(id).expect("hex")).collect()),
             ..buzz_db::EventQuery::for_community(f.tenant.community())
         })
@@ -575,7 +573,7 @@ async fn list_read(f: &Fixture, reader: &Keys, filter: &Value) -> Vec<String> {
     let answer = crate::api::bridge::fields::query(
         &f.state,
         &f.tenant,
-        reader.public_key(),
+        &crate::api::bridge::ProvenCaller::proven(reader.public_key()),
         std::slice::from_ref(filter),
     )
     .await

@@ -1,6 +1,7 @@
 // Exercises the production HTTP router and ingest gates for artifacts.
 use super::postgres_tests::bridge_handler_test_state;
 use super::*;
+use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -29,7 +30,11 @@ impl Fixture {
             .await
             .unwrap();
         let host = format!("artifact-review-{}.local", Uuid::new_v4());
-        state.db.ensure_configured_community(&host).await.unwrap();
+        state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .unwrap();
         state
             .db
             .maintain_partitions(
@@ -136,7 +141,7 @@ impl Fixture {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap())
@@ -170,7 +175,7 @@ impl Fixture {
         let stored = self
             .state
             .db
-            .replace_parameterized_event_with_status(self.community, event, &d, None)
+            .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(self.community, None), event, &d)
             .await
             .unwrap();
         assert_eq!(
@@ -179,6 +184,269 @@ impl Fixture {
             "{:?}",
             stored.refusal
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_summaries_use_current_revisions_and_channel_access() {
+    let f = Fixture::new().await;
+    let task_id = Uuid::new_v4();
+    let doc_id = Uuid::new_v4();
+    let task = f.revision(task_id, "create", None);
+    let doc = EventBuilder::new(Kind::Custom(45010), "a private document body")
+        .tags([
+            Tag::parse(["ar", "1"]).unwrap(),
+            Tag::parse(["d", &doc_id.to_string()]).unwrap(),
+            Tag::parse(["h", &f.private.to_string()]).unwrap(),
+            Tag::parse(["type", "sample.doc"]).unwrap(),
+            Tag::parse(["op", "create"]).unwrap(),
+            Tag::parse(["title", "A document"]).unwrap(),
+            Tag::parse(["preview", "A short excerpt", ""]).unwrap(),
+            Tag::parse(["annotation", "op", "delete"]).unwrap(),
+        ])
+        .sign_with_keys(&f.owner)
+        .unwrap();
+    f.publish(&task).await;
+    f.publish(&doc).await;
+
+    let query = json!({"artifact":"head","#h":[f.home,f.private],"#d":[task_id,doc_id],"limit":2});
+    let filter = json!([{"artifact":"summary","query":query}]);
+    let (status, body) = f.request("/query", filter.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let rows = body["summaries"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = rows
+        .iter()
+        .find(|row| row["artifactId"] == doc_id.to_string())
+        .unwrap();
+    assert_eq!(row["artifactType"], "sample.doc");
+    assert_eq!(row["revision"], doc.id.to_hex());
+    assert_eq!(row["editor"], f.owner.public_key().to_hex());
+    assert_eq!(row["title"], "A document");
+    assert_eq!(row["preview"], "A short excerpt");
+    assert!(row.get("content").is_none() && row.get("sig").is_none());
+    let (status, body) = f.request_as(&f.peer, "/query", filter.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(body["summaries"][0]["artifactId"], task_id.to_string());
+
+    let search = json!([{"artifact":"summary","query":query,"bodyContains":"PRIVATE DOC"}]);
+    let (status, body) = f.request_as(&f.peer, "/query", search.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"], json!([]));
+    let (status, body) = f.request("/query", search).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"].as_array().unwrap().len(), 1);
+    assert_eq!(body["summaries"][0]["artifactId"], doc_id.to_string());
+
+    let deletion = f.revision(task_id, "delete", Some(&task));
+    f.publish(&deletion).await;
+    let (status, body) = f.request("/query", filter).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let deleted = body["summaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["artifactId"] == task_id.to_string())
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["revision"], deletion.id.to_hex());
+    assert_eq!(deleted["previousRevision"], task.id.to_hex());
+    assert_eq!(deleted["title"], Value::Null);
+    assert_eq!(deleted["preview"], Value::Null);
+    let current = json!([{"artifact":"summary","query":{"artifact":"current","#d":[task_id]}}]);
+    let (status, body) = f.request("/query", current).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"], json!([]));
+
+    let history = json!({"artifact":"history","#h":[f.home],"#d":[task_id],"limit":1});
+    let list = json!([{"artifact":"summary","query":history}]);
+    let (status, body) = f.request("/query", list).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let newest = &body["summaries"][0];
+    assert_eq!(newest["revision"], deletion.id.to_hex());
+    assert_eq!(newest["deleted"], true);
+    assert_eq!(newest["title"], Value::Null);
+    assert!(newest.get("content").is_none());
+    let restored = f.revision(task_id, "restore", Some(&deletion));
+    f.publish(&restored).await;
+    let page = json!([{"artifact":"summary","query":history,"cursor":newest["cursor"]}]);
+    let (status, body) = f.request("/query", page).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"][0]["revision"], task.id.to_hex());
+    assert_eq!(body["summaries"][0]["deleted"], false);
+    assert_eq!(body["summaries"][0]["title"], "Review task");
+
+    let private_history = json!([{"artifact":"summary","query":{
+        "artifact":"history","#h":[f.private],"#d":[doc_id]}}]);
+    let (status, body) = f.request("/query", private_history.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let live = &body["summaries"][0];
+    assert_eq!(live["revision"], doc.id.to_hex());
+    assert_eq!(live["deleted"], false);
+    assert_eq!(live["title"], "A document");
+    assert_eq!(live["preview"], Value::Null);
+    let (status, body) = f.request_as(&f.peer, "/query", private_history).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body["summaries"], json!([]));
+    let selected = json!([{"kinds":[45010],"#h":[f.private],"ids":[doc.id.to_hex()],"limit":1}]);
+    let (status, body) = f.request("/query", selected.clone()).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body[0]["content"], "a private document body");
+    let (status, body) = f.request_as(&f.peer, "/query", selected).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert_eq!(body, json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_summary_rejects_invalid_requests() {
+    let f = Fixture::new().await;
+    let id = Uuid::new_v4();
+    let home = f.home;
+    let current = json!({"artifact":"current","#h":[home],"#d":[id]});
+    let history = json!({"artifact":"history","#h":[home],"#d":[id]});
+    let invalid = [
+        ("/count", json!({"artifact":"summary","query":current})),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"current","limit":101}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":current,"extra":true}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#d":[id]}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#h":[home,f.private],"#d":[id]}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#h":[home],"#d":[id.simple().to_string()]}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"history","#h":[home],"#d":[id],"offset":1}}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":current,"cursor":"invalid"}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":history,"cursor":"invalid"}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":history,"cursor":format!("-1:{}", "0".repeat(64))}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":history,"bodyContains":"text"}),
+        ),
+        (
+            "/query",
+            json!({"artifact":"summary","query":{"artifact":"current","#d":[id]},"bodyContains":"text"}),
+        ),
+    ];
+    for (path, filter) in invalid {
+        let (status, body) = f.request(path, json!([&filter])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {filter}: {body}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_summary_requires_one_nonempty_bounded_preview() {
+    let f = Fixture::new().await;
+    let bounded = "é".repeat(256);
+    let oversized = "é".repeat(257);
+    let cases = [
+        (vec![vec!["preview", bounded.as_str(), ""]], json!(bounded)),
+        (vec![vec!["preview", "", ""]], Value::Null),
+        (vec![vec!["preview", oversized.as_str(), ""]], Value::Null),
+        (
+            vec![vec!["preview", "First", ""], vec!["preview", "Second", ""]],
+            Value::Null,
+        ),
+        (vec![vec!["preview", "Text"]], Value::Null),
+        (vec![vec!["preview", "Text", "", "extra"]], Value::Null),
+    ];
+    for (preview_tags, expected) in cases {
+        let id = Uuid::new_v4();
+        let tags = [
+            Tag::parse(["ar", "1"]).unwrap(),
+            Tag::parse(["d", &id.to_string()]).unwrap(),
+            Tag::parse(["h", &f.home.to_string()]).unwrap(),
+            Tag::parse(["type", "sample.doc"]).unwrap(),
+            Tag::parse(["op", "create"]).unwrap(),
+            Tag::parse(["title", "A document"]).unwrap(),
+        ];
+        let revision = EventBuilder::new(Kind::Custom(45010), "A document body")
+            .tags(
+                tags.into_iter()
+                    .chain(preview_tags.into_iter().map(|tag| Tag::parse(tag).unwrap())),
+            )
+            .sign_with_keys(&f.owner)
+            .unwrap();
+        f.publish(&revision).await;
+        let filter = json!([{"artifact":"summary","query":{"artifact":"current","#d":[id]}}]);
+        let (status, body) = f.request("/query", filter).await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert_eq!(body["summaries"][0]["revision"], revision.id.to_hex());
+        assert_eq!(body["summaries"][0]["preview"], expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn artifact_summary_omits_a_preview_carried_forward_by_an_older_editor() {
+    let f = Fixture::new().await;
+    let id = Uuid::new_v4();
+    let id_tag = id.to_string();
+    let home = f.home.to_string();
+    let revision = |content: &str, previous: Option<&Event>, preview: Tag| {
+        let mut tags = vec![
+            Tag::parse(["ar", "1"]).unwrap(),
+            Tag::parse(["d", &id_tag]).unwrap(),
+            Tag::parse(["h", &home]).unwrap(),
+            Tag::parse(["type", "sample.doc"]).unwrap(),
+            Tag::parse(["title", "Field notes"]).unwrap(),
+            preview,
+        ];
+        if let Some(previous) = previous {
+            tags.push(Tag::parse(["op", "update"]).unwrap());
+            tags.push(Tag::parse(["prev", &previous.id.to_hex()]).unwrap());
+        } else {
+            tags.push(Tag::parse(["op", "create"]).unwrap());
+        }
+        EventBuilder::new(Kind::Custom(45010), content)
+            .tags(tags)
+            .sign_with_keys(&f.owner)
+            .unwrap()
+    };
+    let original_preview = Tag::parse(["preview", "Meet at the gate", ""]).unwrap();
+    let original = revision("Meet at the gate", None, original_preview.clone());
+    let older_edit = revision("Meet by the river", Some(&original), original_preview);
+    let refreshed_preview =
+        Tag::parse(["preview", "Meet at the bridge", &older_edit.id.to_hex()]).unwrap();
+    let newer_edit = revision("Meet at the bridge", Some(&older_edit), refreshed_preview);
+    let filter = json!([{"artifact":"summary","query":{"artifact":"current","#d":[id]}}]);
+    for (event, expected) in [
+        (original, json!("Meet at the gate")),
+        (older_edit, Value::Null),
+        (newer_edit, json!("Meet at the bridge")),
+    ] {
+        f.publish(&event).await;
+        let (status, body) = f.request("/query", filter.clone()).await;
+        assert!(status.is_success(), "{status}: {body}");
+        assert_eq!(body["summaries"][0]["revision"], event.id.to_hex());
+        assert_eq!(body["summaries"][0]["preview"], expected);
     }
 }
 
@@ -204,7 +472,11 @@ async fn project_filter_survives_artifact_query_hook() {
         // Newer, unbound: `buzz-channel` and the wanted id sit in an unrelated tag.
         let decoy = event(&["x", "buzz-channel", &home], now);
         for e in [&bound, &decoy] {
-            f.state.db.insert_event(f.community, e, None).await.unwrap();
+            f.state
+                .db
+                .insert_event(Scope::Home(f.community), e)
+                .await
+                .unwrap();
         }
         let filter = json!([{"kinds":[kind],"#buzz-channel":[f.home],"limit":1}]);
         let (status, body) = f.request("/query", filter.clone()).await;
@@ -234,7 +506,7 @@ async fn count_honors_buzz_channel_filter() {
             .unwrap();
         f.state
             .db
-            .insert_event(f.community, &event, Some(f.home))
+            .insert_event(Scope::Channel(f.community, f.home), &event)
             .await
             .unwrap();
     }
@@ -311,19 +583,20 @@ async fn lifecycle_routes_duplicate_replay_delete_and_redaction() {
     f.publish(&delete).await;
     // WebSocket replay's production filter-to-query and store seams.
     let filter = serde_json::from_value(json!({"kinds":[45010],"#h":[f.home],"since":0})).unwrap();
-    let scope = crate::handlers::read_scope::ReadScope::resolve(
+    let query = crate::handlers::req::build_event_query_from_filter(
+        &filter,
+        &f.owner.public_key().to_bytes(),
+        None,
         &f.state,
         f.community,
-        f.owner.public_key().as_bytes(),
-        None,
-        std::slice::from_ref(&filter),
     )
-    .await
-    .unwrap();
-    let read = scope
-        .read(&filter, f.community)
-        .expect("the owner reads home");
-    let replay = f.state.db.query_events(&read.query).await.unwrap();
+    .await;
+    let replay = f
+        .state
+        .db
+        .query_events(query.scope(), &query)
+        .await
+        .unwrap();
     assert_eq!(replay.len(), 1);
     assert_eq!(replay[0].event.id, delete.id);
     for path in ["/query", "/count"] {
@@ -594,6 +867,9 @@ async fn generic_d_lookup_matches_before_limit() {
     expected.sort();
     assert_eq!(ids, expected, "{body}");
 }
+
+#[path = "artifact_postgres_tests/sync_postgres_tests.rs"]
+mod sync_postgres_tests;
 
 /// Estiva: a change to a file goes through ingest with its field's current
 /// change as `prev`; a stale `prev` answers `409 conflict:` naming the current
@@ -1021,7 +1297,7 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
     // An issue from before the close, with its text in its first record.
     f.state
         .db
-        .replace_parameterized_event_with_status(f.community, &issue, &issue_d, Some(f.private))
+        .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(f.community, Some(f.private)), &issue, &issue_d)
         .await
         .unwrap();
     let change = |a: &str, d: &str, field: &str, value: &str, prev: &Event, at: u64| {
@@ -1334,7 +1610,7 @@ impl Fixture {
         let meta = self
             .state
             .db
-            .query_events(&buzz_db::event::EventQuery {
+            .query_events(buzz_db::Scope::Community(community), &buzz_db::event::EventQuery {
                 kinds: Some(vec![39000]),
                 d_tag: Some(folder.to_string()),
                 limit: Some(1),
@@ -1396,7 +1672,7 @@ async fn the_company_folder_is_marked_once_and_born_with_a_workspace() {
     let write = f
         .state
         .db
-        .create_community_with_owner(&host, &owner.public_key().to_hex(), &f.state.relay_keypair)
+        .create_community_with_owner(buzz_db::Scope::Fleet, &host, &owner.public_key().to_hex(), &f.state.relay_keypair)
         .await
         .unwrap();
     let buzz_db::CreateCommunityWithOwnerResult::Created(created) = write.outcome else {
@@ -1796,7 +2072,7 @@ async fn issues_are_kept_in_order_with_no_switch() {
     let (hidden_d, hidden) = issue(&f.peer, &f.private.to_string(), vec![], "", now - 15);
     f.state
         .db
-        .replace_parameterized_event_with_status(f.community, &hidden, &hidden_d, None)
+        .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(f.community, None), &hidden, &hidden_d)
         .await
         .unwrap();
     // By its first record: told nothing of the file.
@@ -1905,7 +2181,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .add_relay_member(f.community, &hex(&f.owner), "admin", None, &keys)
+        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&f.owner), "admin", None, &keys)
         .await
         .unwrap();
     assert!(write.company.is_empty(), "{:?}", write.company);
@@ -1914,7 +2190,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .add_relay_member(f.community, &hex(&f.peer), "member", None, &keys)
+        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&f.peer), "member", None, &keys)
         .await
         .unwrap();
     assert_eq!(write.company.len(), 1);
@@ -2075,7 +2351,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let _ = f
         .state
         .db
-        .add_relay_member(f.community, &hex(&colleague), "admin", None, &keys)
+        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&colleague), "admin", None, &keys)
         .await
         .unwrap();
     let mark = signed(
@@ -2101,7 +2377,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .remove_relay_member(f.community, &hex(&colleague), &keys)
+        .remove_relay_member(buzz_db::Scope::Home(f.community), &hex(&colleague), &keys)
         .await
         .unwrap();
     command(&write.company[0], 9001, &hex(&colleague));
@@ -2112,7 +2388,7 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .add_relay_member(f.community, &hex(&operator), "member", None, &keys)
+        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&operator), "member", None, &keys)
         .await
         .unwrap();
     command(&write.company[0], 9000, &hex(&operator));
@@ -2532,7 +2808,7 @@ async fn a_team_that_ever_held_a_file_is_archived_not_deleted() {
     assert!(f
         .state
         .db
-        .soft_delete_event_and_update_thread(f.community, root.id.as_bytes().as_slice(), None, None)
+        .soft_delete_event_and_update_thread(buzz_db::Scope::Community(f.community), root.id.as_bytes().as_slice(), None, None)
         .await
         .unwrap());
     let (_, body) = f.try_publish(&delete_team(&removed, now - 18)).await;
@@ -2620,7 +2896,7 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
     // A topic from before the close, with content in its first record.
     f.state
         .db
-        .replace_parameterized_event_with_status(f.community, &topic, &topic_d, Some(f.home))
+        .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(f.community, Some(f.home)), &topic, &topic_d)
         .await
         .unwrap();
 

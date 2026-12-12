@@ -25,7 +25,7 @@ pub async fn cmd_add_reaction(
             .map_err(|e| CliError::Other(format!("build_reaction failed: {e}")))?
     };
 
-    let event = client.sign_event(builder)?;
+    let event = client.sign_event(builder).await?;
 
     let resp = client.submit_event(event).await?;
     println!("{}", normalize_write_response(&resp));
@@ -87,10 +87,8 @@ pub async fn cmd_remove_reaction(
     emoji: &str,
 ) -> Result<(), CliError> {
     validate_hex64(event_id)?;
-    let keys = client.keys();
-
     // Find our reaction event by querying kind:7 reactions on this event from us
-    let my_pk = keys.public_key().to_hex();
+    let my_pk = client.public_key().to_hex();
     let filter = serde_json::json!({
         "kinds": [7],
         "#e": [event_id],
@@ -120,7 +118,7 @@ pub async fn cmd_remove_reaction(
     let builder = buzz_sdk::build_remove_reaction(reaction_eid)
         .map_err(|e| CliError::Other(format!("build_remove_reaction failed: {e}")))?;
 
-    let event = client.sign_event(builder)?;
+    let event = client.sign_event(builder).await?;
 
     let resp = client.submit_event(event).await?;
     println!("{}", normalize_write_response(&resp));
@@ -205,7 +203,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        BuzzClient::new(format!("http://{addr}"), Keys::generate(), None, None).unwrap()
+        BuzzClient::new(
+            format!("http://{addr}"),
+            crate::credentials::Credentials::from_keys(Keys::generate()),
+        )
+        .unwrap()
     }
 
     fn message(signer: &Keys, tags: &[[&str; 2]]) -> nostr::Event {

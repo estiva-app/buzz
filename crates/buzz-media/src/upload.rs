@@ -9,7 +9,7 @@ use crate::auth::verify_upload_hash_only;
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
-use crate::thumbnail::generate_image_metadata_sync;
+use crate::thumbnail::{generate_image_metadata_sync, THUMBS};
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
 use crate::validation::{
@@ -516,22 +516,44 @@ async fn prepare_image_metadata(
     config: &MediaConfig,
     input: MetadataInput,
 ) -> Result<BlobMeta, MediaError> {
-    let body_ref = input.body.clone();
-    let mime_ref = input.mime.clone();
-    let ext_ref = input.ext.clone();
-    let sha256_ref = input.sha256.clone();
-    let cfg_ref = config.clone();
-    let (mut meta, thumb_bytes) = tokio::task::spawn_blocking(move || {
-        generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body_ref, &mime_ref, &ext_ref)
+    let mut meta = store_image_thumbnails(
+        storage,
+        config,
+        &input.sha256,
+        input.body,
+        &input.mime,
+        &input.ext,
+    )
+    .await?;
+    meta.uploaded_at = input.uploaded_at;
+    Ok(meta)
+}
+
+/// Generate an image's metadata and store every thumbnail variant.
+///
+/// Shared by the upload path and on-demand regeneration of missing thumbnails.
+pub async fn store_image_thumbnails(
+    storage: &MediaStorage,
+    config: &MediaConfig,
+    sha256: &str,
+    body: Bytes,
+    mime: &str,
+    ext: &str,
+) -> Result<BlobMeta, MediaError> {
+    let (cfg_ref, sha256_ref, mime_ref, ext_ref) = (
+        config.clone(),
+        sha256.to_owned(),
+        mime.to_owned(),
+        ext.to_owned(),
+    );
+    let (meta, thumbs) = tokio::task::spawn_blocking(move || {
+        generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body, &mime_ref, &ext_ref)
     })
     .await
     .map_err(|_| MediaError::Internal)??;
 
-    meta.uploaded_at = input.uploaded_at;
-
-    if let Some(ref tb) = thumb_bytes {
-        let thumb_key = format!("{}.thumb.jpg", input.sha256);
-        storage.put(&thumb_key, tb, "image/jpeg").await?;
+    for (thumb, bytes) in THUMBS.into_iter().zip(thumbs.into_iter().flatten()) {
+        storage.put(&thumb.key(sha256), &bytes, thumb.mime).await?;
     }
 
     Ok(meta)
@@ -575,11 +597,128 @@ mod tests {
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: "https://media.example.com".to_string(),
             upload_records_enabled: false,
             upload_ip_header: None,
             upload_port_header: None,
+        }
+    }
+
+    /// A 640x640 image, so its thumbnail is 320x320, whose left half has the
+    /// given alpha and right half is opaque red.
+    fn image_with_alpha(alpha: u8, format: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(640, 640, |x, _| {
+            image::Rgba([255, 0, 0, if x < 320 { alpha } else { 255 }])
+        });
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    /// A 640x320 JPEG, red on its stored left half and blue on its right,
+    /// tagged with EXIF `orientation`.
+    fn jpeg_with_orientation(orientation: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(640, 320, |x, _| {
+            image::Rgb(if x < 320 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        // APP1 Exif: little-endian TIFF with one IFD0 entry, Orientation
+        // (0x0112), a SHORT holding `orientation`, and no next IFD.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0, 0, 0, orientation, 0, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        tagged.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        tagged.extend_from_slice(&exif);
+        tagged.extend_from_slice(&jpeg[2..]);
+        tagged
+    }
+
+    #[test]
+    fn image_thumbnails_and_dimensions_follow_exif_orientation() {
+        // Orientation 6 turns the picture a quarter clockwise, so the stored
+        // left (red) edge is the top; 8 turns it counterclockwise, so blue is
+        // on top; 3 turns it half way, so blue is on the left.
+        for (orientation, dim, size, first, last) in [
+            (1, "640x320", (320, 160), "red", "blue"),
+            (3, "640x320", (320, 160), "blue", "red"),
+            (6, "320x640", (160, 320), "red", "blue"),
+            (8, "320x640", (160, 320), "blue", "red"),
+        ] {
+            let (meta, thumbs) = generate_image_metadata_sync(
+                &test_config(),
+                &"a".repeat(64),
+                &jpeg_with_orientation(orientation),
+                "image/jpeg",
+                "jpg",
+            )
+            .unwrap();
+            assert_eq!(meta.dim, dim, "orientation {orientation}");
+            let color = |pixel: &image::Rgb<u8>| if pixel[0] > pixel[2] { "red" } else { "blue" };
+            for thumb in thumbs.unwrap() {
+                let thumb = image::load_from_memory(&thumb).unwrap().to_rgb8();
+                let (width, height) = thumb.dimensions();
+                assert_eq!((width, height), size, "orientation {orientation}");
+                let edges = (
+                    color(thumb.get_pixel(0, 0)),
+                    color(thumb.get_pixel(width - 1, height - 1)),
+                );
+                assert_eq!(edges, (first, last), "orientation {orientation}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_thumbnails_are_alpha_webp_and_jpeg() {
+        for (format, mime, ext) in [
+            (image::ImageFormat::Png, "image/png", "png"),
+            (image::ImageFormat::Gif, "image/gif", "gif"),
+        ] {
+            let sha = "a".repeat(64);
+            let (meta, thumbs) = generate_image_metadata_sync(
+                &test_config(),
+                &sha,
+                &image_with_alpha(0, format),
+                mime,
+                ext,
+            )
+            .unwrap();
+            assert_eq!(
+                meta.thumb_url,
+                format!("https://media.example.com/{sha}.thumb.webp"),
+                "{ext}"
+            );
+            let [webp, jpeg] = thumbs.unwrap();
+            assert_eq!(
+                image::guess_format(&webp).unwrap(),
+                image::ImageFormat::WebP,
+                "{ext}"
+            );
+            let decoded = image::load_from_memory(&webp).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (320, 320), "{ext}");
+            assert_eq!(
+                decoded.get_pixel(0, 0)[3],
+                0,
+                "{ext}: transparent stays transparent"
+            );
+            assert_eq!(
+                decoded.get_pixel(319, 0)[3],
+                255,
+                "{ext}: opaque stays opaque"
+            );
+            assert_eq!(
+                image::guess_format(&jpeg).unwrap(),
+                image::ImageFormat::Jpeg,
+                "{ext}: JPEG stays for installed clients"
+            );
         }
     }
 
@@ -649,7 +788,7 @@ mod tests {
         let meta = BlobMeta {
             dim: "800x600".to_string(),
             blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj".to_string(),
-            thumb_url: format!("https://media.example.com/{hash}.thumb.jpg"),
+            thumb_url: format!("https://media.example.com/{hash}.thumb.webp"),
             ext: "jpg".to_string(),
             mime_type: "image/jpeg".to_string(),
             size: 100_000,
@@ -797,6 +936,7 @@ mod minio_tests {
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: "http://localhost:9000/buzz-media".to_string(),
             upload_records_enabled: false,

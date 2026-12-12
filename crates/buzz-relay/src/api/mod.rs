@@ -10,6 +10,8 @@ pub mod git;
 pub mod invites;
 pub mod media;
 pub mod members;
+/// Channel-aware media authorization.
+pub mod media_access;
 pub mod mesh_demo;
 pub mod nip05;
 pub mod nip_fi;
@@ -18,7 +20,7 @@ pub mod profiles;
 pub mod workflows;
 
 // Re-export imeta helpers used by ingest pipeline.
-pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs};
+pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs, ImetaBlobError};
 
 use axum::{http::StatusCode, response::Json};
 
@@ -57,23 +59,46 @@ pub(crate) fn internal_error(msg: &str) -> (StatusCode, Json<serde_json::Value>)
 /// would re-run the same expensive query.
 pub(crate) const QUERY_TIMED_OUT: &str = "query timed out";
 
+/// Stable client-visible body for a read the relay could not get a database
+/// connection for (pool timeout, closed pool, socket failure), including a
+/// history read shed because the reader is busy. Transient: retry later.
+pub(crate) const DATABASE_UNAVAILABLE: &str = "database unavailable";
+
 /// Map a DB read failure: a statement-deadline cancel becomes a distinct
-/// 503 `query timed out`; an unreachable database the busy 503 (without the
-/// `Retry-After` this error type cannot carry; clients decide on the status);
-/// anything else stays a generic 500.
+/// 503 `query timed out`, an unreachable or saturated database a 503
+/// `database unavailable`; anything else stays a generic 500.
 pub(crate) fn db_read_error(
     context: &str,
     e: &buzz_db::DbError,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    if e.is_statement_cancelled() {
-        tracing::warn!("{context}: {e}");
+    if e.is_connection_unavailable() {
+        tracing::warn!(error_kind = %e.kind(), "{context}");
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, DATABASE_UNAVAILABLE);
+    }
+    read_error(context, e.is_statement_cancelled(), e.kind())
+}
+
+/// [`db_read_error`] for a search: a search that ran out of time (the
+/// Postgres statement timeout or an OpenSearch timeout) gets the same 503
+/// `query timed out`.
+pub(crate) fn search_read_error(
+    context: &str,
+    e: &buzz_search::SearchError,
+) -> (StatusCode, Json<serde_json::Value>) {
+    read_error(context, e.is_timeout(), e.kind())
+}
+
+/// Only the error kind is logged: DB error text can repeat a bound value.
+fn read_error(
+    context: &str,
+    statement_cancelled: bool,
+    kind: String,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if statement_cancelled {
+        tracing::warn!(error_kind = %kind, "{context}");
         return api_error(StatusCode::SERVICE_UNAVAILABLE, QUERY_TIMED_OUT);
     }
-    if e.is_connection_unavailable() {
-        tracing::warn!("{context}: {e}");
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, crate::tenant::RELAY_BUSY);
-    }
-    internal_error(&format!("{context}: {e}"))
+    internal_error(&format!("{context}: {kind}"))
 }
 
 #[allow(dead_code)]
@@ -114,8 +139,10 @@ pub mod relay_members {
     };
     use buzz_auth::DenialClass;
     use buzz_core::{tenant::CommunityId, TenantContext};
+    use buzz_db::Scope;
     use tracing::{debug, info};
 
+    use crate::access::AuthReason;
     use crate::state::AppState;
 
     /// Transport-neutral outcome of a relay-membership check.
@@ -131,39 +158,48 @@ pub mod relay_members {
         Denied,
     }
 
-    /// An HTTP relay-membership refusal.
+    /// An HTTP relay-membership refusal, with its access-log reason.
     #[derive(Debug)]
-    pub enum MembershipRefusal {
+    pub(crate) enum MembershipRefusal {
         /// The relay's own JSON refusal.
-        Api((StatusCode, Json<serde_json::Value>)),
+        Api(AuthReason, (StatusCode, Json<serde_json::Value>)),
         /// NIP-FI's fixed denial. A request carrying a verified agent token
         /// gets only this, so the response never shows which step refused it
         /// or whether the agent already has a stored owner.
-        NipFi(DenialClass),
+        NipFi(AuthReason, DenialClass),
     }
 
+    /// A refusal decided inside [`admit_member`], before the agent-token
+    /// rule picks its response shape, with shadow's `owner` reason when the
+    /// agent token's owner decided it.
+    type Refused = (
+        AuthReason,
+        (StatusCode, Json<serde_json::Value>),
+        Option<&'static str>,
+    );
+
     impl MembershipRefusal {
+        /// The access-log result for this refusal.
+        pub(crate) fn auth_result(&self) -> crate::access::AuthResult {
+            let (Self::Api(reason, _) | Self::NipFi(reason, _)) = self;
+            crate::access::AuthResult::Denied(*reason)
+        }
+
         /// The response status.
         pub fn status(&self) -> StatusCode {
             match self {
-                Self::Api((status, _)) => *status,
-                Self::NipFi(class) => StatusCode::from_u16(class.http_status())
+                Self::Api(_, (status, _)) => *status,
+                Self::NipFi(_, class) => StatusCode::from_u16(class.http_status())
                     .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             }
-        }
-    }
-
-    impl From<(StatusCode, Json<serde_json::Value>)> for MembershipRefusal {
-        fn from(refusal: (StatusCode, Json<serde_json::Value>)) -> Self {
-            Self::Api(refusal)
         }
     }
 
     impl IntoResponse for MembershipRefusal {
         fn into_response(self) -> Response {
             match self {
-                Self::Api(refusal) => refusal.into_response(),
-                Self::NipFi(class) => crate::nip_fi_core::http_denial(class),
+                Self::Api(_, refusal) => refusal.into_response(),
+                Self::NipFi(_, class) => crate::nip_fi_core::http_denial(class),
             }
         }
     }
@@ -190,15 +226,18 @@ pub mod relay_members {
     /// assertion; when present it is the only owner considered.
     pub async fn check_relay_membership(
         state: &AppState,
-        community: CommunityId,
+        tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::for_tenant(state, tenant).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
-            community,
+            tenant.community(),
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -219,6 +258,9 @@ pub mod relay_members {
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::authoritative(state, community).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
             community,
@@ -238,9 +280,15 @@ pub mod relay_members {
         writer: bool,
     ) -> buzz_db::Result<bool> {
         if writer {
-            state.db.is_relay_member_writer(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member_writer(Scope::Home(community), pubkey_hex)
+                .await
         } else {
-            state.db.is_relay_member(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member(Scope::Home(community), pubkey_hex)
+                .await
         }
     }
 
@@ -253,10 +301,6 @@ pub mod relay_members {
         token_owner: Option<nostr::PublicKey>,
         writer: bool,
     ) -> Result<MembershipDecision, String> {
-        if !state.config.require_relay_membership {
-            return Ok(MembershipDecision::OpenRelay);
-        }
-
         let pubkey_hex = hex::encode(pubkey_bytes);
         let is_member = read_membership(state, community, &pubkey_hex, writer)
             .await
@@ -320,40 +364,14 @@ pub mod relay_members {
     /// Enforce relay membership for a pubkey, with NIP-OA agent delegation
     /// fallback, recording any proven NIP-OA owner.
     ///
-    /// Returns `Ok(Some(owner))` when the agent is admitted through its owner, or
-    /// when it is admitted on its own and presented a valid attestation whose
-    /// agent→owner mapping is now recorded; `Ok(None)` otherwise.
+    /// On open relays (`require_relay_membership = false`) no membership check
+    /// is performed; the ban check and owner recording still run.
     ///
-    /// ## Why the recording happens here rather than at the call sites
-    /// (Estiva fork, buzz#8 and buzz#10)
-    ///
-    /// It used to happen only on `POST /events`, which quietly excluded every
-    /// agent that cannot publish. A self-service bot is minted with
-    /// `allowed_kinds = [27235]` — NIP-98 and nothing else — so it authenticates
-    /// and reads and **never** publishes, and therefore could never establish an
-    /// owner however many times it connected. On a closed relay that is not a
-    /// missing optimisation, it is the bot going dark permanently with no path
-    /// back through ordinary use: owner inheritance is keyed on the very mapping
-    /// it cannot create.
-    ///
-    /// Found on production before it bit anybody: `PC (steered by Katerina
-    /// Kelepouri)` had no `users` row at all and 0 events, so closing the
-    /// channels would have taken it offline for good.
-    ///
-    /// This function is the one thing every membership-gated path already calls —
-    /// publish, query, count, media, git and the WebSocket door — so putting it
-    /// here is what stops the next path from forgetting. That is the lesson from
-    /// the previous fix, where two call sites needed the same guard and one of
-    /// them had it.
-    ///
-    /// ## Cost
-    ///
-    /// Nothing for a caller that sends no `auth` tag, which is every human: the
-    /// first check is the absence of a header. For an agent it is one cache
-    /// lookup, and the DB write only on a miss — `observer_owner_cache` holds
-    /// the established mapping for five minutes, and the mapping is immutable
-    /// once set, so a stale hit cannot be wrong.
-    pub async fn enforce_relay_membership(
+    /// Returns `Ok(Some(owner))` when the request proved an agent owner: a
+    /// verified NIP-FI agent token, membership through the owner, or a valid
+    /// NIP-OA tag on a direct member. That owner is recorded before return.
+    /// Returns `Ok(None)` when the request proved no owner.
+    pub(crate) async fn enforce_relay_membership(
         state: &AppState,
         tenant: &TenantContext,
         pubkey_bytes: &[u8],
@@ -368,31 +386,6 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
-            false,
-        )
-        .await
-    }
-
-    /// [`enforce_relay_membership`] for HTTP typing pulses: the ban check
-    /// reads through the 30-second ephemeral-path restriction cache, the same
-    /// staleness bound the pulse's own write-restriction check already has.
-    /// Every other HTTP request reads ban state fresh.
-    pub async fn enforce_relay_membership_ephemeral(
-        state: &AppState,
-        tenant: &TenantContext,
-        pubkey_bytes: &[u8],
-        auth_tag_header: Option<&str>,
-        signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
-    ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
-        enforce_membership(
-            state,
-            tenant,
-            pubkey_bytes,
-            auth_tag_header,
-            signed_auth_created_at,
-            token_owner,
-            true,
         )
         .await
     }
@@ -405,25 +398,33 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-        cached_ban: bool,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
-        admit_member(
+        let result = admit_member(
             state,
             tenant,
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
-            cached_ban,
         )
-        .await
-        .map_err(|refusal| match token_owner {
-            None => MembershipRefusal::Api(refusal),
-            Some(_) if refusal.0.is_server_error() => {
-                MembershipRefusal::NipFi(DenialClass::AuthorizationUnavailable)
-            }
-            Some(_) => MembershipRefusal::NipFi(DenialClass::AuthorizationDenied),
+        .await;
+        // An agent token's owner-decided refusal is its request's NIP-FI
+        // verdict, as shadow's verdict includes it.
+        if let (Some(_), Err((_, refusal, Some(owner_reason)))) = (token_owner, &result) {
+            crate::nip_fi_http::owner_refused(refusal_class(refusal.0), owner_reason);
+        }
+        result.map_err(|(reason, refusal, _)| match token_owner {
+            None => MembershipRefusal::Api(reason, refusal),
+            Some(_) => MembershipRefusal::NipFi(reason, refusal_class(refusal.0)),
         })
+    }
+
+    fn refusal_class(status: StatusCode) -> DenialClass {
+        if status.is_server_error() {
+            DenialClass::AuthorizationUnavailable
+        } else {
+            DenialClass::AuthorizationDenied
+        }
     }
 
     async fn admit_member(
@@ -433,12 +434,11 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-        cached_ban: bool,
-    ) -> Result<Option<nostr::PublicKey>, (StatusCode, Json<serde_json::Value>)> {
+    ) -> Result<Option<nostr::PublicKey>, Refused> {
         let community = tenant.community();
         let owner = match check_relay_membership(
             state,
-            community,
+            tenant,
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -450,16 +450,24 @@ pub mod relay_members {
             Ok(MembershipDecision::ViaOwner(owner)) => Some(owner),
             Ok(MembershipDecision::Denied) => {
                 return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "error": "relay_membership_required",
-                        "message": "You must be a relay member to access this relay"
-                    })),
+                    AuthReason::NotRelayMember,
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "relay_membership_required",
+                            "message": "You must be a relay member to access this relay"
+                        })),
+                    ),
+                    None,
                 ))
             }
             Err(e) => {
                 tracing::error!("relay membership check errored: {e}");
-                return Err(super::internal_error(&e));
+                return Err((
+                    AuthReason::MembershipUnavailable,
+                    super::internal_error(&e),
+                    None,
+                ));
             }
         };
         deny_banned(
@@ -469,44 +477,53 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
-            cached_ban,
         )
         .await?;
-        if let Some(token_owner) = token_owner {
+        // Every admitted request records its verified owner here, whatever
+        // the relay mode or how it was admitted: removing or banning the owner
+        // reaches the agent only through that record.
+        let recorded = token_owner.or(owner).or_else(|| {
+            extract_nip_oa_owner(pubkey_bytes, auth_tag_header, signed_auth_created_at)
+        });
+        if let Some(recorded) = recorded {
             let Ok(agent) = nostr::PublicKey::from_slice(pubkey_bytes) else {
-                return Err(super::internal_error("invalid pubkey for owner link"));
+                return Err((
+                    AuthReason::MembershipUnavailable,
+                    super::internal_error("invalid pubkey for owner link"),
+                    None,
+                ));
             };
-            match link_agent_owner(state, tenant, &agent, &token_owner).await {
+            match link_agent_owner(state, tenant, &agent, &recorded).await {
                 OwnerLink::Linked => {}
+                // A different stored owner is a permanent mismatch, not
+                // storage trouble; routes map it by its reason.
                 OwnerLink::Conflict => {
-                    return Err(super::api_error(StatusCode::FORBIDDEN, OWNER_MISMATCH))
+                    return Err((
+                        AuthReason::OwnerMismatch,
+                        super::api_error(StatusCode::FORBIDDEN, OWNER_MISMATCH),
+                        token_owner.map(|_| "not_stored_owner"),
+                    ))
                 }
                 OwnerLink::Unavailable => {
-                    return Err(super::api_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        crate::handlers::auth::OWNER_LINK_ERROR,
+                    return Err((
+                        AuthReason::NipOaOwnerUnlinked,
+                        super::api_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            crate::handlers::auth::OWNER_LINK_ERROR,
+                        ),
+                        token_owner.map(|_| "owner_link_unavailable"),
                     ))
                 }
             }
-            return Ok(owner);
         }
-        // Admitted. Record the NIP-OA owner the caller proved, whichever branch
-        // let it in: a direct member with an attestation reaches here as
-        // `Member`, and a bot that only reads would otherwise never record one.
-        let proven = owner.or_else(|| {
-            extract_nip_oa_owner(pubkey_bytes, auth_tag_header, signed_auth_created_at)
-        });
-        if let (Some(proven), Ok(agent)) = (proven, nostr::PublicKey::from_slice(pubkey_bytes)) {
-            if link_agent_owner(state, tenant, &agent, &proven).await == OwnerLink::Linked {
-                return Ok(Some(proven));
-            }
-        }
-        Ok(owner)
+        Ok(recorded)
     }
 
     /// Refuse a community-banned principal (own ban or its agent owner's) on
     /// HTTP. Bans only: a timeout blocks writes, and HTTP writes reach the
-    /// ingest gate, while reads stay allowed. Fails closed with 503.
+    /// ingest gate, while reads stay allowed. Each request's grant ends with
+    /// the request, so this reads through the restriction cache (see
+    /// [`AppState::restriction_state_cached`]). Fails closed with 503.
     async fn deny_banned(
         state: &AppState,
         community: CommunityId,
@@ -514,38 +531,48 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-        cached: bool,
-    ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    ) -> Result<(), Refused> {
         let Ok(pubkey) = nostr::PublicKey::from_slice(pubkey_bytes) else {
-            return Err(super::internal_error("invalid pubkey for ban check"));
+            return Err((
+                AuthReason::MembershipUnavailable,
+                super::internal_error("invalid pubkey for ban check"),
+                None,
+            ));
         };
-        match crate::handlers::auth::community_ban_outcome(
+        let verdict = crate::handlers::auth::community_ban_verdict(
             state,
             community,
             pubkey,
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
-            cached,
+            true,
         )
-        .await
-        {
-            crate::handlers::auth::BanOutcome::Clear => Ok(()),
-            crate::handlers::auth::BanOutcome::Banned => Err(super::api_error(
-                StatusCode::FORBIDDEN,
-                "blocked: you are banned from this community",
-            )),
-            crate::handlers::auth::BanOutcome::DbError => Err(super::api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "error: internal error checking restriction state",
-            )),
-        }
+        .await;
+        let (reason, refusal) = match verdict.outcome {
+            crate::handlers::auth::BanOutcome::Clear => return Ok(()),
+            crate::handlers::auth::BanOutcome::Banned => (
+                AuthReason::Banned,
+                super::api_error(
+                    StatusCode::FORBIDDEN,
+                    "blocked: you are banned from this community",
+                ),
+            ),
+            crate::handlers::auth::BanOutcome::DbError => (
+                AuthReason::BanCheckUnavailable,
+                super::api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "error: internal error checking restriction state",
+                ),
+            ),
+        };
+        Err((reason, refusal, verdict.owner_reason()))
     }
 
     /// Extract NIP-OA owner from an auth tag without membership enforcement.
     ///
-    /// Used on open relays (`require_relay_membership = false`) to opportunistically
-    /// extract the owner pubkey for agent→owner backfill. The NIP-OA signature is
+    /// Extracts the owner pubkey for agent→owner recording on any admitted
+    /// request, whatever the relay mode. The NIP-OA signature is
     /// cryptographically self-proving, so no feature flag is needed. Temporal
     /// conditions are evaluated against `signed_auth_created_at`. Returns
     /// `None` if the tag, timestamp, or conditions are absent or invalid.
@@ -575,6 +602,9 @@ pub mod relay_members {
     /// Both principals are ensured first because `agent_owner_pubkey` has a
     /// community-scoped foreign key. The mapping is first-write-wins; an
     /// existing mapping is accepted only when it names the same owner.
+    /// Returns `true` only when the link is recorded; an owner conflict and a
+    /// storage failure both return `false`. Callers that must tell denial
+    /// from unavailability use `link_agent_owner` directly.
     ///
     /// A mapping already confirmed in `observer_owner_cache` returns early:
     /// `agent_owner_pubkey` is set once and never cleared, so the writes
@@ -615,7 +645,7 @@ pub mod relay_members {
     ) -> Option<OwnerLink> {
         match state
             .db
-            .get_agent_channel_policy(community, agent.as_bytes())
+            .get_agent_channel_policy(Scope::Home(community), agent.as_bytes())
             .await
         {
             Ok(Some((_, Some(stored)))) if stored.as_slice() == owner.as_bytes() => {
@@ -671,7 +701,7 @@ pub mod relay_members {
         for (role, pubkey) in [("agent", agent), ("owner", owner)] {
             match state
                 .db
-                .ensure_user_for_authorization(tenant.community(), pubkey.as_bytes())
+                .ensure_user_for_authorization(Scope::Home(tenant.community()), pubkey.as_bytes())
                 .await
             {
                 Ok(true) => {
@@ -691,7 +721,7 @@ pub mod relay_members {
         match state
             .db
             .set_agent_owner_for_authorization(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.as_bytes(),
                 owner.as_bytes(),
             )
@@ -831,6 +861,29 @@ mod db_read_error_tests {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.0["error"], "internal server error");
     }
+
+    #[test]
+    fn unavailable_database_maps_to_retryable_503() {
+        for error in [
+            sqlx::Error::PoolTimedOut,
+            sqlx::Error::PoolClosed,
+            sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ] {
+            let (status, body) = db_read_error("ctx", &buzz_db::DbError::from(error));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body.0["error"], DATABASE_UNAVAILABLE);
+        }
+    }
+
+    #[test]
+    fn non_cancel_search_error_stays_generic_500() {
+        let (status, body) = search_read_error(
+            "ctx",
+            &buzz_search::SearchError::Db(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)),
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.0["error"], "internal server error");
+    }
 }
 
 #[cfg(test)]
@@ -931,3 +984,7 @@ mod parse_query_tests {
 }
 
 mod artifact;
+pub(crate) mod artifact_sync;
+
+#[cfg(test)]
+mod media_access_postgres_tests;

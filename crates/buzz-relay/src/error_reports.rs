@@ -518,7 +518,7 @@ impl Sender {
             .ok()?;
         let client = {
             let _inside = runtime.enter();
-            reqwest::Client::builder()
+            buzz_core::http::client_builder()
                 .timeout(SEND_TIMEOUT)
                 .build()
                 .ok()?

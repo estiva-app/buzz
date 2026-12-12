@@ -36,6 +36,7 @@ const FLOOD: usize = 1000;
 /// Handles `POST /_estiva/error-on-purpose/{what}`.
 pub async fn error_on_purpose(
     State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
     Path(what): Path<String>,
     headers: HeaderMap,
 ) -> Response {
@@ -52,7 +53,9 @@ pub async fn error_on_purpose(
     let admission = match admit_nip_fi_http_on_state(
         &state,
         &headers,
+        &slot,
         bridge::make_nip98_closure_for_admission(
+            slot.clone(),
             headers.clone(),
             "POST",
             url,

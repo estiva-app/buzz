@@ -48,7 +48,7 @@ fn space(value: &str) -> Vec<String> {
 async fn stored(state: &AppState, tenant: &TenantContext, event: &nostr::Event) -> bool {
     state
         .db
-        .get_event_by_id(tenant.community(), event.id.as_bytes())
+        .get_event_by_id(buzz_db::Scope::Community(tenant.community()), event.id.as_bytes())
         .await
         .expect("read event")
         .is_some()

@@ -217,7 +217,7 @@ async fn a_highlight_is_read_by_no_one_who_cannot_open_its_source() {
     let gone = page(&state, &tenant, &owner, gone_team).await;
     assert!(state
         .db
-        .soft_delete_channel(tenant.community(), gone_team)
+        .soft_delete_channel(buzz_db::Scope::Channel(tenant.community(), gone_team))
         .await
         .expect("delete team"));
     let (deleted, _) = mark(&state, &tenant, &owner, open, &gone.d, &from(&gone)).await;

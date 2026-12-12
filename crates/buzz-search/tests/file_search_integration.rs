@@ -86,7 +86,7 @@ impl Fixture {
     /// field's first change follows.
     async fn store_root(&self, root: &Event, d: &str) {
         self.db
-            .replace_parameterized_event_with_status(self.community, root, d, None)
+            .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(self.community, None), root, d)
             .await
             .expect("store first record");
         let key = (d.to_owned(), String::new());
@@ -279,8 +279,7 @@ impl Fixture {
     async fn remove(&self, event: &Event) {
         assert!(self
             .db
-            .soft_delete_event_and_update_thread(
-                self.community,
+            .soft_delete_event_and_update_thread(buzz_db::Scope::Community(self.community),
                 event.id.as_bytes().as_slice(),
                 None,
                 None
@@ -371,7 +370,7 @@ async fn a_deleted_project_is_not_found_and_a_restored_one_is() {
     let pubkey = f.qa1.public_key().to_bytes();
     assert!(f
         .db
-        .soft_delete_by_coordinate(f.community, 30850, &pubkey, "p1", (T0 + 10) as i64)
+        .soft_delete_by_coordinate(buzz_db::Scope::Home(f.community), 30850, &pubkey, "p1", (T0 + 10) as i64)
         .await
         .unwrap());
     assert!(f.found("delta").await.is_empty());

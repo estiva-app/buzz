@@ -55,6 +55,7 @@ use super::{api_error, bridge, internal_error};
 /// matters.
 async fn authorize_member_read(
     state: &Arc<AppState>,
+    slot: &crate::access::AccessSlot,
     headers: &HeaderMap,
     path: &str,
 ) -> Result<TenantContext, Response> {
@@ -68,7 +69,9 @@ async fn authorize_member_read(
     let admission = admit_nip_fi_http_on_state(
         state,
         headers,
+        slot,
         bridge::make_nip98_closure_for_admission(
+            slot.clone(),
             headers.clone(),
             "GET",
             url,
@@ -84,12 +87,12 @@ async fn authorize_member_read(
     // once could be replayed indefinitely by anyone who saw the header.
     bridge::check_nip98_replay(state, &tenant, event_id_bytes)
         .await
-        .map_err(refuse)?;
+        .map_err(|rejection| rejection.into_response())?;
 
     let sender_hex = pubkey.to_hex();
     let member = state
         .db
-        .get_relay_member(tenant.community(), &sender_hex)
+        .get_relay_member(buzz_db::Scope::Home(tenant.community()), &sender_hex)
         .await
         .map_err(|e| refuse(internal_error(&format!("member read role lookup: {e}"))))?;
     let role = member.map(|m| m.role).unwrap_or_default();
@@ -115,6 +118,7 @@ fn refuse(error: (StatusCode, Json<Value>)) -> Response {
 /// ambiguity that left the admission column reading "Not known".
 pub async fn get_member(
     State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
     Path(pubkey): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
@@ -127,11 +131,11 @@ pub async fn get_member(
     }
 
     let tenant =
-        authorize_member_read(&state, &headers, &format!("/api/members/{normalised}")).await?;
+        authorize_member_read(&state, &slot, &headers, &format!("/api/members/{normalised}")).await?;
 
     let member = state
         .db
-        .get_relay_member(tenant.community(), &normalised)
+        .get_relay_member(buzz_db::Scope::Home(tenant.community()), &normalised)
         .await
         .map_err(|e| refuse(internal_error(&format!("member lookup: {e}"))))?;
 
@@ -154,13 +158,14 @@ pub async fn get_member(
 /// has tested. It gains one when a roster is big enough to need it.
 pub async fn list_members(
     State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
     headers: HeaderMap,
 ) -> Result<Json<Value>, Response> {
-    let tenant = authorize_member_read(&state, &headers, "/api/members").await?;
+    let tenant = authorize_member_read(&state, &slot, &headers, "/api/members").await?;
 
     let members = state
         .db
-        .list_relay_members(tenant.community())
+        .list_relay_members(buzz_db::Scope::Home(tenant.community()))
         .await
         .map_err(|e| refuse(internal_error(&format!("member list: {e}"))))?;
 
@@ -242,36 +247,9 @@ mod tests {
 
         let pool = sqlx::PgPool::connect(&database_url).await.ok()?;
         let db = buzz_db::Db::from_pool(pool.clone());
-        db.ensure_configured_community(host).await.ok()?;
+        db.ensure_configured_community(buzz_db::Scope::Fleet, host).await.ok()?;
 
-        let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
-            .create_pool(Some(deadpool_redis::Runtime::Tokio1))
-            .ok()?;
-        let pubsub = Arc::new(
-            buzz_pubsub::PubSubManager::new(&config.redis_url, redis_pool.clone())
-                .await
-                .ok()?,
-        );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
-        let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
-            db.clone(),
-            buzz_workflow::WorkflowConfig::default(),
-        ));
-        let media_storage = buzz_media::MediaStorage::new(&config.media).ok()?;
-        let (mut state, _audit_shutdown) = AppState::new(
-            config,
-            db,
-            redis_pool,
-            audit,
-            pubsub,
-            auth,
-            search,
-            workflow_engine,
-            Keys::generate(),
-            media_storage,
-        );
+        let mut state = (*crate::state::tests::build_test_state(config, pool).await).clone();
         state.nip98_replay = Arc::new(AlwaysFreshReplayGuard);
         Some(Arc::new(state))
     }
@@ -323,8 +301,7 @@ mod tests {
 
         let _ = state
             .db
-            .add_relay_member(
-                community.community(),
+            .add_relay_member(buzz_db::Scope::Home(community.community()),
                 &admin.public_key().to_hex(),
                 "admin",
                 None,
@@ -334,8 +311,7 @@ mod tests {
             .expect("seed admin");
         let _ = state
             .db
-            .add_relay_member(
-                community.community(),
+            .add_relay_member(buzz_db::Scope::Home(community.community()),
                 &member.public_key().to_hex(),
                 "member",
                 None,
@@ -389,8 +365,7 @@ mod tests {
         for (keys, role) in [(&admin, "admin"), (&member, "member")] {
             let _ = state
                 .db
-                .add_relay_member(
-                    community.community(),
+                .add_relay_member(buzz_db::Scope::Home(community.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -423,8 +398,7 @@ mod tests {
             .expect("bind community");
         let _ = state
             .db
-            .add_relay_member(
-                community.community(),
+            .add_relay_member(buzz_db::Scope::Home(community.community()),
                 &member.public_key().to_hex(),
                 "member",
                 None,

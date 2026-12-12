@@ -1,7 +1,7 @@
 //! Event publishing — PUBLISH to Redis via pool connection.
 
+use crate::RedisConnection;
 use buzz_core::TenantContext;
-use deadpool_redis::Pool;
 use nostr::JsonUtil;
 use uuid::Uuid;
 
@@ -18,9 +18,33 @@ pub fn global_key(ctx: &TenantContext) -> String {
     topic::global_key(ctx)
 }
 
+/// Publish `event`, stored under `channel_id`, to the community's addressed
+/// topic.
+/// Returns the number of subscribers that received the message.
+pub async fn publish_addressed_event(
+    pool: &RedisConnection,
+    ctx: &TenantContext,
+    channel_id: Uuid,
+    event: &nostr::Event,
+) -> Result<i64, PubSubError> {
+    let mut conn = pool.clone();
+    let key = topic::addressed_key(ctx);
+    let payload = crate::addressed::AddressedEnvelope {
+        channel_id,
+        event: event.clone(),
+    }
+    .encode()?;
+    let subscriber_count: i64 = redis::cmd("PUBLISH")
+        .arg(&key)
+        .arg(&payload)
+        .query_async(&mut conn)
+        .await?;
+    Ok(subscriber_count)
+}
+
 /// Returns the number of subscribers that received the message.
 pub async fn publish_event(
-    pool: &Pool,
+    pool: &RedisConnection,
     ctx: &TenantContext,
     topic: EventTopic,
     event: &nostr::Event,
@@ -30,7 +54,7 @@ pub async fn publish_event(
         // A pattern is a subscription, not a destination.
         return Err(PubSubError::InvalidChannelKey(key));
     }
-    let mut conn = pool.get().await?;
+    let mut conn = pool.clone();
     let payload = event.as_json();
     let subscriber_count: i64 = redis::cmd("PUBLISH")
         .arg(&key)

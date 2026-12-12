@@ -9,6 +9,7 @@
 //!   REPRO_RELAY_HTTP=http://localhost:3999 REPRO_HOST=localhost:3999 \
 //!   DATABASE_URL=postgres://buzz:buzz_dev@localhost:5432/buzz \
 //!   cargo test -p buzz-test-client --test e2e_private_team -- --ignored --nocapture
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;

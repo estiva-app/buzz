@@ -23,6 +23,11 @@ pub enum EventTopic {
     /// pattern for channel-less requests, which hear every channel their
     /// reader may read. Receive-only: nothing is published to it.
     AnyChannel,
+    /// Channel events that carry a `p` tag, for readers that subscribed to
+    /// mentions without naming channels. One topic per community; the payload
+    /// is an [`AddressedEnvelope`](crate::addressed::AddressedEnvelope), which
+    /// names the channel the relay resolved for the event.
+    Addressed,
 }
 
 impl EventTopic {
@@ -60,6 +65,7 @@ impl EventTopicKey {
             EventTopic::AnyChannel => {
                 format!("{BUZZ_PREFIX}:{}:channel:*", self.community_id)
             }
+            EventTopic::Addressed => format!("{BUZZ_PREFIX}:{}:addressed", self.community_id),
         }
     }
 
@@ -103,6 +109,12 @@ impl EventTopicKey {
                         .map_err(|_| PubSubError::InvalidChannelKey(channel.to_string()))?,
                 )
             }
+            "addressed" => {
+                if parts.next().is_some() {
+                    return Err(PubSubError::InvalidChannelKey(channel.to_string()));
+                }
+                EventTopic::Addressed
+            }
             _ => return Err(PubSubError::InvalidChannelKey(channel.to_string())),
         };
 
@@ -121,6 +133,11 @@ pub fn channel_key(ctx: &TenantContext, channel_id: Uuid) -> String {
 /// Redis channel for community-global events under `ctx`.
 pub fn global_key(ctx: &TenantContext) -> String {
     EventTopicKey::from_context(ctx, EventTopic::Global).redis_channel()
+}
+
+/// Redis channel for addressed (mention) events under `ctx`.
+pub fn addressed_key(ctx: &TenantContext) -> String {
+    EventTopicKey::from_context(ctx, EventTopic::Addressed).redis_channel()
 }
 
 #[cfg(test)]
@@ -188,6 +205,37 @@ mod tests {
                 topic: EventTopic::Global,
             }
         );
+    }
+
+    #[test]
+    fn addressed_topic_round_trips() {
+        let community_id = CommunityId::from_uuid(Uuid::from_u128(0xaaaa));
+        let key = EventTopicKey {
+            community_id,
+            topic: EventTopic::Addressed,
+        };
+        assert_eq!(
+            key.redis_channel(),
+            format!("buzz:{community_id}:addressed")
+        );
+        assert_eq!(
+            EventTopicKey::parse_redis_channel(&key.redis_channel()).unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_addressed_topics() {
+        let community = "00000000-0000-0000-0000-00000000aaaa";
+        for raw in [
+            format!("buzz:{community}:addressed:0"),
+            format!("buzz:{community}:addressed:1:extra"),
+        ] {
+            assert!(
+                EventTopicKey::parse_redis_channel(&raw).is_err(),
+                "expected {raw:?} to be rejected"
+            );
+        }
     }
 
     #[test]

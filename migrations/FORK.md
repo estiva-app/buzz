@@ -103,6 +103,9 @@ Read the one named before touching its behaviour.
 | Webhook gateway (#10295, #10366) | New | **Move** | We do not deploy it |
 | Pins, send later, custom emoji, git governance | New, on | **Move**: they stay on, and our apps do not draw them | Using one in an app is its own project |
 | Membership snapshot and public memberships | New, off unless `BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED` / `BUZZ_MEMBERSHIP_PUBLIC_ENABLED` | **Move**: off, as upstream ships it | |
+| A named-only channel (a group, a system channel) heard live without naming it in the request | Hears it only when named | **Not carried** (BUZ-3): groups are off and no app reads system channels live | Bring it back with the first app that does |
+| Our tests of the reaction commands in `buzz-cli` | Rewrote the commands | **Not carried** (BUZ-3) | Upstream's tests cover them |
+| The `/query` search-mode switch (`search_mode: prefix`) | Full text unless the filter asks for prefix | **Keep ours**: every `search` matches words by their start, on a REQ and on `/query` | Upstream's switch and its two tests are removed; a filter's `search_mode` is accepted and ignored |
 
 ## Our writes
 

@@ -83,7 +83,7 @@ impl Fixture {
         );
         let result = self
             .db
-            .replace_parameterized_event_with_status(self.community, &root, d, None)
+            .replace_parameterized_event_with_status(crate::Scope::channel_or_home(self.community, None), &root, d)
             .await
             .unwrap();
         assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
@@ -126,7 +126,7 @@ impl Fixture {
     async fn written_before_the_close(&self, event: &Event) {
         let mut tx = crate::begin_community_event_write_transaction(
             &self.db.pool,
-            self.community,
+            crate::WriteScope::Home(self.community),
             crate::observability::WriterOperation::EventWrite,
         )
         .await
@@ -243,7 +243,7 @@ async fn a_file_with_no_home_names_no_current_change() {
         ],
     );
     let result =
-        f.db.replace_parameterized_event_with_status(f.community, &root, &d, None)
+        f.db.replace_parameterized_event_with_status(crate::Scope::channel_or_home(f.community, None), &root, &d)
             .await
             .unwrap();
     assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
@@ -578,8 +578,7 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
     let newest_title = titles.pop().unwrap();
     assert!(f
         .db
-        .soft_delete_event_and_update_thread(
-            f.community,
+        .soft_delete_event_and_update_thread(crate::Scope::Community(f.community),
             newest_title.id.as_bytes().as_slice(),
             None,
             None,
@@ -713,7 +712,7 @@ async fn a_second_first_record_on_a_held_id_is_refused() {
     for (key, kind) in [(&f.qa2, 30851), (&f.qa1, 30842), (&f.qa2, 30850)] {
         let second = Fixture::sign(key, kind, T0 + 1, vec![vec!["d".into(), d.clone()]]);
         let result =
-            f.db.replace_parameterized_event_with_status(f.community, &second, &d, None)
+            f.db.replace_parameterized_event_with_status(crate::Scope::channel_or_home(f.community, None), &second, &d)
                 .await
                 .unwrap();
         assert_eq!(
@@ -733,7 +732,7 @@ async fn a_second_first_record_on_a_held_id_is_refused() {
         ],
     );
     let result =
-        f.db.replace_parameterized_event_with_status(f.community, &newer, &d, None)
+        f.db.replace_parameterized_event_with_status(crate::Scope::channel_or_home(f.community, None), &newer, &d)
             .await
             .unwrap();
     assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
@@ -763,7 +762,7 @@ async fn a_second_first_record_on_a_held_id_is_refused() {
     let on_channel = Fixture::sign(&f.qa1, 30851, T0, vec![vec!["d".into(), fresh.to_string()]]);
     let result = f
         .db
-        .replace_parameterized_event_with_status(f.community, &on_channel, &fresh.to_string(), None)
+        .replace_parameterized_event_with_status(crate::Scope::channel_or_home(f.community, None), &on_channel, &fresh.to_string())
         .await
         .unwrap();
     assert_eq!(result.status, ParameterizedReplaceStatus::IdHeld);

@@ -24,7 +24,7 @@ use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
 use crate::store::fields::{changes_cte, lock_file, CANDIDATES_CTE, HEAD_ORDER};
-use crate::{AdmittedTx, Db, Result};
+use crate::{CommunityTx, Db, Result};
 
 /// What [`Db::backfill_field_heads`] did in one community.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -64,9 +64,11 @@ fn ranked_cte(filter: &str) -> String {
 /// Keep the change `event_id`, just stored in `tx`, as its fields' current
 /// change wherever it is newer than the one kept. Its file is locked by the
 /// caller ([`fields::insert_change_checked`](crate::fields)).
-pub(crate) async fn add_change(tx: &mut AdmittedTx, event_id: &[u8]) -> Result<()> {
+pub(crate) async fn add_change(tx: &mut CommunityTx, event_id: &[u8]) -> Result<()> {
     let community = tx.community();
+    // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
     sqlx::query(sqlx::AssertSqlSafe(format!(
+        // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
         "WITH {ranked} \
          INSERT INTO file_field_heads \
            (community_id, file, folder, field, change_id, change_created_at, order_ms) \
@@ -92,7 +94,7 @@ pub(crate) async fn add_change(tx: &mut AdmittedTx, event_id: &[u8]) -> Result<(
 
 /// Fold `files` again from their stored changes and keep the result, under
 /// each file's lock.
-async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
+async fn refresh_files(tx: &mut CommunityTx, files: &[String]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
@@ -109,7 +111,9 @@ async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
         .bind(files)
         .execute(tx.conn())
         .await?;
+    // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
     sqlx::query(sqlx::AssertSqlSafe(format!(
+        // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
         "WITH {ranked} \
          INSERT INTO file_field_heads \
            (community_id, file, folder, field, change_id, change_created_at, order_ms) \
@@ -129,15 +133,25 @@ async fn refresh_files(tx: &mut AdmittedTx, files: &[String]) -> Result<()> {
 
 /// Fold the file of the change `event_id` again, after a deletion removed the
 /// change (`kind:5` by id, `9005`): its field's previous change counts again.
-pub(crate) async fn refresh_after_deletion(tx: &mut AdmittedTx, event_id: &[u8]) -> Result<()> {
+pub(crate) async fn refresh_after_deletion(
+    tx: &mut CommunityTx,
+    event_id: &[u8],
+    kind: i32,
+    created_at: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    if kind != KIND_LL_CHANGE as i32 {
+        return Ok(());
+    }
+    // `created_at` is the partition key: the read stays in the event's month.
     let file: Option<Option<String>> = sqlx::query_scalar(
         "SELECT (SELECT t->>1 FROM jsonb_array_elements(tags) WITH ORDINALITY x(t, n) \
                  WHERE t->>0 = 'a' AND COALESCE(t->>1, '') <> '' ORDER BY n LIMIT 1) \
-         FROM events WHERE community_id = $1 AND id = $2 AND kind = $3",
+         FROM events WHERE community_id = $1 AND id = $2 AND kind = $3 AND created_at = $4",
     )
     .bind(tx.community().as_uuid())
     .bind(event_id)
     .bind(KIND_LL_CHANGE as i32)
+    .bind(created_at)
     .fetch_optional(tx.conn())
     .await?;
     // A change to anything but a file (a Folder's `archived`) is never a row.
@@ -200,7 +214,9 @@ impl Db {
             refresh_files(&mut tx, std::slice::from_ref(file)).await?;
             tx.commit().await?;
         }
+        // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
         let (rows, differences): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
             "WITH {ranked}, kept AS ( \
                SELECT file, folder, field, change_id FROM file_field_heads \
                WHERE community_id = $1 \

@@ -53,6 +53,7 @@ async fn listen(
         session_deadline: None,
         nip_fi_gate: crate::nip_fi_gate::SessionAdmissionGate::off_mode(cancel.clone()),
         community_control: crate::state::CommunityConnectionControl::new(cancel.clone()),
+        refusal_budget: Default::default(),
     });
     state.conn_manager.register(
         conn.conn_id,
@@ -161,8 +162,7 @@ async fn a_channel_less_request_hears_what_asking_again_would_return() {
     // owner arm), which needs the owner to be a relay member.
     let _ = state
         .db
-        .add_relay_member(
-            tenant.community(),
+        .add_relay_member(buzz_db::Scope::Home(tenant.community()),
             &member.public_key().to_hex(),
             "member",
             None,
@@ -174,14 +174,13 @@ async fn a_channel_less_request_hears_what_asking_again_would_return() {
     for user in [agent_bytes, member.public_key().to_bytes()] {
         state
             .db
-            .ensure_user(tenant.community(), &user)
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), &user)
             .await
             .expect("user row");
     }
     assert!(state
         .db
-        .set_agent_owner(
-            tenant.community(),
+        .set_agent_owner(buzz_db::Scope::Home(tenant.community()),
             &agent_bytes,
             &member.public_key().to_bytes()
         )

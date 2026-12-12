@@ -6,7 +6,7 @@
 -- (community_id, created_at, id) dedupes within one, allows across.
 
 CREATE TABLE events (
-    community_id UUID NOT NULL REFERENCES communities(id),
+    community_id UUID NOT NULL,
     id          BYTEA NOT NULL,
     pubkey      BYTEA NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL,
@@ -101,3 +101,8 @@ CREATE INDEX idx_events_tags_gin ON events USING GIN (tags jsonb_path_ops);
 CREATE INDEX idx_events_change_file ON events (community_id,
     left(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "a" && @.size() >= 2 && @[1] != "")[1]', '{}', true) #>> '{}', 256))
     WHERE kind = 1851 AND deleted_at IS NULL;
+
+-- First valid edit target, matching the relay Rust rule and indexed probes.
+CREATE INDEX idx_events_media_edit_target ON events
+    (community_id, channel_id, (decode(lower(jsonb_path_query_first(tags, 'strict $[*] ? (@[0] == "e" && @[1] like_regex "^[0-9A-Fa-f]{64}$")[1]', '{}'::jsonb, true) #>> '{}'), 'hex')), created_at DESC, id DESC)
+    WHERE kind = 40003 AND deleted_at IS NULL;

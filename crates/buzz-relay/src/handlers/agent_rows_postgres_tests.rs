@@ -24,7 +24,7 @@ async fn person_and_agent(label: &str) -> (Arc<AppState>, TenantContext, Keys, K
     for keys in [&person, &agent] {
         state
             .db
-            .ensure_user(tenant.community(), keys.public_key().as_bytes())
+            .ensure_user(buzz_db::Scope::Home(tenant.community()), keys.public_key().as_bytes())
             .await
             .expect("ensure user");
     }
@@ -82,8 +82,7 @@ async fn an_agent_comes_off_every_teams_list_and_keeps_its_dms() {
     let (state, tenant, person, agent, team) = person_and_agent("noa3-drop").await;
     state
         .db
-        .set_agent_owner(
-            tenant.community(),
+        .set_agent_owner(buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             person.public_key().as_bytes(),
         )
@@ -101,7 +100,7 @@ async fn an_agent_comes_off_every_teams_list_and_keeps_its_dms() {
     old_row(&state, &tenant, deleted, &agent, "member").await;
     assert!(state
         .db
-        .soft_delete_channel(tenant.community(), deleted)
+        .soft_delete_channel(buzz_db::Scope::Channel(tenant.community(), deleted))
         .await
         .expect("delete the team"));
     assert!(names(
@@ -124,7 +123,7 @@ async fn an_agent_comes_off_every_teams_list_and_keeps_its_dms() {
     assert!(
         state
             .db
-            .is_member(tenant.community(), dm, agent.public_key().as_bytes())
+            .is_member(buzz_db::Scope::Channel(tenant.community(), dm), agent.public_key().as_bytes())
             .await
             .expect("dm row"),
         "a DM keeps its parties"
@@ -220,6 +219,7 @@ async fn a_key_learnt_to_be_an_agent_comes_off_the_list() {
             pubkey: agent.public_key(),
             scopes: vec![buzz_auth::scope::Scope::UsersWrite],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
         },
     )
     .await;
@@ -243,8 +243,7 @@ async fn a_list_left_naming_a_dropped_agent_is_republished_by_the_next_pass() {
     let (state, tenant, person, agent, team) = person_and_agent("noa3-retry").await;
     state
         .db
-        .set_agent_owner(
-            tenant.community(),
+        .set_agent_owner(buzz_db::Scope::Home(tenant.community()),
             agent.public_key().as_bytes(),
             person.public_key().as_bytes(),
         )

@@ -8,7 +8,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::error::{DbError, Result};
-use crate::{AdmittedTx, Db};
+use crate::{CommunityTx, Db};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 
@@ -48,7 +48,7 @@ macro_rules! in_company {
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/everyone-in-the-company-is-on-the-company-teams-list-and-the-relay-keeps-it.md
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
 pub(crate) async fn sync_company_roster(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     relay_keypair: &nostr::Keys,
 ) -> Result<Vec<StoredEvent>> {
     let community = tx.community();
@@ -76,6 +76,7 @@ pub(crate) async fn sync_company_roster(
     .bind(channel)
     .fetch_all(tx.conn())
     .await?;
+    // scope-lint: manual: in_company! binds community_id = $1 in both arms
     let leaving: Vec<(Vec<u8>, bool)> = sqlx::query_as(concat!(
         "SELECT cm.pubkey, cm.role = 'owner' FROM channel_members cm \
          WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.removed_at IS NULL AND NOT ",
@@ -118,6 +119,8 @@ pub(crate) async fn sync_company_roster(
              VALUES ($1, $2, $3, 'member', $4) \
              ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET \
                role = 'member', invited_by = EXCLUDED.invited_by, joined_at = NOW(), \
+               sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL \
+                 THEN clock_timestamp() ELSE channel_members.sync_modified_at END, \
                removed_at = NULL, removed_by = NULL",
         )
         .bind(community.as_uuid())
@@ -130,7 +133,8 @@ pub(crate) async fn sync_company_roster(
     }
     for bytes in departed {
         sqlx::query(
-            "UPDATE channel_members SET removed_at = NOW(), removed_by = $4 \
+            "UPDATE channel_members SET removed_at = clock_timestamp(), \
+               sync_modified_at = clock_timestamp(), removed_by = $4 \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
         )
         .bind(community.as_uuid())
@@ -149,7 +153,7 @@ pub(crate) async fn sync_company_roster(
 /// Sign and store the relay's own `kind:9000` / `kind:9001` on the Company
 /// team, so a reader dates a member's start from it (SPEC §11.8).
 async fn store_roster_command(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     relay_keypair: &nostr::Keys,
     kind: u16,
     channel: Uuid,
@@ -200,6 +204,7 @@ pub async fn is_in_company(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    // scope-lint: manual: in_company! binds community_id = $1 in both arms
     Ok(sqlx::query_scalar(concat!("SELECT ", in_company!("$2")))
         .bind(community.as_uuid())
         .bind(bytes)
@@ -378,6 +383,7 @@ mod tests {
         let owner = nostr::Keys::generate();
         let write = db
             .create_community_with_owner(
+                crate::Scope::Fleet,
                 &host,
                 &owner.public_key().to_hex(),
                 &nostr::Keys::generate(),
@@ -394,7 +400,7 @@ mod tests {
             .await
             .unwrap()
             .expect("a Company Folder from the start");
-        let channel = db.get_channel(community, folder).await.unwrap();
+        let channel = db.get_channel(crate::Scope::Channel(community, folder)).await.unwrap();
         assert!(channel.company);
         assert_eq!(
             (
@@ -406,7 +412,7 @@ mod tests {
         );
         assert_eq!(channel.created_by, owner.public_key().to_bytes().to_vec());
         let role = db
-            .get_member_role(community, folder, &owner.public_key().to_bytes())
+            .get_member_role(crate::Scope::Channel(community, folder), &owner.public_key().to_bytes())
             .await
             .unwrap();
         assert_eq!(role.as_deref(), Some("owner"));
@@ -415,8 +421,7 @@ mod tests {
 
         // The mark never moves, and naming it again keeps it.
         let other = db
-            .create_channel(
-                community,
+            .create_channel(crate::Scope::Home(community),
                 "Other",
                 crate::channel::ChannelType::Stream,
                 crate::channel::ChannelVisibility::Open,
@@ -434,13 +439,16 @@ mod tests {
             db.mark_company_folder(community, folder).await.unwrap(),
             CompanyMark::Kept
         );
-        assert!(!db.get_channel(community, other.id).await.unwrap().company);
+        assert!(!db.get_channel(crate::Scope::Channel(community, other.id)).await.unwrap().company);
 
         // The store's backstop: never archived, deleted, private or ephemeral.
-        let update = |updates| db.update_channel(community, folder, updates);
+        let owner_key = owner.public_key().to_bytes();
+        let update = |updates| {
+            db.update_channel(crate::Scope::Channel(community, folder), updates, &owner_key)
+        };
         for result in [
-            db.archive_channel(community, folder).await,
-            db.soft_delete_channel(community, folder).await.map(|_| ()),
+            db.archive_channel(crate::Scope::Channel(community, folder)).await,
+            db.soft_delete_channel(crate::Scope::Channel(community, folder)).await.map(|_| ()),
             update(crate::channel::ChannelUpdate {
                 visibility: Some("private".into()),
                 ..Default::default()
@@ -459,7 +467,7 @@ mod tests {
                 "{result:?}"
             );
         }
-        assert!(db.archive_channel(community, other.id).await.is_ok());
+        assert!(db.archive_channel(crate::Scope::Channel(community, other.id)).await.is_ok());
         let renamed = update(crate::channel::ChannelUpdate {
             name: Some("Estiva HQ".into()),
             ..Default::default()
@@ -479,12 +487,12 @@ mod tests {
             .expect("connect to test DB");
         let db = Db::from_pool(pool.clone());
         let host = format!("company-old-{}.example", Uuid::new_v4().simple());
-        let community = db.ensure_configured_community(&host).await.unwrap().id;
+        let community = db.ensure_configured_community(crate::Scope::Fleet, &host).await.unwrap().id;
         assert_eq!(db.company_folder(community).await.unwrap(), None);
         let owner = nostr::Keys::generate().public_key().to_bytes();
         let open = crate::channel::ChannelVisibility::Open;
         let create = |name: &'static str, channel_type, visibility, ttl| {
-            db.create_channel(community, name, channel_type, visibility, None, &owner, ttl)
+            db.create_channel(crate::Scope::Home(community), name, channel_type, visibility, None, &owner, ttl)
         };
         let stream = crate::channel::ChannelType::Stream;
         let private = create(
@@ -503,9 +511,9 @@ mod tests {
             .unwrap();
         let ephemeral = create("Ephemeral", stream, open, Some(3600)).await.unwrap();
         let archived = create("Archived", stream, open, None).await.unwrap();
-        db.archive_channel(community, archived.id).await.unwrap();
+        db.archive_channel(crate::Scope::Channel(community, archived.id)).await.unwrap();
         let deleted = create("Deleted", stream, open, None).await.unwrap();
-        db.soft_delete_channel(community, deleted.id).await.unwrap();
+        db.soft_delete_channel(crate::Scope::Channel(community, deleted.id)).await.unwrap();
         let hq = create("HQ", stream, open, None).await.unwrap();
         for id in [
             private.id,

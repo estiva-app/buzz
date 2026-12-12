@@ -20,7 +20,7 @@ use nostr::Event;
 use uuid::Uuid;
 
 use crate::event::ThreadMetadataParams;
-use crate::{AdmittedTx, Db, Result};
+use crate::{CommunityTx, Db, Result};
 
 /// Outcome of [`Db::insert_change_checked`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +140,9 @@ async fn load_root(
         return Ok(None);
     };
     let row: Option<(Vec<u8>, DateTime<Utc>, serde_json::Value)> =
+        // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
             "SELECT id, created_at, {ROOT_TAGS} FROM events \
          WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
          AND deleted_at IS NULL ORDER BY created_at DESC, id ASC LIMIT 1"
@@ -190,7 +192,9 @@ pub(crate) async fn load_changes(
     let (kept_under, named) =
         crate::store::forms::every_form(&mut *conn, community, addresses).await?;
     if kept {
+        // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
         let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
             "SELECT DISTINCT ON (e.id) e.id, e.created_at, {LIGHT_TAGS}, h.file \
              FROM file_field_heads h \
              JOIN events e ON e.community_id = h.community_id AND e.id = h.change_id \
@@ -207,6 +211,7 @@ pub(crate) async fn load_changes(
     // changes alone; a jsonpath OR over every address cost changes × files
     // (20.7 s for 2,000 files on production, 8 Dec 2026).
     let sql = format!(
+        // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
         "WITH {changes}, {CANDIDATES_CTE}, ranked AS ( \
            SELECT DISTINCT ON (c.a, c.folder, c.field) c.id, c.created_at, c.tags, c.a \
            FROM candidates c \
@@ -239,6 +244,7 @@ async fn fold_rows(
     community: CommunityId,
     files: &[String],
 ) -> Result<Vec<LightRow>> {
+    // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())
         .bind(files)
@@ -298,7 +304,7 @@ pub(crate) const HEAD_ORDER: &str = "c.order_ms DESC, c.id DESC";
 
 /// The per-file lock every checked change takes, so two changes to one file
 /// are checked one after the other.
-pub(crate) async fn lock_file(tx: &mut AdmittedTx, file: &FileAddress) -> Result<()> {
+pub(crate) async fn lock_file(tx: &mut CommunityTx, file: &FileAddress) -> Result<()> {
     let key = crate::store::replaceable::event_replacement_lock_key(
         tx.community(),
         KIND_LL_CHANGE as i32,
@@ -357,7 +363,7 @@ async fn form_stored(
 /// value is not the address of a first record of the same file on this relay,
 /// or the file is deleted.
 async fn form_change_refusal(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     change: &Change,
     heads: &HashMap<String, fields::Head>,
@@ -423,7 +429,7 @@ async fn form_change_refusal(
 /// form, and a change naming the new form must not rewrite them unchecked.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-item-shows-its-source-as-marked-and-the-relay-refuses-one-its-readers-cannot-read.md
 async fn sources_change_refusal(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event: &Event,
     change: &Change,
     kept_under: &FileAddress,
@@ -487,7 +493,7 @@ pub(crate) async fn insert_change_checked(
     let received_at = Utc::now();
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -625,7 +631,7 @@ pub(crate) async fn insert_suggestion_checked(
     let received_at = Utc::now();
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -890,7 +896,9 @@ impl Db {
             crate::observability::WriterOperation::EventWrite,
         )
         .await?;
+        // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
         let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
             "SELECT {ROOT_TAGS} FROM events \
              WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND id <> $5 \
              ORDER BY created_at DESC, id ASC LIMIT 1"
@@ -983,7 +991,9 @@ impl Db {
         )
         .await?;
         // A converted file is held at its current form's address (§6.15).
+        // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
         let rows: Vec<(i32, Vec<u8>, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
             "SELECT DISTINCT kind, pubkey, d_tag FROM events \
              WHERE community_id = $1 AND kind = ANY($2) AND d_tag = ANY($3) AND {}",
             crate::store::forms::current_form_only("events.")
@@ -1025,7 +1035,9 @@ impl Db {
         let mut folders = Vec::new();
         if !event_ids.is_empty() {
             let rows: Vec<(i32, serde_json::Value, serde_json::Value)> =
+                // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
                 sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
                     "SELECT kind, {ROOT_TAGS}, {LIGHT_TAGS} FROM events \
                  WHERE community_id = $1 AND id = ANY($2) AND kind = ANY($3)"
                 )))
@@ -1059,7 +1071,9 @@ impl Db {
             let Ok(pubkey) = hex::decode(&file.pubkey) else {
                 continue;
             };
+            // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
             let row: Option<(serde_json::Value,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
                 "SELECT {ROOT_TAGS} FROM events \
                  WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 \
                  ORDER BY created_at DESC, id ASC LIMIT 1"
@@ -1151,7 +1165,9 @@ impl Db {
         )
         .await?;
         let row: Option<(i32, serde_json::Value, serde_json::Value)> =
+            // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
                 "SELECT kind, {ROOT_TAGS}, {LIGHT_TAGS} FROM events \
                  WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL"
             )))

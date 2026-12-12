@@ -11,6 +11,7 @@
 //! ```text
 //! RELAY_URL=ws://localhost:3001 cargo test -p buzz-test-client --test e2e_file_id -- --ignored
 //! ```
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::time::Duration;
 

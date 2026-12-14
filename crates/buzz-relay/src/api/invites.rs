@@ -589,7 +589,13 @@ async fn claim_invite_authed(
         .agent_standing(tenant.community(), &pubkey.to_bytes())
         .await
         .map_err(|e| internal_error(&format!("invite claim agent lookup: {e}")))?;
-    if !matches!(standing, buzz_db::channel_members::TeamStanding::Own) {
+    // A claim that shows an owner is an agent claiming for itself: refused
+    // whether or not the relay has its profile yet, and an owner is never
+    // recorded from a claim, since the agent's profile is the only source
+    // (SPEC §6.5).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+    if !matches!(standing, buzz_db::channel_members::TeamStanding::Own) || verified_owner.is_some()
+    {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             &buzz_core::refusal::Code::AgentNotMember
@@ -601,7 +607,7 @@ async fn claim_invite_authed(
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid claim JSON: {e}")))?;
 
     let claimer_hex = pubkey.to_hex();
-    let owner_hex = verified_owner.map(|owner| owner.to_hex());
+    let owner_hex: Option<String> = None;
     let key = invite_token::derive_invite_key(&state.relay_keypair);
 
     // --- v2 database-backed path ---

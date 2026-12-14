@@ -9254,7 +9254,16 @@ mod tests {
                                 .await
                                 .expect("seed stored owner"));
                         }
-                        Case::Clean => {}
+                        // The agent's profile names its token owner.
+                        Case::Clean => {
+                            crate::test_support::profile_names_owner(
+                                &state.db,
+                                community,
+                                agent.public_key().as_bytes(),
+                                owner.public_key().as_bytes(),
+                            )
+                            .await
+                        }
                     }
                     let session = crate::nip_fi_shadow_session::ShadowSession::start(
                         &state,
@@ -16682,15 +16691,13 @@ mod tests {
             add_channel_member(pool, tenant, channel_id, person).await;
         }
 
-        /// A delegated agent that has only ever authenticated on audio (no
-        /// prior `users` row or owner link) gets its owner link stored, and
-        /// its socket records that owner, so revoking the owner closes it with
-        /// no database lookup. A second member on the same channel stays
-        /// connected.
+        /// A delegated agent whose profile names its owner authenticates on
+        /// audio with that owner's tag, and its socket records the owner, so
+        /// revoking the owner closes it with no database lookup. A second
+        /// member on the same channel stays connected.
         ///
-        /// Mutations: stop audio admission from storing the owner link → the
-        /// link assertion fails → RED; drop `control.bind_owner` → the socket
-        /// stays open once the stored link is gone → RED.
+        /// Mutation: drop `control.bind_owner` → the socket stays open once
+        /// the stored link is gone → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn owner_revoke_closes_audio_only_agent() {
@@ -16703,6 +16710,13 @@ mod tests {
             // In a team the agent stands where its person does (SPEC §3.3):
             // seat the person on the relay and in the team.
             seat_person(state.db.pool(), &tenant, channel_id, &owner).await;
+            crate::test_support::profile_names_owner(
+                &state.db,
+                tenant.community(),
+                agent.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
                 .expect("sign NIP-OA credential");
             let auth_tag: Vec<String> = serde_json::from_str(&auth_tag).expect("tag JSON");
@@ -16728,7 +16742,7 @@ mod tests {
                     )
                     .await
                     .expect("owner link read"),
-                "audio admission stores the owner link"
+                "the profile's owner is recorded"
             );
             // Clear the stored link so only the owner the socket recorded at
             // admission can reach it.
@@ -16760,11 +16774,9 @@ mod tests {
         /// member token owner admits a non-member agent and records the
         /// stored owner; a non-member owner, a banned owner (even for an agent
         /// that is itself a member) and a different stored owner are each
-        /// refused with `authorization denied`. A banned owner is refused
-        /// before its owner link is written.
-        /// Mutations: drop the token-owner arm of `check_membership`, treat
-        /// `OwnerLink::Conflict` as linked, or drop audio's early ban check
-        /// → RED.
+        /// refused with `authorization denied`.
+        /// Mutations: drop the token-owner arm of `check_membership`, or
+        /// treat `OwnerLink::Conflict` as linked → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn audio_token_owner_decides_agent_admission() {
@@ -16806,6 +16818,16 @@ mod tests {
                         .await
                         .map(|write| write.outcome)
                         .expect("add owner");
+                }
+                if !matches!(case, Case::OtherStoredOwner) {
+                    // The agent's profile names its token owner.
+                    crate::test_support::profile_names_owner(
+                        &state.db,
+                        community,
+                        agent.public_key().as_bytes(),
+                        owner.public_key().as_bytes(),
+                    )
+                    .await;
                 }
                 match case {
                     Case::BannedOwnerOfMemberAgent => {
@@ -16893,29 +16915,13 @@ mod tests {
                         "{case:?}"
                     );
                 }
-                if matches!(case, Case::BannedOwnerOfMemberAgent) {
-                    // The ban is refused before the owner link is written.
-                    assert!(
-                        !state
-                            .db
-                            .is_agent_owner(
-                                Scope::Home(community),
-                                agent.public_key().as_bytes(),
-                                owner.public_key().as_bytes(),
-                            )
-                            .await
-                            .expect("read stored owner"),
-                        "a banned token owner must not be linked"
-                    );
-                }
             }
         }
 
-        /// Audio refuses an agent whose owner link cannot be recorded (the
-        /// agent is already linked to a different owner): revoking its NIP-OA
-        /// owner could not find it.
+        /// Audio refuses an agent whose NIP-OA tag names an owner other than
+        /// the one its profile names: revoking that owner could not find it.
         ///
-        /// Mutation: admit on a failed owner-link write → RED.
+        /// Mutation: treat `OwnerLink::Conflict` as linked → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn audio_refuses_agent_whose_owner_link_fails() {
@@ -16969,7 +16975,7 @@ mod tests {
                 frames,
                 vec![serde_json::json!({
                     "type": "error",
-                    "message": crate::handlers::auth::OWNER_LINK_ERROR
+                    "message": crate::api::relay_members::OWNER_MISMATCH
                 })
                 .to_string()]
             );

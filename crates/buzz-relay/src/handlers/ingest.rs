@@ -11182,9 +11182,9 @@ mod postgres_tests {
         })
     }
 
-    /// A non-member agent is admitted on HTTP through its NIP-FI token owner's
-    /// membership, with no NIP-OA, and its stored owner is recorded. Removing
-    /// the owner from the community refuses it.
+    /// A non-member agent whose profile names its NIP-FI token owner is
+    /// admitted on HTTP through that owner's membership, with no NIP-OA.
+    /// Removing the owner from the community refuses it.
     /// Mutation: drop the token-owner arm of `check_membership` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
@@ -11198,6 +11198,13 @@ mod postgres_tests {
                 "relay_membership_required".to_owned()
             ))
         );
+        crate::test_support::profile_names_owner(
+            &state.db,
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await;
         assert_eq!(
             http_membership(&state, &tenant, &agent, Some(owner.public_key())).await,
             Ok(Some(owner.public_key()))
@@ -11232,11 +11239,11 @@ mod postgres_tests {
     }
 
     /// Recording an agent's owner drops the agent's cached restriction row.
-    /// HTTP admission caches the agent's row before it links the token
-    /// owner, and only checks bans, so the owner's timeout must still reach
-    /// the agent's first write.
+    /// The agent's row is cached while it has no owner, so the owner's
+    /// timeout must still reach the agent's first write once a profile names
+    /// that owner.
     /// Mutation: drop `invalidate_restrictions` from
-    /// `disconnect_unowned_agent_clusterwide` → RED.
+    /// `agent_owner_changed_clusterwide` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn owner_link_drops_the_agents_cached_restriction_row() {
@@ -11254,6 +11261,17 @@ mod postgres_tests {
             .await
             .expect("timeout owner");
 
+        enforce_write_restriction(&state, &tenant, KIND_REACTION, &agent.public_key())
+            .await
+            .expect("an ownerless agent's row is clean, and now cached");
+        assert!(crate::api::relay_members::record_profile_owner(
+            &state,
+            &tenant,
+            &agent.public_key(),
+            Some(&owner.public_key()),
+        )
+        .await
+        .expect("record the profile's owner"));
         http_membership(&state, &tenant, &agent, Some(owner.public_key()))
             .await
             .expect("a timeout does not refuse HTTP admission");

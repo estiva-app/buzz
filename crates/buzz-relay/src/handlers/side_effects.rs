@@ -3461,10 +3461,7 @@ async fn profile_owners(
     for stored in &profiles {
         let event = &stored.event;
         let key = event.pubkey.to_bytes().to_vec();
-        let newer = newest.get(&key).is_none_or(|seen| {
-            (event.created_at, std::cmp::Reverse(event.id))
-                > (seen.created_at, std::cmp::Reverse(seen.id))
-        });
+        let newer = newest.get(&key).is_none_or(|seen| newer_profile(event, seen));
         if newer {
             newest.insert(key, event);
         }
@@ -3475,6 +3472,125 @@ async fn profile_owners(
         }
     }
     Ok(owners)
+}
+
+/// Whether profile `a` replaces profile `b`: the later `created_at`, and on a
+/// tie the lower id (NIP-01's rule for replaceable events), as
+/// [`profile_owners`] and the apps pick the newest.
+pub(crate) fn newer_profile(a: &Event, b: &Event) -> bool {
+    (a.created_at, std::cmp::Reverse(a.id)) > (b.created_at, std::cmp::Reverse(b.id))
+}
+
+/// The agent's newest stored profile (`kind:0`), by [`newer_profile`], or
+/// `None` when the relay holds none.
+pub(crate) async fn newest_profile(
+    tenant: &TenantContext,
+    state: &AppState,
+    agent: &nostr::PublicKey,
+) -> anyhow::Result<Option<Event>> {
+    let profiles = query_in_own_scope(&state.db, &buzz_db::event::EventQuery {
+            kinds: Some(vec![0]),
+            authors: Some(vec![agent.to_bytes().to_vec()]),
+            limit: Some(8),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await?;
+    Ok(profiles
+        .into_iter()
+        .map(|stored| stored.event)
+        .reduce(|newest, event| if newer_profile(&event, &newest) { event } else { newest }))
+}
+
+/// The most profiles one reconciling pass reads.
+const PROFILE_PASS_LIMIT: i64 = 20_000;
+
+/// Bring every recorded owner in line with its key's newest stored profile
+/// ([`sync_profile_owner`] for each key whose answer differs): a key whose
+/// profile names an owner the relay has not recorded gains it, one whose
+/// profile names another owner or nobody, or that has no profile, changes or
+/// loses it. Repairs a profile side effect that failed, and, on the first pass
+/// after this relay starts, every owner recorded before the profile became the
+/// only source. Returns how many keys changed.
+pub(crate) async fn reconcile_profile_owners(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+) -> anyhow::Result<usize> {
+    let profiles = query_in_own_scope(&state.db, &buzz_db::event::EventQuery {
+            kinds: Some(vec![0]),
+            limit: Some(PROFILE_PASS_LIMIT),
+            ..buzz_db::event::EventQuery::for_community(tenant.community())
+        })
+        .await?;
+    if i64::try_from(profiles.len()).unwrap_or(i64::MAX) >= PROFILE_PASS_LIMIT {
+        warn!(limit = PROFILE_PASS_LIMIT, "profile pass read its limit; owners past it are left to their profiles' side effects");
+    }
+    let mut newest: std::collections::HashMap<nostr::PublicKey, &Event> =
+        std::collections::HashMap::new();
+    for stored in &profiles {
+        let event = &stored.event;
+        if newest.get(&event.pubkey).is_none_or(|seen| newer_profile(event, seen)) {
+            newest.insert(event.pubkey, event);
+        }
+    }
+    let mut wanted: std::collections::HashMap<nostr::PublicKey, Option<Vec<u8>>> = newest
+        .into_iter()
+        .map(|(key, event)| (key, bot_profile_owner(event).map(|o| o.to_bytes().to_vec())))
+        .collect();
+    let recorded: std::collections::HashMap<Vec<u8>, Vec<u8>> = state
+        .db
+        .list_agent_owners(Scope::Home(tenant.community()))
+        .await?
+        .into_iter()
+        .collect();
+    for agent in recorded.keys() {
+        if let Ok(key) = nostr::PublicKey::from_slice(agent) {
+            wanted.entry(key).or_insert(None);
+        }
+    }
+    let mut changed = 0;
+    for (agent, owner) in wanted {
+        if recorded.get(agent.as_bytes().as_slice()) == owner.as_ref() {
+            continue;
+        }
+        match sync_profile_owner(tenant, state, &agent).await {
+            Ok(()) => changed += 1,
+            Err(e) => warn!(agent = %agent, error = %e, "agent's owner not brought in line with its profile; retried by the next pass"),
+        }
+    }
+    Ok(changed)
+}
+
+/// Make the relay's recorded owner of `agent` the one its newest stored profile
+/// names (SPEC §6.5), after a profile was stored or deleted. Read from storage,
+/// never from the event in hand, so a re-sent older profile changes nothing
+/// and a deleted profile leaves whatever profile is still stored, usually
+/// none (a newer profile replaces the older), to answer. A key that gains
+/// an owner comes off the teams' lists (SPEC §3.3).
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+pub(crate) async fn sync_profile_owner(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    agent: &nostr::PublicKey,
+) -> anyhow::Result<()> {
+    let owner = newest_profile(tenant, state, agent)
+        .await?
+        .as_ref()
+        .and_then(bot_profile_owner);
+    let changed =
+        crate::api::relay_members::record_profile_owner(state, tenant, agent, owner.as_ref())
+            .await?;
+    if changed && owner.is_some() {
+        // A key listed on a team before the relay knew whose agent it is comes
+        // off the list now. A group that fails here is taken by the relay's
+        // periodic pass.
+        let key = agent.to_bytes();
+        if let Err(e) = crate::handlers::agent_rows::drop_agent_rows(tenant, state, Some(&key)).await
+        {
+            warn!(agent = %agent, error = %e, "agent's rows not taken off the teams' lists; retried by the periodic pass");
+        }
+    }
+    Ok(())
 }
 
 /// Whether the team is archived (SPEC §3.2 `archived`, §3.3, §6.5): its
@@ -4454,11 +4570,9 @@ fn profile_owner(event: &Event) -> Option<nostr::PublicKey> {
 }
 
 /// The owner a profile names as the apps' `parseProfile` reads it (SPEC §6.5):
-/// only a profile marked `"bot": true` names one, by [`profile_owner`].
-/// Used for the archive count; linking an agent at sign-in keeps
-/// `profile_owner` until the relay's other rules move to the profile
-/// (95b5da6c).
-fn bot_profile_owner(event: &Event) -> Option<nostr::PublicKey> {
+/// only a profile marked `"bot": true` names one, by [`profile_owner`]. The
+/// relay's one answer to whose agent a key is, for every rule.
+pub(crate) fn bot_profile_owner(event: &Event) -> Option<nostr::PublicKey> {
     let bot = serde_json::from_str::<serde_json::Value>(&event.content)
         .ok()
         .and_then(|content| content.get("bot").and_then(serde_json::Value::as_bool))
@@ -4521,41 +4635,13 @@ async fn handle_kind0_profile(
     }
 
     // A profile's owner line (NIP-OA `auth`, signed by the owner over the
-    // agent's key) is the public proof of whose agent this is, which every app
-    // reads. The relay records it too, so its rules (a person's agent is where
-    // its person is, never a member of a file) go by the same answer as the
-    // apps, for an agent that never signed in with its owner header. First
-    // owner wins, as at sign-in; a different stored owner is left as it is, and
-    // a later profile without the line clears nothing. A write that fails is an
+    // agent's key, on a `bot` profile) is the public answer to whose agent this
+    // is, which every app reads and every relay rule goes by. The relay records
+    // the newest stored profile's answer: a newer profile naming another owner
+    // replaces it, and one naming nobody clears it. A write that fails is an
     // error, not a warning: the profile is stored, and only a newer one retries.
-    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-agents-profile-says-whose-it-is.md
-    if let Some(owner) = profile_owner(event) {
-        match crate::api::relay_members::link_agent_owner(state, tenant, &event.pubkey, &owner)
-            .await
-        {
-            crate::api::relay_members::OwnerLink::Linked => {
-                // A key listed on a team before the relay knew whose agent it
-                // is comes off the list now (SPEC §3.3). An owner recorded at
-                // sign-in, and a group that fails here, are taken by the
-                // relay's periodic pass.
-                let agent = event.pubkey.to_bytes();
-                if let Err(e) =
-                    crate::handlers::agent_rows::drop_agent_rows(tenant, state, Some(&agent)).await
-                {
-                    warn!(agent = %event.pubkey, error = %e, "agent's rows not taken off the teams' lists; retried by the periodic pass");
-                }
-            }
-            crate::api::relay_members::OwnerLink::Conflict => {
-                warn!(agent = %event.pubkey, "kind:0 owner line names another owner than the stored one");
-            }
-            crate::api::relay_members::OwnerLink::Unavailable => {
-                return Err(anyhow::anyhow!(
-                    "kind:0 owner line of {} could not be recorded",
-                    event.pubkey
-                ));
-            }
-        }
-    }
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+    sync_profile_owner(tenant, state, &event.pubkey).await?;
 
     // Pass all fields as Some — empty string clears the field in the DB.
     // This ensures kind:0 is treated as absolute state, not a partial update.
@@ -6715,6 +6801,13 @@ pub(crate) async fn persist_deletion(
             info!(target_event = %hex::encode(&planned.id), "NIP-29 DELETE_EVENT processed");
         } else if u32::from(planned.target.event.kind.as_u16()) == KIND_REACTION {
             remove_deleted_reaction(tenant, state, &planned.id, &planned.target).await;
+        } else if planned.target.event.kind == nostr::Kind::Metadata {
+            // Whatever profile is still stored answers whose agent this is now (SPEC
+            // §6.5). A failure is retried by the relay's periodic pass.
+            let agent = planned.target.event.pubkey;
+            if let Err(e) = sync_profile_owner(tenant, state, &agent).await {
+                warn!(agent = %agent, error = %e, "agent's owner not re-read after its profile was deleted; retried by the periodic pass");
+            }
         }
     }
     Ok((stored, inserted || repaired))

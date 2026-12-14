@@ -386,6 +386,31 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
+            None,
+        )
+        .await
+    }
+
+    /// [`enforce_relay_membership`] for a request that publishes `event`. An
+    /// agent's own newer profile naming the owner the request shows admits it
+    /// even before the relay holds that profile ([`carried_profile_names`]).
+    pub(crate) async fn enforce_relay_membership_for_event(
+        state: &AppState,
+        tenant: &TenantContext,
+        pubkey_bytes: &[u8],
+        auth_tag_header: Option<&str>,
+        signed_auth_created_at: Option<u64>,
+        token_owner: Option<nostr::PublicKey>,
+        event: &nostr::Event,
+    ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
+        enforce_membership(
+            state,
+            tenant,
+            pubkey_bytes,
+            auth_tag_header,
+            signed_auth_created_at,
+            token_owner,
+            Some(event),
         )
         .await
     }
@@ -398,6 +423,7 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
+        carried: Option<&nostr::Event>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
         let result = admit_member(
             state,
@@ -406,6 +432,7 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
+            carried,
         )
         .await;
         // An agent token's owner-decided refusal is its request's NIP-FI
@@ -434,6 +461,7 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
+        carried: Option<&nostr::Event>,
     ) -> Result<Option<nostr::PublicKey>, Refused> {
         let community = tenant.community();
         let owner = match check_relay_membership(
@@ -479,9 +507,10 @@ pub mod relay_members {
             token_owner,
         )
         .await?;
-        // Every admitted request records its verified owner here, whatever
-        // the relay mode or how it was admitted: removing or banning the owner
-        // reaches the agent only through that record.
+        // Every admitted request that shows an owner must show the one the
+        // agent's current profile names, whatever the relay mode or how it was
+        // admitted: the profile is the only source (SPEC §6.5), and removing or
+        // banning the owner reaches the agent only through it.
         let recorded = token_owner.or(owner).or_else(|| {
             extract_nip_oa_owner(pubkey_bytes, auth_tag_header, signed_auth_created_at)
         });
@@ -493,7 +522,20 @@ pub mod relay_members {
                     None,
                 ));
             };
-            match link_agent_owner(state, tenant, &agent, &recorded).await {
+            let link = match link_agent_owner(state, tenant, &agent, &recorded).await {
+                OwnerLink::Conflict if carried.is_some() => {
+                    match carried_profile_names(state, tenant, &agent, &recorded, carried).await {
+                        Ok(true) => OwnerLink::Linked,
+                        Ok(false) => OwnerLink::Conflict,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "failed to read the agent's stored profile");
+                            OwnerLink::Unavailable
+                        }
+                    }
+                }
+                link => link,
+            };
+            match link {
                 OwnerLink::Linked => {}
                 // A different stored owner is a permanent mismatch, not
                 // storage trouble; routes map it by its reason.
@@ -597,18 +639,8 @@ pub mod relay_members {
         }
     }
 
-    /// Persist a cryptographically verified NIP-OA agent→owner relationship.
-    ///
-    /// Both principals are ensured first because `agent_owner_pubkey` has a
-    /// community-scoped foreign key. The mapping is first-write-wins; an
-    /// existing mapping is accepted only when it names the same owner.
-    /// Returns `true` only when the link is recorded; an owner conflict and a
-    /// storage failure both return `false`. Callers that must tell denial
-    /// from unavailability use `link_agent_owner` directly.
-    ///
-    /// A mapping already confirmed in `observer_owner_cache` returns early:
-    /// `agent_owner_pubkey` is set once and never cleared, so the writes
-    /// below would all be no-ops. HTTP agents call this on every request.
+    /// Whether `owner` is the owner the agent's current profile names, as the
+    /// relay recorded it ([`link_agent_owner`]): `true` only on agreement.
     pub async fn materialize_nip_oa_owner(
         state: &AppState,
         tenant: &TenantContext,
@@ -618,50 +650,58 @@ pub mod relay_members {
         link_agent_owner(state, tenant, agent, owner).await == OwnerLink::Linked
     }
 
-    /// Refusal when a verified agent assertion names an owner other than the
-    /// one already stored for the agent (NIP-FI agent keys).
-    pub(crate) const OWNER_MISMATCH: &str = "restricted: agent owner mismatch";
+    /// Refusal when a request shows an owner (the sign-in header, an agent
+    /// token) other than the one the agent's current profile names, or the
+    /// agent has no profile naming one yet.
+    pub(crate) const OWNER_MISMATCH: &str =
+        "restricted: agent owner mismatch: the agent's profile must name this owner; publish it first";
 
-    /// Result of recording an agent's owner.
+    /// Result of checking an agent's owner against its profile.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum OwnerLink {
-        /// The stored owner is now `owner`.
+        /// The agent's current profile names `owner`.
         Linked,
-        /// The agent already has a different stored owner.
+        /// The agent's current profile names another owner, or nobody.
         Conflict,
         /// The link could not be read or written.
         Unavailable,
     }
 
-    /// The agent's stored owner compared with `owner`, or `None` when the
-    /// agent has no stored owner yet. Shadow and enforce both apply the
-    /// owner-conflict rule through this read; [`link_agent_owner`] writes only
-    /// when it returns `None`.
+    /// The owner the relay recorded from the agent's current profile,
+    /// compared with `owner`. No recorded owner (no profile, or a profile
+    /// naming nobody) is a [`OwnerLink::Conflict`]: the key is nobody's agent.
+    /// Shadow and enforce both apply the owner rule through this read.
     pub(crate) async fn stored_owner_link(
         state: &AppState,
         community: CommunityId,
         agent: &nostr::PublicKey,
         owner: &nostr::PublicKey,
-    ) -> Option<OwnerLink> {
+    ) -> OwnerLink {
         match state
             .db
             .get_agent_channel_policy(Scope::Home(community), agent.as_bytes())
             .await
         {
             Ok(Some((_, Some(stored)))) if stored.as_slice() == owner.as_bytes() => {
-                Some(OwnerLink::Linked)
+                OwnerLink::Linked
             }
-            Ok(Some((_, Some(_)))) => Some(OwnerLink::Conflict),
-            Ok(_) => None,
+            Ok(_) => OwnerLink::Conflict,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to read agent_owner_pubkey");
-                Some(OwnerLink::Unavailable)
+                OwnerLink::Unavailable
             }
         }
     }
 
-    /// [`materialize_nip_oa_owner`], distinguishing a different stored owner
-    /// from a failed read or write.
+    /// Check an owner a request shows (the sign-in header, a token's owner)
+    /// against the owner the agent's current profile names, as the relay
+    /// recorded it from that profile. It writes nothing: the profile is the
+    /// only source (SPEC §6.5), and a header or token only has to agree.
+    ///
+    /// A confirmed agreement is cached; a change of the agent's profile evicts
+    /// it on every pod ([`AppState::agent_owner_changed_clusterwide`]).
+    ///
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
     pub async fn link_agent_owner(
         state: &AppState,
         tenant: &TenantContext,
@@ -676,10 +716,7 @@ pub mod relay_members {
         if state.observer_owner_cache.get(&owner_key) == Some(true) {
             return OwnerLink::Linked;
         }
-        let link = match stored_owner_link(state, tenant.community(), agent, owner).await {
-            Some(link) => link,
-            None => write_agent_owner(state, tenant, agent, owner).await,
-        };
+        let link = stored_owner_link(state, tenant.community(), agent, owner).await;
         if link == OwnerLink::Linked {
             state
                 .author_type_cache
@@ -689,60 +726,74 @@ pub mod relay_members {
         link
     }
 
-    /// Record `owner` for an agent that had none when read. The write is
-    /// first-write-wins, so a concurrent writer that got there first is
-    /// judged by the same read.
-    async fn write_agent_owner(
+    /// Record the owner the agent's newest profile names (`None`: nobody),
+    /// the relay's one answer to whose agent a key is (SPEC §6.5). Called only
+    /// from the profile's side effects, after the profile was stored or
+    /// deleted. Returns whether the recorded owner changed; a change evicts the
+    /// cached answers and closes the agent's sockets on every pod, so nothing
+    /// keeps acting on the former owner.
+    ///
+    /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+    pub(crate) async fn record_profile_owner(
+        state: &AppState,
+        tenant: &TenantContext,
+        agent: &nostr::PublicKey,
+        owner: Option<&nostr::PublicKey>,
+    ) -> anyhow::Result<bool> {
+        for pubkey in std::iter::once(agent).chain(owner) {
+            if state
+                .db
+                .ensure_user(Scope::Home(tenant.community()), pubkey.as_bytes())
+                .await?
+            {
+                metrics::counter!(
+                    "buzz_users_created_total",
+                    "community" => tenant.host().to_owned()
+                )
+                .increment(1);
+            }
+        }
+        let owner_bytes = owner.map(|o| o.to_bytes());
+        let changed = state
+            .db
+            .set_agent_owner_from_profile(
+                Scope::Home(tenant.community()),
+                agent.as_bytes(),
+                owner_bytes.as_ref().map(|o| o.as_slice()),
+            )
+            .await?
+            .is_some();
+        if changed {
+            state.agent_owner_changed_clusterwide(tenant, &agent.to_bytes());
+        }
+        Ok(changed)
+    }
+
+    /// Whether `carried`, an event this request publishes, is the agent's own
+    /// profile, newer than the one stored, naming `owner` with its own
+    /// unconditioned owner line. Such a profile becomes the agent's current one
+    /// when stored, so its owner line is the answer the header must agree with:
+    /// how an agent's first profile, or one naming a new owner, gets in. An
+    /// older profile, re-sent, admits nothing.
+    pub(crate) async fn carried_profile_names(
         state: &AppState,
         tenant: &TenantContext,
         agent: &nostr::PublicKey,
         owner: &nostr::PublicKey,
-    ) -> OwnerLink {
-        for (role, pubkey) in [("agent", agent), ("owner", owner)] {
-            match state
-                .db
-                .ensure_user_for_authorization(Scope::Home(tenant.community()), pubkey.as_bytes())
-                .await
-            {
-                Ok(true) => {
-                    metrics::counter!(
-                        "buzz_users_created_total",
-                        "community" => tenant.host().to_owned()
-                    )
-                    .increment(1);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    tracing::warn!(%role, error = %e, "ensure_user failed during NIP-OA backfill");
-                    return OwnerLink::Unavailable;
-                }
-            }
+        carried: Option<&nostr::Event>,
+    ) -> anyhow::Result<bool> {
+        let Some(event) = carried.filter(|e| e.kind == nostr::Kind::Metadata && e.pubkey == *agent)
+        else {
+            return Ok(false);
+        };
+        if crate::handlers::side_effects::bot_profile_owner(event) != Some(*owner) {
+            return Ok(false);
         }
-        match state
-            .db
-            .set_agent_owner_for_authorization(
-                Scope::Home(tenant.community()),
-                agent.as_bytes(),
-                owner.as_bytes(),
-            )
-            .await
-        {
-            Ok(true) => {
-                // The owner was just recorded. Sockets this agent opened
-                // without it would only be found by an owner-to-agent lookup
-                // at revoke time; make them reconnect with the owner attached.
-                state.disconnect_unowned_agent_clusterwide(tenant, &agent.to_bytes());
-                OwnerLink::Linked
-            }
-            // Another writer stored an owner first.
-            Ok(false) => stored_owner_link(state, tenant.community(), agent, owner)
-                .await
-                .unwrap_or(OwnerLink::Unavailable),
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to backfill agent_owner_pubkey");
-                OwnerLink::Unavailable
-            }
-        }
+        let stored = crate::handlers::side_effects::newest_profile(tenant, state, agent).await?;
+        Ok(
+            stored
+                .is_none_or(|stored| crate::handlers::side_effects::newer_profile(event, &stored)),
+        )
     }
 
     #[cfg(test)]

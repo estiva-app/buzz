@@ -304,11 +304,10 @@ impl GitAuth {
                 }
             })?;
 
-        // Every admitted request records its verified owner, whatever the
-        // relay mode or how it was admitted, as HTTP admission does: the
-        // owner caps the agent's Git authority only through that record. An
-        // owner other than the stored one is refused; an unset one is
-        // recorded.
+        // Every admitted request that shows an owner must show the one the
+        // agent's current profile names, as HTTP admission checks: the owner
+        // caps the agent's Git authority only through the relay's record of
+        // that profile. Another owner, or none recorded, is refused.
         if let Some(owner) = owner {
             use crate::api::relay_members::{link_agent_owner, OwnerLink};
             match link_agent_owner(state, &tenant, &pubkey, &owner).await {

@@ -320,6 +320,156 @@ async fn a_bot_profiles_owner_line_makes_it_its_persons_agent() {
     accepted(&add(copier.public_key().to_hex()).await);
 }
 
+/// NOA-9 (Miky, 2026-12-10): whose agent a key is follows its newest profile.
+/// Named by the team's owner, the agent posts in the team; a newer profile
+/// naming someone outside it takes that away, and one naming nobody leaves it
+/// standing nowhere. An older profile sent again changes nothing; deleting the
+/// profile leaves the key nobody's agent.
+/// Mutations: keep the first owner (`set_agent_owner_from_profile` only when
+/// unset) → the second profile's refusal is accepted → RED; read the event in
+/// hand instead of storage → the re-sent profile flips it back → RED; skip the
+/// re-read after a delete → the last refusal stays → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_agents_owner_follows_its_newest_profile() {
+    let (state, tenant, owner, outsider, team) = team("agent-owner-follows-profile").await;
+    let h = team.to_string();
+    let agent = Keys::generate();
+    // Both people are in the company; an agent is in it through its person.
+    for person in [&owner, &outsider] {
+        buzz_db::relay_members::add_relay_member(
+            state.db.pool(),
+            tenant.community(),
+            &person.public_key().to_hex(),
+            "member",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("add to the company");
+    }
+    let now = nostr::Timestamp::now().as_secs();
+    let profile = |by: Option<&Keys>, ago: u64| {
+        let tags = by.map(|person| {
+            let json = buzz_sdk::nip_oa::compute_auth_tag(person, &agent.public_key(), "")
+                .expect("sign NIP-OA line");
+            let auth: Vec<String> = serde_json::from_str(&json).expect("tag JSON");
+            Tag::parse(auth.iter().map(String::as_str)).expect("auth tag")
+        });
+        EventBuilder::new(Kind::Metadata, r#"{"name":"Claude","bot":true}"#)
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(now - ago))
+            .sign_with_keys(&agent)
+            .expect("sign profile")
+    };
+    let publish = |event: Event| {
+        let (state, tenant, agent) = (state.clone(), tenant.clone(), agent.clone());
+        async move {
+            let auth = crate::handlers::ingest::IngestAuth::Http {
+                pubkey: agent.public_key(),
+                scopes: vec![buzz_auth::scope::Scope::UsersWrite],
+                auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+                issuer: None,
+            };
+            accepted(&ingest_event(&state, &tenant, event, auth).await);
+        }
+    };
+    let recorded = || {
+        let (state, tenant, agent) = (state.clone(), tenant.clone(), agent.clone());
+        async move {
+            state
+                .db
+                .get_agent_channel_policy(
+                    buzz_db::Scope::Home(tenant.community()),
+                    agent.public_key().as_bytes(),
+                )
+                .await
+                .expect("read owner")
+                .and_then(|(_, owner)| owner)
+        }
+    };
+    // Renaming a team takes one of its owners or admins (SPEC §3.3), so it
+    // shows where the agent stands.
+    let post_as = |keys: Keys, name: &'static str| {
+        let (state, tenant, h) = (state.clone(), tenant.clone(), h.clone());
+        async move { send(&state, &tenant, &keys, 9002, &[&["h", &h], &["name", name]]).await }
+    };
+    let post = |name: &'static str| post_as(agent.clone(), name);
+    let owner_key = owner.public_key().to_bytes().to_vec();
+
+    // Control: the team refuses a key that is nobody's agent and not on it.
+    assert!(
+        !matches!(post_as(Keys::generate(), "a stranger").await, Ok(ok) if ok.accepted),
+        "only the team's owners and admins rename it"
+    );
+
+    let named_by_owner = profile(Some(&owner), 40);
+    publish(named_by_owner.clone()).await;
+    assert_eq!(recorded().await, Some(owner_key.clone()));
+    accepted(&post("as the team's owner's agent").await);
+
+    let named_by_outsider = profile(Some(&outsider), 30);
+    publish(named_by_outsider.clone()).await;
+    assert_eq!(
+        recorded().await,
+        Some(outsider.public_key().to_bytes().to_vec()),
+        "a newer profile names a new owner"
+    );
+    assert!(
+        !matches!(post("as an outsider's agent").await, Ok(ok) if ok.accepted),
+        "its former person's team no longer takes it"
+    );
+    // It stands where its new person stands.
+    let outsider_hex = outsider.public_key().to_hex();
+    accepted(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            9000,
+            &[&["h", &h], &["p", &outsider_hex, "admin"]],
+        )
+        .await,
+    );
+    accepted(&post("as a member's agent").await);
+
+    // The first profile, sent again, is older than the stored one.
+    let _ = ingest_event(&state, &tenant, named_by_owner, http_auth(&agent)).await;
+    assert_eq!(
+        recorded().await,
+        Some(outsider.public_key().to_bytes().to_vec()),
+        "a re-sent older profile changes nothing"
+    );
+
+    let named_by_nobody = profile(None, 20);
+    publish(named_by_nobody.clone()).await;
+    assert_eq!(recorded().await, None, "a profile naming nobody clears it");
+    assert!(
+        !matches!(post("as nobody's agent").await, Ok(ok) if ok.accepted),
+        "nobody's agent stands nowhere"
+    );
+
+    // A profile kept as the only one (a newer replaces it), then deleted:
+    // the key has no profile, so it is nobody's agent.
+    let named_again = profile(Some(&outsider), 10);
+    publish(named_again.clone()).await;
+    assert_eq!(
+        recorded().await,
+        Some(outsider.public_key().to_bytes().to_vec())
+    );
+    let delete = EventBuilder::new(Kind::Custom(5), "")
+        .tags([Tag::parse(["e", &named_again.id.to_hex()]).expect("e tag")])
+        .sign_with_keys(&agent)
+        .expect("sign delete");
+    accepted(&Box::pin(ingest_event(&state, &tenant, delete, http_auth(&agent))).await);
+    assert_eq!(
+        recorded().await,
+        None,
+        "a deleted profile leaves the key nobody's agent"
+    );
+}
+
 /// Somebody not in a team cannot add anyone to it; once they join, they can.
 /// Mutation: let a non-member add where joining gives `member` (Buzz) → RED.
 #[tokio::test]

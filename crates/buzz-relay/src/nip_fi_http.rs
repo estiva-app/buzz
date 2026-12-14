@@ -2147,7 +2147,16 @@ mod tests {
                                 .expect("seed stored owner"));
                         }
                         Case::TenantReadFails => state.db.pool().close().await,
-                        Case::CleanOwner => {}
+                        // The agent's profile names its token owner.
+                        Case::CleanOwner => {
+                            crate::test_support::profile_names_owner(
+                                &state.db,
+                                community,
+                                agent.as_bytes(),
+                                owner.as_bytes(),
+                            )
+                            .await
+                        }
                     }
                     admit_owned_in_shadow(&state, agent, owner).await;
                 });

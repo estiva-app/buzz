@@ -197,6 +197,13 @@ async fn membership_snapshot_router_signature_scope_strict_auth_replay_and_owner
         )
         .await
         .unwrap();
+    crate::test_support::profile_names_owner(
+        &enforced.db,
+        community,
+        agent.public_key().as_bytes(),
+        viewer.public_key().as_bytes(),
+    )
+    .await;
     let tag = buzz_sdk::nip_oa::compute_auth_tag(&viewer, &agent.public_key(), "").unwrap();
     let enforced = Arc::new(enforced);
     let (auth, _) = proof(&agent, &host, &body, true);

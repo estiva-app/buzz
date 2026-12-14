@@ -136,6 +136,11 @@ pub(super) mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    /// A claim that shows a verified owner is a person's agent, which is in
+    /// the company through its person and never claims a seat (SPEC §2.1),
+    /// banned owner or not; it creates no users. A credential signed for
+    /// another key shows no owner, so that claim seats the key and binds
+    /// nothing.
     async fn verified_owner_blocks_first_agent_claim_but_forged_owner_does_not_bind() {
         let (state, host, community, issuer) = fixture().await;
         let code = mint_code(state.clone(), &host, &issuer, serde_json::json!({})).await;
@@ -163,7 +168,8 @@ pub(super) mod postgres_tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_eq!(read_json(response).await["error"], "invite_restricted");
+        let refusal = read_json(response).await["error"].to_string();
+        assert!(refusal.contains("agent-not-member"), "{refusal}");
         assert!(!state
             .db
             .is_relay_member(Scope::Home(community), &agent.public_key().to_hex())
@@ -195,8 +201,12 @@ pub(super) mod postgres_tests {
             &tag,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(state
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "an unbanned owner's agent claims no seat either"
+        );
+        assert!(!state
             .db
             .is_agent_owner(
                 Scope::Home(community),

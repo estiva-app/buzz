@@ -16,8 +16,9 @@ fn db_error(error: buzz_db::DbError) -> IngestError {
     }
 }
 
-/// Record a verified plain NIP-OA owner before repository authorization so an
-/// agent cannot appear unowned even if its command or evidence is later refused.
+/// Check a verified plain NIP-OA owner against the owner the agent's current
+/// profile names before repository authorization (SPEC §6.5): another owner,
+/// or none recorded, is refused.
 async fn link_nip_oa_owner(
     tenant: &TenantContext,
     state: &AppState,

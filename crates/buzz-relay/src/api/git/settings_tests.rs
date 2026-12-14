@@ -1130,7 +1130,7 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires PostgreSQL"]
-    async fn smart_git_records_the_presented_owner_before_crediting_a_role() {
+    async fn smart_git_checks_the_presented_owner_before_crediting_a_role() {
         use axum::extract::FromRequestParts;
         use buzz_core::channel::MemberRole;
         if std::env::var("BUZZ_TEST_SCHEMA_MODE").as_deref() != Ok("desired") {
@@ -1209,6 +1209,13 @@ mod postgres_tests {
                 .into_parts()
                 .0
         };
+        crate::test_support::profile_names_owner(
+            &state.db,
+            community,
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await;
         let authenticated = super::super::super::transport::GitAuth::from_request_parts(
             &mut request(&owner),
             &state,
@@ -1234,7 +1241,7 @@ mod postgres_tests {
             "first presented owner is outside channel; independent admin membership remains"
         );
 
-        // The recorded owner is first-write-wins: a different one is refused.
+        // An owner other than the one the agent's profile names is refused.
         let other = Keys::generate();
         let refused = super::super::super::transport::GitAuth::from_request_parts(
             &mut request(&other),
@@ -1325,6 +1332,13 @@ mod postgres_tests {
                 .into_parts()
                 .0
         };
+        crate::test_support::profile_names_owner(
+            &state.db,
+            community,
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await;
         let authenticated = super::super::super::transport::GitAuth::from_request_parts(
             &mut request(&owner),
             &state,
@@ -1350,7 +1364,7 @@ mod postgres_tests {
             "first presented owner is outside channel; independent admin membership remains"
         );
 
-        // The recorded owner is first-write-wins: a different one is refused.
+        // An owner other than the one the agent's profile names is refused.
         let other = Keys::generate();
         let refused = super::super::super::transport::GitAuth::from_request_parts(
             &mut request(&other),

@@ -68,11 +68,12 @@ pub async fn drop_agent_rows(
 /// How often [`keep_agent_rows_off`] passes over the deployment's workspace.
 pub const AGENT_ROWS_PASS: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// [`drop_agent_rows`] for every agent of the deployment's workspace, at start
-/// and then every [`AGENT_ROWS_PASS`]. A pass takes off the rows of an agent
-/// whose owner was recorded at sign-in, and retries a group an earlier pass
-/// could not change or republish. A failed pass is logged; the next one
-/// retries it. Runs for as long as the relay does.
+/// At start and then every [`AGENT_ROWS_PASS`]: brings every agent's recorded
+/// owner in line with its newest profile, then [`drop_agent_rows`] for every
+/// agent of the deployment's workspace. A pass repairs a profile side effect
+/// that failed, and retries a group an earlier pass could not change or
+/// republish. A failed pass is logged; the next one retries it. Runs for as
+/// long as the relay does.
 pub async fn keep_agent_rows_off(state: &Arc<AppState>) {
     let mut every = tokio::time::interval(AGENT_ROWS_PASS);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -90,6 +91,17 @@ pub async fn keep_agent_rows_off(state: &Arc<AppState>) {
                 continue;
             }
         };
+        // Owners first, so a key that gains one comes off the lists this pass.
+        match crate::handlers::side_effects::reconcile_profile_owners(&tenant, state).await {
+            Ok(0) => {}
+            Ok(count) => info!(
+                count,
+                "agents' recorded owners brought in line with their profiles"
+            ),
+            Err(e) => {
+                warn!(error = %e, "agents' owners not read from their profiles; retried by the next pass")
+            }
+        }
         match drop_agent_rows(&tenant, state, None).await {
             Ok(0) => {}
             Ok(count) => info!(count, "agents' own rows taken off the teams' lists"),

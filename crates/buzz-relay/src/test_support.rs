@@ -23,6 +23,27 @@ pub(crate) fn database_url() -> String {
         .unwrap_or_else(|_| DEFAULT_DATABASE_URL.to_owned())
 }
 
+/// Record `owner` as the person whose agent `agent` is, as storing the agent's
+/// bot profile naming `owner` does (SPEC §6.5): the copy every rule reads, for
+/// a test about a rule rather than about the profile. The periodic pass would
+/// clear it, since no profile is stored; tests of the pass store one.
+#[cfg(test)]
+pub(crate) async fn profile_names_owner(
+    db: &buzz_db::Db,
+    community: buzz_core::CommunityId,
+    agent: &[u8],
+    owner: &[u8],
+) {
+    for key in [agent, owner] {
+        db.ensure_user(buzz_db::Scope::Home(community), key)
+            .await
+            .expect("ensure user");
+    }
+    db.set_agent_owner_from_profile(buzz_db::Scope::Home(community), agent, Some(owner))
+        .await
+        .expect("record the owner the profile names");
+}
+
 #[cfg(test)]
 const CHILD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]

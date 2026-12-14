@@ -1424,6 +1424,24 @@ async fn release_with_clock(
         OwnerProvenance::NipOa if state.config.allow_nip_oa_auth => due_owner_pk,
         OwnerProvenance::NipOa | OwnerProvenance::None => None,
     };
+    // The owner proven at acceptance still has to be the one the agent's
+    // current profile names (SPEC §6.5): a schedule whose agent has since been
+    // handed to someone else, or to nobody, does not go out on its old owner.
+    if let (Some(owner), Ok(agent)) = (membership_owner, PublicKey::from_slice(&due.author)) {
+        use crate::api::relay_members::{link_agent_owner, OwnerLink};
+        match link_agent_owner(state, &tenant, &agent, &owner).await {
+            OwnerLink::Linked => {}
+            OwnerLink::Conflict => {
+                end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?;
+                return Ok(false);
+            }
+            OwnerLink::Unavailable => {
+                return Err(ReleaseDeferral::Other(
+                    "agent owner unavailable at release".to_string(),
+                ))
+            }
+        }
+    }
     let decision = crate::api::relay_members::check_relay_membership_authoritative(
         state,
         community,

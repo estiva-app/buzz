@@ -214,6 +214,16 @@ mod postgres_tests {
                 .map(|write| write.outcome)
                 .unwrap();
         }
+        // Each agent's profile names the owner its header shows (SPEC §6.5).
+        for (agent, person) in [(&member_agent, &member), (&rostered_agent, &stranger)] {
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community.id,
+                agent.public_key().as_bytes(),
+                person.public_key().as_bytes(),
+            )
+            .await;
+        }
         let (addr, server) = serve(&state).await;
 
         // While open, every socket is admitted, each agent with its owner.
@@ -276,10 +286,20 @@ mod postgres_tests {
             .map(|write| write.outcome)
             .unwrap();
         let (tagged, linked) = (nostr::Keys::generate(), nostr::Keys::generate());
+        // Each agent's profile names `member` as its owner (SPEC §6.5).
+        for agent in [&tagged, &linked] {
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community.id,
+                agent.public_key().as_bytes(),
+                member.public_key().as_bytes(),
+            )
+            .await;
+        }
         let (addr, server) = serve(&state).await;
 
-        // `linked` stores its owner link once, then reconnects without a tag,
-        // so only the stored link names its owner.
+        // `linked` signs in with its tag once, then reconnects without one,
+        // so only the stored owner names its owner.
         let mut first = admitted(addr, &host, &linked, Some(&nip_oa(&member, &linked))).await;
         first.close(None).await.unwrap();
         let mut linked_socket = admitted(addr, &host, &linked, None).await;

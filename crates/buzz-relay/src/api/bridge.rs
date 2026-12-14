@@ -1557,13 +1557,14 @@ async fn submit_event_authed(
 
     // Enforce relay membership (with plain NIP-OA fallback via x-auth-tag header).
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership(
+    let membership = super::relay_members::enforce_relay_membership_for_event(
         state,
         tenant,
         &pubkey_bytes,
         auth_tag,
         signed_auth_created_at,
         token_owner,
+        &event,
     )
     .await;
     if let Err(e) = caller.admit_member(membership) {
@@ -6673,11 +6674,12 @@ pub(crate) mod postgres_tests {
         (status, lines)
     }
 
-    /// Full NIP-98 sign-in on a closed relay with NIP-OA admission off: an
-    /// ownerless member agent's signed `/query` with a NIP-OA tag records its
-    /// owner; removing the owner removes the agent, whose next `/query` is
-    /// refused as a non-member. A tag naming another owner than the stored one
-    /// is refused as a mismatch, not as storage trouble.
+    /// Full NIP-98 sign-in on a closed relay with NIP-OA admission off: a
+    /// member agent whose profile names its owner signs a `/query` with that
+    /// owner's NIP-OA tag and is let in; removing the owner removes the agent,
+    /// whose next `/query` is refused as a non-member. A tag naming another
+    /// owner than the profile's is refused as a mismatch, not as storage
+    /// trouble.
     #[tokio::test(flavor = "current_thread")]
     #[ignore = "requires Postgres"]
     async fn signed_query_records_owner_and_cascades_on_closed_relay() {
@@ -6735,6 +6737,13 @@ pub(crate) mod postgres_tests {
             }
         };
 
+        crate::test_support::profile_names_owner(
+            &state.db,
+            community,
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await;
         let (status, _, _) = query(&agent).await;
         assert_eq!(status, axum::http::StatusCode::OK);
         assert!(state
@@ -6783,6 +6792,115 @@ pub(crate) mod postgres_tests {
             body.contains(crate::api::relay_members::OWNER_MISMATCH),
             "{body}"
         );
+    }
+
+    /// NOA-9: the owner header is a check against the agent's current profile,
+    /// never a source. With no profile stored, the agent's `/query` with a valid
+    /// header is refused; its own profile carrying the owner line gets in and
+    /// becomes the answer, after which the same `/query` passes. A profile
+    /// naming nobody clears it, and the first profile sent again admits
+    /// nothing.
+    /// Mutations: let the header record an owner again → the first `/query`
+    /// passes → RED; drop `carried_profile_names` → the first profile is
+    /// refused → RED; skip its newer-than-stored check → the re-sent profile
+    /// gets in → RED.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires Postgres"]
+    async fn the_owner_header_only_agrees_with_the_agents_profile() {
+        let mut state = (*nip_fi_off_test_state().await.expect("local Postgres")).clone();
+        {
+            let config = Arc::make_mut(&mut state.config);
+            config.require_relay_membership = true;
+            config.allow_nip_oa_auth = true;
+        }
+        let state = Arc::new(state);
+        let host = format!("owner-profile-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        let (owner, agent) = (Keys::generate(), Keys::generate());
+        buzz_db::relay_members::add_relay_member(
+            state.db.pool(),
+            community,
+            &owner.public_key().to_hex(),
+            "member",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("add owner");
+        let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
+            .expect("sign NIP-OA credential");
+        let request = |path: &'static str, body: Vec<u8>| {
+            let (state, host, agent, tag) =
+                (state.clone(), host.clone(), agent.clone(), tag.clone());
+            async move {
+                let mut headers =
+                    make_nip98_headers(&agent, &format!("https://{host}{path}"), "POST", &body);
+                headers.insert("x-auth-tag", tag.parse().expect("header value"));
+                let (status, _, body) =
+                    oneshot_request_full(state, "POST", path, &host, headers, &body).await;
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let now = nostr::Timestamp::now().as_secs();
+        let profile = |line: bool, ago: u64| {
+            let auth: Vec<String> = serde_json::from_str(&tag).expect("tag JSON");
+            let tags =
+                line.then(|| nostr::Tag::parse(auth.iter().map(String::as_str)).expect("auth tag"));
+            nostr::EventBuilder::new(nostr::Kind::Metadata, r#"{"name":"Claude","bot":true}"#)
+                .tags(tags)
+                .custom_created_at(nostr::Timestamp::from(now - ago))
+                .sign_with_keys(&agent)
+                .expect("sign profile")
+        };
+        let owned = || {
+            let (state, agent, owner) = (state.clone(), agent.clone(), owner.clone());
+            async move {
+                state
+                    .db
+                    .is_agent_owner(
+                        Scope::Home(community),
+                        agent.public_key().as_bytes(),
+                        owner.public_key().as_bytes(),
+                    )
+                    .await
+                    .expect("owner lookup")
+            }
+        };
+
+        let (status, body) = request("/query", QUERY_BODY.to_vec()).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body.contains(crate::api::relay_members::OWNER_MISMATCH),
+            "{body}"
+        );
+        assert!(!owned().await, "a header records no owner");
+
+        let first = profile(true, 30);
+        let (status, body) =
+            request("/events", serde_json::to_vec(&first).expect("profile JSON")).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(owned().await, "the profile is the answer");
+        let (status, body) = request("/query", QUERY_BODY.to_vec()).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+
+        let (status, body) = request(
+            "/events",
+            serde_json::to_vec(&profile(false, 20)).expect("profile JSON"),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(!owned().await, "a profile naming nobody clears it");
+
+        let (status, body) =
+            request("/events", serde_json::to_vec(&first).expect("profile JSON")).await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN, "{body}");
+        assert!(!owned().await, "an older profile sent again admits nothing");
     }
 
     fn assert_one_auth_line(
@@ -7107,6 +7225,19 @@ pub(crate) mod postgres_tests {
         let (owner, agent, human) = (Keys::generate(), Keys::generate(), Keys::generate());
         let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
             .expect("sign NIP-OA credential");
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        crate::test_support::profile_names_owner(
+            &state.db,
+            community,
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await;
         let mentions = serde_json::to_vec(&serde_json::json!([
             {"kinds": [1], "#p": [agent.public_key().to_hex()], "limit": 1}
         ]))
@@ -8396,11 +8527,19 @@ pub(crate) mod postgres_tests {
             state.nip_fi_verifier = Some(Arc::new(handler_test_verifier_for(token_class)));
             let state = Arc::new(state);
             let host = format!("agent-typ-{}.local", uuid::Uuid::new_v4().simple());
-            state
+            let community = state
                 .db
                 .ensure_configured_community(Scope::Fleet, &host)
                 .await
-                .expect("ensure community");
+                .expect("ensure community")
+                .id;
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                agent.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             let body = br#"[{"kinds":[1],"limit":1}]"#.as_slice();
             let mut headers =
                 make_nip98_headers(&agent, &format!("https://{host}/query"), "POST", body);
@@ -8421,9 +8560,10 @@ pub(crate) mod postgres_tests {
 
     /// The owner of an agent's verified token decides HTTP admission, and
     /// every refusal is NIP-FI's fixed denial on `/query` (bridge),
-    /// `/buzz/v1/me/activity` and git `info/refs`: an owner other than the stored one, a banned
-    /// owner, and a failed owner-link write. The body never shows which step
-    /// refused or that a stored owner exists.
+    /// `/buzz/v1/me/activity` and git `info/refs`: an owner other than the one
+    /// the agent's profile names, a banned owner, and an agent whose profile
+    /// names nobody. The body never shows which step refused or that a stored
+    /// owner exists.
     /// The admitted token-only `/query` counts as an `agent` read, and the
     /// refused ones count nothing.
     /// Mutations: return the relay's own body for token-owner refusals in
@@ -8445,7 +8585,7 @@ pub(crate) mod postgres_tests {
         state.nip_fi_verifier = Some(Arc::new(handler_test_verifier()));
         let state = Arc::new(state);
 
-        for case in ["admitted", "conflict", "banned", "link_failure"] {
+        for case in ["admitted", "conflict", "banned", "unnamed"] {
             let host = format!("token-owner-{case}-{}.local", uuid::Uuid::new_v4().simple());
             let community = state
                 .db
@@ -8466,7 +8606,15 @@ pub(crate) mod postgres_tests {
                 .await
                 .map(|write| write.outcome)
                 .expect("add owner");
-            let suffix = uuid::Uuid::new_v4().simple().to_string();
+            if matches!(case, "admitted" | "banned") {
+                crate::test_support::profile_names_owner(
+                    &state.db,
+                    community,
+                    agent.public_key().as_bytes(),
+                    owner.public_key().as_bytes(),
+                )
+                .await;
+            }
             match case {
                 "conflict" => {
                     let prior = Keys::generate();
@@ -8501,22 +8649,8 @@ pub(crate) mod postgres_tests {
                         .await
                         .expect("ban owner");
                 }
-                "link_failure" => {
-                    // Owner-link writes fail for this community only.
-                    let community = *community.as_uuid();
-                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                        "CREATE FUNCTION fail_owner_link_{suffix}() RETURNS trigger AS $$ BEGIN \
-                           IF NEW.community_id = '{community}' THEN \
-                             RAISE EXCEPTION 'owner link unavailable'; END IF; \
-                           RETURN NEW; END $$ LANGUAGE plpgsql; \
-                         CREATE TRIGGER fail_owner_link_{suffix} \
-                           BEFORE UPDATE OF agent_owner_pubkey ON users \
-                           FOR EACH ROW EXECUTE FUNCTION fail_owner_link_{suffix}();"
-                    )))
-                    .execute(state.db.pool())
-                    .await
-                    .expect("install owner-link failure trigger");
-                }
+                // "unnamed": no profile names anyone, so the token's owner is
+                // not the agent's (SPEC §6.5).
                 _ => {}
             }
 
@@ -8552,15 +8686,6 @@ pub(crate) mod postgres_tests {
                 outcomes.push((path, status, headers, body));
             }
 
-            if case == "link_failure" {
-                let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                    "DROP TRIGGER fail_owner_link_{suffix} ON users; \
-                     DROP FUNCTION fail_owner_link_{suffix}();"
-                )))
-                .execute(state.db.pool())
-                .await;
-            }
-
             for (path, status, headers, body) in outcomes {
                 let (expected_status, expected_body) = match case {
                     "admitted" => {
@@ -8573,10 +8698,6 @@ pub(crate) mod postgres_tests {
                         assert_eq!(status, expected, "{case} {path}: {body:?}");
                         continue;
                     }
-                    "link_failure" => (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "authorization unavailable\n",
-                    ),
                     _ => (StatusCode::FORBIDDEN, "authorization denied\n"),
                 };
                 assert_eq!(
@@ -8665,6 +8786,15 @@ pub(crate) mod postgres_tests {
                     .await
                     .map(|write| write.outcome)
                     .expect("add member");
+            }
+            if case != "conflict" {
+                crate::test_support::profile_names_owner(
+                    &state.db,
+                    community,
+                    agent.public_key().as_bytes(),
+                    owner.public_key().as_bytes(),
+                )
+                .await;
             }
             if case == "conflict" {
                 let other = Keys::generate().public_key();
@@ -8933,6 +9063,13 @@ pub(crate) mod postgres_tests {
                     .await
                     .map(|write| write.outcome)
                     .expect("add owner");
+                crate::test_support::profile_names_owner(
+                    &state.db,
+                    community,
+                    agent.public_key().as_bytes(),
+                    owner.public_key().as_bytes(),
+                )
+                .await;
 
                 let (arrived, release) = arm(community);
                 let db = state.db.clone();
@@ -9092,6 +9229,13 @@ pub(crate) mod postgres_tests {
                 .await
                 .map(|write| write.outcome)
                 .expect("add owner");
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                agent.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             let author = if token { &agent } else { &owner };
 
             if refusal == "timeout" {
@@ -12102,10 +12246,12 @@ pub(crate) mod postgres_tests {
         fx.drop().await;
     }
 
-    /// HTTP agents reach `materialize_nip_oa_owner` on every request. Once the
-    /// owner link is confirmed in `observer_owner_cache` the call writes
-    /// nothing: the link is set once and never cleared.
-    /// Mutation: drop the cache short-circuit → the agent row is recreated → RED.
+    /// HTTP agents reach `materialize_nip_oa_owner` on every request. It only
+    /// checks the owner against the one the agent's profile names, refusing
+    /// an agent whose profile names nobody; once confirmed in
+    /// `observer_owner_cache` it reads nothing.
+    /// Mutation: drop the cache short-circuit → the second call reads the
+    /// removed row → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn known_owner_link_skips_materialize_writes() {
@@ -12127,39 +12273,37 @@ pub(crate) mod postgres_tests {
                 &state, &tenant, &agent_key, &owner,
             )
         };
-        let agent_rows = || async {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM users WHERE community_id = $1 AND pubkey = $2",
-            )
-            .bind(tenant.community().as_uuid())
-            .bind(agent_key.to_bytes().as_slice())
-            .fetch_one(state.db.pool())
-            .await
-            .unwrap()
-        };
+        assert!(!materialize().await, "a profile naming nobody refuses");
+        crate::test_support::profile_names_owner(
+            &state.db,
+            tenant.community(),
+            agent_key.as_bytes(),
+            owner.as_bytes(),
+        )
+        .await;
+        assert!(materialize().await, "the profile's owner is confirmed");
 
-        assert!(materialize().await, "first call records the link");
-        assert_eq!(agent_rows().await, 1);
-
-        // Remove the row behind the cache's back: a call that still wrote
-        // would recreate it.
+        // Remove the row behind the cache's back: a call that still read
+        // would find no owner.
         sqlx::query("DELETE FROM users WHERE community_id = $1 AND pubkey = $2")
             .bind(tenant.community().as_uuid())
             .bind(agent_key.to_bytes().as_slice())
             .execute(state.db.pool())
             .await
             .unwrap();
-        assert!(materialize().await, "a known link is still confirmed");
-        assert_eq!(agent_rows().await, 0, "a known link writes nothing");
+        assert!(
+            materialize().await,
+            "a known link is confirmed from the cache"
+        );
     }
 
-    /// On a closed relay with NIP-OA admission off, an ownerless member agent's
-    /// `POST /events` with a NIP-OA tag records its owner; removing the owner
-    /// then removes the agent, and its next request is refused. A tag naming
-    /// another owner than the stored one cannot be recorded, so that request
-    /// is refused and its event is not stored.
-    /// Mutation: drop the recording step from the shared HTTP admission →
-    /// the owner stays unrecorded → RED.
+    /// On a closed relay with NIP-OA admission off, a member agent whose
+    /// profile names its owner is admitted on `POST /events` with that owner's
+    /// NIP-OA tag; removing the owner then removes the agent, and its next
+    /// request is refused. A tag naming another owner than the profile's is
+    /// refused and its event is not stored.
+    /// Mutation: skip the owner check in the shared HTTP admission → the
+    /// conflicting tag is admitted → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn closed_relay_http_records_owner_and_refuses_on_link_failure() {
@@ -12245,8 +12389,19 @@ pub(crate) mod postgres_tests {
             }
         };
 
+        assert!(
+            !submit(&agent, &owner).await,
+            "a header its profile does not back is refused"
+        );
+        crate::test_support::profile_names_owner(
+            &state.db,
+            tenant.community(),
+            agent.public_key().as_bytes(),
+            owner.public_key().as_bytes(),
+        )
+        .await;
         assert!(submit(&agent, &owner).await, "the member agent is admitted");
-        assert!(owns(&agent, &owner).await, "its owner is recorded");
+        assert!(owns(&agent, &owner).await, "its owner is the profile's");
         buzz_db::relay_members::remove_relay_member(
             state.db.pool(),
             tenant.community(),
@@ -12286,13 +12441,13 @@ pub(crate) mod postgres_tests {
         );
     }
 
-    /// An agent socket admitted with no owner, then linked to its owner by a
-    /// later `POST /events` carrying NIP-OA, closes when the owner is banned
-    /// or removed even though the owner-to-agent lookup fails: recording the
-    /// owner made the ownerless sockets reconnect. The same agent's socket in
-    /// another community stays up.
-    /// Mutation: drop `disconnect_unowned_agent_clusterwide` from
-    /// `materialize_nip_oa_owner` → the agent's sockets stay open → RED.
+    /// An agent socket admitted with no owner, then given one by a later
+    /// profile naming it, is closed when the owner is banned or removed even
+    /// though the owner-to-agent lookup fails: recording the owner made the
+    /// agent's sockets reconnect. The same agent's socket in another community
+    /// stays up.
+    /// Mutation: drop `agent_owner_changed_clusterwide` from
+    /// `record_profile_owner` → the agent's sockets stay open → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn late_owner_link_closes_ownerless_agent_sockets_on_owner_revoke() {
@@ -12391,32 +12546,18 @@ pub(crate) mod postgres_tests {
             let (audio, _g1) = bound(tenant.community());
             let (elsewhere, _g2) = bound(other.community());
 
-            // The real HTTP submit path records the owner from `x-auth-tag`.
-            let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
-                .expect("sign NIP-OA credential");
-            let mut headers = HeaderMap::new();
-            headers.insert("x-auth-tag", auth_tag.parse().expect("header value"));
-            let event = EventBuilder::new(Kind::TextNote, "linked")
-                .sign_with_keys(&agent)
-                .expect("sign event");
-            let _ = submit_event_authed(
-                &state,
-                &tenant,
-                &headers,
-                serde_json::to_vec(&event).expect("event json").as_slice(),
-                &mut ProvenCaller {
-                    pubkey: agent.public_key(),
-                    event_id_bytes: fresh_nip98_event_id_bytes(),
-                    signed_at: Some(nostr::Timestamp::now().as_secs()),
-                    token_owner: None,
-                    issuer: None,
-                    deferred_nip_fi_inputs: None,
-                    slot: AccessSlot::default(),
-                    admitted_agent: None,
-                },
-                None,
-            )
-            .await;
+            // A stored profile naming the owner records it through this step.
+            assert!(
+                super::super::relay_members::record_profile_owner(
+                    &state,
+                    &tenant,
+                    &agent.public_key(),
+                    Some(&owner.public_key()),
+                )
+                .await
+                .expect("record the profile's owner"),
+                "{action}: the owner is new"
+            );
             assert!(
                 state
                     .db
@@ -12427,7 +12568,7 @@ pub(crate) mod postgres_tests {
                     )
                     .await
                     .expect("owner lookup"),
-                "{action}: the HTTP request recorded the owner"
+                "{action}: the profile's owner is recorded"
             );
 
             let owner_hex = owner.public_key().to_hex();
@@ -12500,6 +12641,84 @@ pub(crate) mod postgres_tests {
                 .execute(&admin)
                 .await;
         }
+    }
+
+    /// An agent's sockets that are already open close when a newer profile
+    /// hands it to another person or to nobody (SPEC §6.5), so nothing it
+    /// admitted on the old owner keeps running; another key's socket stays,
+    /// and a profile that changes nothing closes nothing.
+    /// Mutation: drop `agent_owner_changed_clusterwide` from
+    /// `record_profile_owner` → the open sockets survive → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_owner_change_closes_the_agents_open_sockets() {
+        use crate::state::CommunityConnectionControl;
+        use tokio_util::sync::CancellationToken;
+
+        let state = bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let host = format!("owner-change-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        let tenant = TenantContext::resolved(community, &host);
+        let (first, second, agent, bystander) = (
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+        );
+        let open = |key: &Keys| {
+            let control = CommunityConnectionControl::new(CancellationToken::new());
+            control.bind_pubkey(key.public_key().to_bytes());
+            let guard = state.community_connections.register(
+                uuid::Uuid::new_v4(),
+                tenant.community(),
+                control.clone(),
+            );
+            (control, guard)
+        };
+        let record = |owner: Option<&Keys>| {
+            let state = Arc::clone(&state);
+            let tenant = tenant.clone();
+            let agent = agent.public_key();
+            let owner = owner.map(Keys::public_key);
+            async move {
+                super::super::relay_members::record_profile_owner(
+                    &state,
+                    &tenant,
+                    &agent,
+                    owner.as_ref(),
+                )
+                .await
+                .expect("record the profile's owner")
+            }
+        };
+        assert!(record(Some(&first)).await, "the first owner is new");
+
+        let (other, _other_guard) = open(&bystander);
+        for (next, what) in [(Some(&second), "another person"), (None, "nobody")] {
+            let (socket, _guard) = open(&agent);
+            assert!(record(next).await, "{what}: the owner changes");
+            assert!(
+                socket.cancellation_token().is_cancelled(),
+                "{what}: the agent's open socket closes"
+            );
+        }
+        let (socket, _guard) = open(&agent);
+        assert!(!record(None).await, "the same answer again changes nothing");
+        assert!(
+            !socket.cancellation_token().is_cancelled(),
+            "an unchanged owner closes nothing"
+        );
+        assert!(
+            !other.cancellation_token().is_cancelled(),
+            "another key's socket stays"
+        );
     }
 
     /// Two members' identical profile lookups on `POST /query` take the rows

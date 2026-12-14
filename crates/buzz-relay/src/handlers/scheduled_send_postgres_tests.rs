@@ -825,6 +825,14 @@ async fn ws_live_connection_propagates_admission_time_fences_past_until_disconne
     .expect("compute narrow auth tag");
     let narrow_tag = buzz_sdk::nip_oa::parse_auth_tag(&narrow_tag_json).expect("parse tag");
     let agent_token = mint_login(&agent, Some(&owner));
+    // The token's owner agrees with the one the agent's profile names.
+    crate::test_support::profile_names_owner(
+        &b.f.state.db,
+        b.f.tenant.community(),
+        agent.public_key().as_bytes(),
+        owner.public_key().as_bytes(),
+    )
+    .await;
     let mut agent_socket = connect_and_auth(&agent, &agent_token, Some(narrow_tag)).await;
 
     let agent_msg = signed(

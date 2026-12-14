@@ -1858,13 +1858,18 @@ pub struct AppState {
         Arc<crate::handlers::coalesced_refresh::CoalescedRefresh<(CommunityId, Vec<u8>)>>,
     /// Cache for observer agent-owner authorization (kind 24200).
     /// Key: (community_id, agent_pubkey_bytes, owner_pubkey_bytes). Value: is_owner.
-    /// `agent_owner_pubkey` is immutable inside one community, so a long TTL
-    /// (5 min) is safe once the community label is part of the key.
-    /// Prevents repeated DB lookups from bursty observer traffic, and lets
-    /// `materialize_nip_oa_owner` skip its writes for a known mapping. Sized
-    /// for every concurrently active agent so per-request HTTP agents hit.
+    /// `agent_owner_pubkey` follows the agent's newest profile; a change evicts
+    /// the agent's entries on every pod
+    /// ([`Self::agent_owner_changed_clusterwide`]), so the 5 min TTL only bounds
+    /// a lost eviction. Prevents repeated DB lookups from bursty observer
+    /// traffic and per-request HTTP agents. Sized for every concurrently
+    /// active agent.
     #[allow(clippy::type_complexity)]
     pub observer_owner_cache: Arc<moka::sync::Cache<(CommunityId, Vec<u8>, Vec<u8>), bool>>,
+    /// Bumped by every eviction of owner answers on this pod. A lookup keeps
+    /// its answer only if no eviction ran while it read, so a read that
+    /// started before an owner change cannot put the former owner back.
+    pub owner_answers_epoch: Arc<AtomicU64>,
     /// Cache for the `author_type` metric label on the ingest path.
     /// Key: (community_id, author pubkey bytes). Value: is_agent
     /// (`users.agent_owner_pubkey IS NOT NULL`). The mapping is
@@ -2214,8 +2219,10 @@ impl AppState {
                 moka::sync::Cache::builder()
                     .max_capacity(100_000)
                     .time_to_live(std::time::Duration::from_secs(300))
+                    .support_invalidation_closures()
                     .build(),
             ),
+            owner_answers_epoch: Arc::new(AtomicU64::new(0)),
             author_type_cache: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(10_000)
@@ -2822,6 +2829,39 @@ impl AppState {
         )
     }
 
+    /// The relay recorded another owner for `agent`, or none, from its newest
+    /// profile (SPEC §6.5). On every pod: forget the cached answers about it,
+    /// and close every socket it holds in `tenant`'s community, owned or not,
+    /// since each carries the owner it was admitted with. Its restriction rows
+    /// are cached with the former owner's, so the community's rows are dropped
+    /// too. The agent reconnects and is judged by its new owner, or by none.
+    pub fn agent_owner_changed_clusterwide(&self, tenant: &TenantContext, agent: &[u8]) -> usize {
+        self.invalidate_restrictions(tenant);
+        self.disconnect_clusterwide(
+            tenant,
+            agent,
+            &"0".repeat(64),
+            "auth-required: agent owner changed; reconnect",
+            false,
+        )
+    }
+
+    /// Forget the cached owner answers about `pubkey` in `community`. Run on
+    /// every pod by each clusterwide disconnect of the key, so an owner change
+    /// reaches every pod's caches with its sockets.
+    fn forget_owner_answers(&self, community: CommunityId, pubkey: &[u8]) {
+        self.owner_answers_epoch.fetch_add(1, Ordering::SeqCst);
+        self.author_type_cache
+            .invalidate(&(community, pubkey.to_vec()));
+        let pubkey = pubkey.to_vec();
+        if let Err(e) = self
+            .observer_owner_cache
+            .invalidate_entries_if(move |(c, agent, _), _| *c == community && *agent == pubkey)
+        {
+            tracing::warn!(error = %e, "owner answers not evicted; they expire with their TTL");
+        }
+    }
+
     fn disconnect_clusterwide(
         &self,
         tenant: &TenantContext,
@@ -2830,6 +2870,7 @@ impl AppState {
         reason: &str,
         unowned_only: bool,
     ) -> usize {
+        self.forget_owner_answers(tenant.community(), pubkey);
         let closed = self.disconnect_pubkey_local(
             tenant.community(),
             pubkey,
@@ -2996,6 +3037,7 @@ impl AppState {
                         reason,
                         unowned_only,
                     } => {
+                        self.forget_owner_answers(scoped.community_id, &pubkey);
                         self.disconnect_pubkey_local(
                             scoped.community_id,
                             &pubkey,

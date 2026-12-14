@@ -244,7 +244,9 @@ mod postgres_tests {
             )
             .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert_eq!(read_json(response).await["error"], "invite_restricted");
+            // A person's agent never claims a seat (SPEC §2.1).
+            let refusal = read_json(response).await["error"].to_string();
+            assert!(refusal.contains("agent-not-member"), "{refusal}");
             assert_eq!(users(&state, community).await, before);
         }
     }

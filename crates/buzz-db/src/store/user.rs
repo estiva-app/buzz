@@ -416,6 +416,83 @@ async fn set_agent_owner_with_operation(
     Ok(true)
 }
 
+/// Make an agent's recorded owner the one its newest profile names: set it,
+/// replace a different one, or clear it when `owner_pubkey` is `None`.
+///
+/// This is the only production writer of `agent_owner_pubkey` (SPEC §6.5, *The
+/// owner on the agent's profile*); sign-in, tokens and every other path only
+/// check that they agree with it. A set or a replace revokes the agent's
+/// restricted invites, as a first link does, and every change re-queues the
+/// agent's messages for search, which sorts authors into people and agents
+/// by this column.
+///
+/// Returns the owner recorded before, `Some(previous)`, when the column
+/// changed, and `None` when it already held `owner_pubkey`. Returns
+/// `DbError::NotFound` if the agent is not in the users table, or if
+/// `owner_pubkey` is given and is not.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+pub async fn set_agent_owner_from_profile(
+    pool: &PgPool,
+    community_id: CommunityId,
+    agent_pubkey: &[u8],
+    owner_pubkey: Option<&[u8]>,
+) -> Result<Option<Option<Vec<u8>>>> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community_id,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community_id).await?;
+    // The same lock order as a first link: admission, the agent row, the owner.
+    let locked: Option<Option<Vec<u8>>> = sqlx::query_scalar(
+        "SELECT agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND pubkey = $2 FOR NO KEY UPDATE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(agent_pubkey)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(previous) = locked else {
+        return Err(crate::error::DbError::NotFound(
+            "agent pubkey not found in users table".into(),
+        ));
+    };
+    if previous.as_deref() == owner_pubkey {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    if let Some(owner) = owner_pubkey {
+        crate::store::reference_check::require_user(
+            tx.conn(),
+            community_id,
+            owner,
+            "agent owner user",
+        )
+        .await?;
+    }
+    sqlx::query("UPDATE users SET agent_owner_pubkey = $1 WHERE community_id = $2 AND pubkey = $3")
+        .bind(owner_pubkey)
+        .bind(community_id.as_uuid())
+        .bind(agent_pubkey)
+        .execute(tx.conn())
+        .await?;
+    if let Some(owner) = owner_pubkey {
+        crate::relay_invite::revoke_restricted_agent_invites(
+            tx.conn(),
+            community_id,
+            agent_pubkey,
+            owner,
+        )
+        .await?;
+    }
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community_id, agent_pubkey)
+        .await?;
+    tx.commit().await?;
+    Ok(Some(previous))
+}
+
 /// Get the channel_add_policy and agent_owner_pubkey for a user.
 /// Returns None if the pubkey is not in the users table.
 /// Returns Some((policy_str, owner_bytes_or_none)) if found.
@@ -478,6 +555,23 @@ pub async fn get_agent_channel_policies(
             let owner: Option<Vec<u8>> = r.try_get("agent_owner_pubkey").unwrap_or(None);
             Ok((pubkey, (policy, owner)))
         })
+        .collect()
+}
+
+/// Every agent of one community with a recorded owner, as `(agent, owner)`.
+pub async fn list_agent_owners(
+    pool: &PgPool,
+    community_id: CommunityId,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let rows = sqlx::query(
+        "SELECT pubkey, agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND agent_owner_pubkey IS NOT NULL",
+    )
+    .bind(community_id.as_uuid())
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|r| Ok((r.try_get("pubkey")?, r.try_get("agent_owner_pubkey")?)))
         .collect()
 }
 
@@ -706,6 +800,28 @@ impl Db {
         crate::user::search_users(&self.pool, community_id, query, limit).await
     }
 
+    /// Make an agent's recorded owner the one its newest profile names
+    /// ([`crate::user::set_agent_owner_from_profile`]).
+    ///
+    /// Scope: [`Scope::Home`]. A cross-scope write when it changes the owner:
+    /// it queues every searchable event the agent has authored for reindex.
+    #[datastore_span(name = "set_agent_owner_from_profile", system = "postgresql")]
+    pub async fn set_agent_owner_from_profile(
+        &self,
+        scope: Scope,
+        agent_pubkey: &[u8],
+        owner_pubkey: Option<&[u8]>,
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        let community_id = scope.home_key()?;
+        crate::user::set_agent_owner_from_profile(
+            &self.pool,
+            community_id,
+            agent_pubkey,
+            owner_pubkey,
+        )
+        .await
+    }
+
     /// Atomically set agent owner — only if no owner is currently assigned.
     /// Returns Ok(true) if set, Ok(false) if an owner already exists.
     ///
@@ -771,6 +887,15 @@ impl Db {
     ) -> Result<std::collections::HashMap<Vec<u8>, AgentChannelPolicy>> {
         let community_id = scope.home_key()?;
         crate::user::get_agent_channel_policies(&self.pool, community_id, pubkeys).await
+    }
+
+    /// Every agent of one community with a recorded owner, as `(agent, owner)`.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "list_agent_owners", system = "postgresql")]
+    pub async fn list_agent_owners(&self, scope: Scope) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let community_id = scope.home_key()?;
+        crate::user::list_agent_owners(&self.pool, community_id).await
     }
 
     /// List the agents owned by `owner_pubkey` in one community.

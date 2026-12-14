@@ -689,6 +689,57 @@ async fn an_agents_schedule_is_sent_and_ends_with_its_owners_ban() {
     );
 }
 
+/// A schedule its agent made on its owner's word goes out only while the
+/// agent's profile still names that owner (SPEC §6.5): sent while it does,
+/// and once a newer profile names nobody, the pending send ends
+/// `failed:not_permitted` and posts nothing.
+/// Mutation: let `OwnerLink::Conflict` through in `release_one` → RED (the
+/// second message is sent).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_agents_schedule_ends_when_its_profile_stops_naming_its_owner() {
+    let b = bench().await;
+    let owner = Keys::generate();
+    let agent = b.author.public_key();
+    crate::test_support::profile_names_owner(
+        &b.f.state.db,
+        b.f.tenant.community(),
+        agent.as_bytes(),
+        owner.public_key().as_bytes(),
+    )
+    .await;
+    let admission = crate::handlers::ingest::DeferredActionAdmission {
+        nip_fi: Some(crate::handlers::ingest::DeferredNipFi::from_assertion(
+            &buzz_auth::VerifiedAssertion::new_for_test(agent)
+                .with_owner_for_test(owner.public_key()),
+            None,
+            Some((b.now, 0)),
+        )),
+        nip_oa_auth_tag: None,
+        admitted_owner: Some(owner.public_key().to_bytes()),
+    };
+    let due = b.now + 3600;
+    let kept = note(&b, b.channel, due, "while its profile names its person", &[]);
+    let dropped = note(&b, b.channel, due + 60, "after it names nobody", &[]);
+    let kept_address = schedule_with_deferred(&b, &kept, Some(admission.clone())).await;
+    let dropped_address = schedule_with_deferred(&b, &dropped, Some(admission)).await;
+
+    pass(&b.f.state, due).await;
+    assert_eq!(outcome(&b, &kept_address).await, sent(&kept));
+    crate::api::relay_members::record_profile_owner(&b.f.state, &b.f.tenant, &agent, None)
+        .await
+        .expect("the profile names nobody");
+    pass(&b.f.state, due + 60).await;
+    assert_eq!(
+        outcome(&b, &dropped_address).await,
+        Some("failed:not_permitted".to_string())
+    );
+    assert_eq!(
+        stored(&b, &[&kept, &dropped]).await,
+        [kept.id.to_hex()]
+    );
+}
+
 /// NIP-SL §Release: removing a direct member or an agent's stored owner from
 /// `relay_members`, or removing an author from `pubkey_allowlist`, ends the
 /// pending send as `failed/not_permitted` at release time instead of posting.

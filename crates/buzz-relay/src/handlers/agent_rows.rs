@@ -65,14 +65,75 @@ pub async fn drop_agent_rows(
     Ok(published)
 }
 
+/// Take a person's own agent's seat of its own off the company's roster, or
+/// only `agent`'s when one is named (SPEC §2.1: an agent is in the company
+/// because its person is, with no entry of its own). A key whose seat came
+/// before the relay knew whose agent it is would otherwise keep it, and could
+/// drop its profile's owner line to stay when its person is removed. The
+/// community owner's seat is kept, as no removal takes it. A seat that fails
+/// is logged and taken by the next pass. Returns how many seats were taken off.
+///
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
+pub async fn drop_agent_seats(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    agent: Option<&[u8]>,
+) -> anyhow::Result<usize> {
+    use buzz_db::relay_members::RemoveResult;
+    let scope = || buzz_db::Scope::Home(tenant.community());
+    let agents: std::collections::HashSet<Vec<u8>> = state
+        .db
+        .list_agent_owners(scope())
+        .await?
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    let relay = state.relay_keypair.public_key().to_hex();
+    let cause = "0".repeat(64);
+    let mut dropped = 0;
+    for seat in state.db.list_relay_members(scope()).await? {
+        let Ok(key) = hex::decode(&seat.pubkey) else {
+            continue;
+        };
+        if seat.role == "owner"
+            || !agents.contains(&key)
+            || agent.is_some_and(|named| named != key.as_slice())
+        {
+            continue;
+        }
+        match crate::handlers::relay_admin::remove_member(
+            tenant,
+            state,
+            &seat.pubkey,
+            crate::handlers::relay_admin::RemoveAs::Owner,
+            &relay,
+            &cause,
+            false,
+        )
+        .await
+        {
+            Ok(RemoveResult::Removed) => {
+                info!(agent = %seat.pubkey, role = %seat.role, "agent's own seat taken off the company roster");
+                dropped += 1;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(agent = %seat.pubkey, error = ?e, "agent's own seat not taken off the company roster; retried at the next pass")
+            }
+        }
+    }
+    Ok(dropped)
+}
+
 /// How often [`keep_agent_rows_off`] passes over the deployment's workspace.
 pub const AGENT_ROWS_PASS: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// [`drop_agent_rows`] for every agent of the deployment's workspace, at start
-/// and then every [`AGENT_ROWS_PASS`]. A pass takes off the rows of an agent
-/// whose owner was recorded at sign-in, and retries a group an earlier pass
-/// could not change or republish. A failed pass is logged; the next one
-/// retries it. Runs for as long as the relay does.
+/// At start and then every [`AGENT_ROWS_PASS`]: brings every agent's recorded
+/// owner in line with its newest profile, then [`drop_agent_rows`] for every
+/// agent of the deployment's workspace. A pass repairs a profile side effect
+/// that failed, and retries a group an earlier pass could not change or
+/// republish. A failed pass is logged; the next one retries it. Runs for as
+/// long as the relay does.
 pub async fn keep_agent_rows_off(state: &Arc<AppState>) {
     let mut every = tokio::time::interval(AGENT_ROWS_PASS);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -90,6 +151,24 @@ pub async fn keep_agent_rows_off(state: &Arc<AppState>) {
                 continue;
             }
         };
+        // Owners first, so a key that gains one comes off the lists this pass.
+        match crate::handlers::side_effects::reconcile_profile_owners(&tenant, state).await {
+            Ok(0) => {}
+            Ok(count) => info!(
+                count,
+                "agents' recorded owners brought in line with their profiles"
+            ),
+            Err(e) => {
+                warn!(error = %e, "agents' owners not read from their profiles; retried by the next pass")
+            }
+        }
+        match drop_agent_seats(&tenant, state, None).await {
+            Ok(0) => {}
+            Ok(count) => info!(count, "agents' own seats taken off the company roster"),
+            Err(e) => {
+                warn!(error = %e, "agents' own seats not read; retried by the next pass")
+            }
+        }
         match drop_agent_rows(&tenant, state, None).await {
             Ok(0) => {}
             Ok(count) => info!(count, "agents' own rows taken off the teams' lists"),

@@ -211,10 +211,7 @@ pub(crate) async fn token_owner_denial(
         };
         return Some((denial.class, reason));
     }
-    // No stored owner yet: enforce would link this one.
-    let link = crate::api::relay_members::stored_owner_link(state, community, &agent, &owner)
-        .await
-        .unwrap_or(crate::api::relay_members::OwnerLink::Linked);
+    let link = crate::api::relay_members::stored_owner_link(state, community, &agent, &owner).await;
     let reason = match link {
         crate::api::relay_members::OwnerLink::Conflict => "not_stored_owner",
         _ => "owner_link_unavailable",
@@ -403,9 +400,10 @@ pub(crate) async fn admitted_owner(
     }
 }
 
-/// Refusal when a proven agent's owner link cannot be recorded. Without the
-/// link, revoking the owner cannot find the agent's live sockets.
-pub(crate) const OWNER_LINK_ERROR: &str = "error: internal error recording agent owner";
+/// Refusal when a proven agent's owner cannot be checked against the one its
+/// profile names. Unchecked, revoking the owner might not find the agent's
+/// live sockets.
+pub(crate) const OWNER_LINK_ERROR: &str = "error: internal error checking agent owner";
 
 /// Socket refusal for an owner link that did not land. A different stored
 /// owner is `authorization denied` only for a NIP-FI token owner; for NIP-OA
@@ -417,14 +415,17 @@ pub(crate) fn owner_link_denial(
     use crate::api::relay_members::OwnerLink;
     match link {
         OwnerLink::Linked => None,
-        OwnerLink::Conflict if token_owner => Some(AdmissionDenial {
+        // The owner shown is not the one the agent's current profile names
+        // (SPEC §6.5): a permanent refusal, whether it came from a header or a
+        // token.
+        OwnerLink::Conflict => Some(AdmissionDenial {
             metric: "agent_owner_mismatch",
             reason: crate::api::relay_members::OWNER_MISMATCH,
             outcome: AuthOutcome::NotRelayMember,
             class: buzz_auth::DenialClass::AuthorizationDenied,
-            owner_reason: Some("not_stored_owner"),
+            owner_reason: token_owner.then_some("not_stored_owner"),
         }),
-        OwnerLink::Conflict | OwnerLink::Unavailable => Some(AdmissionDenial {
+        OwnerLink::Unavailable => Some(AdmissionDenial {
             metric: "agent_owner_link_error",
             reason: OWNER_LINK_ERROR,
             outcome: AuthOutcome::RelayMembershipCheckError,
@@ -2217,10 +2218,16 @@ mod tests {
                         .as_deref(),
                     );
                     let owner_bytes = owner.public_key().to_bytes();
+                    // The owner the agent's profile names (SPEC §6.5): Off
+                    // admits an AUTH whose NIP-OA tag agrees with it, or an
+                    // untagged one whose stored owner is not banned.
                     let stored = match case {
+                        Case::CleanOwner => Some(owner.public_key()),
+                        Case::BannedOwner => None,
                         Case::OtherStoredOwner => Some(Keys::generate().public_key()),
-                        Case::NipOaOwnerStored => Some(nip_oa.public_key()),
-                        _ => None,
+                        Case::NipOaOwnerStored | Case::BannedOwnerWithCleanNipOa => {
+                            Some(nip_oa.public_key())
+                        }
                     };
                     if matches!(case, Case::BannedOwner | Case::BannedOwnerWithCleanNipOa) {
                         state
@@ -2425,7 +2432,8 @@ mod tests {
                                 }
                             };
                             match case {
-                                Case::Clean => {}
+                                // The agent's profile names its token owner.
+                                Case::Clean => link(owner.public_key()).await,
                                 Case::BannedTokenOwner => ban(owner.public_key()).await,
                                 Case::StoredOwnerBanned => {
                                     link(owner.public_key()).await;
@@ -2628,11 +2636,10 @@ mod tests {
         }
 
         /// An owner ban landing after AUTH's first checks but before its final
-        /// check refuses the agent's sign-in, yet the verified owner stays
-        /// recorded: the accepted late-refusal rule. Paused at the AUTH commit
-        /// hook, so no timing sleeps.
-        /// Mutation: skip the owner write on this path → the owner is not
-        /// recorded → RED; drop `final_admission_denial` → admitted → RED.
+        /// check refuses the agent's sign-in, and the owner its profile names
+        /// stays recorded: the accepted late-refusal rule. Paused at the AUTH
+        /// commit hook, so no timing sleeps.
+        /// Mutation: drop `final_admission_denial` → admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn late_refused_auth_keeps_the_recorded_owner() {
@@ -2640,6 +2647,13 @@ mod tests {
             let state = auth_test_state_real_db_expect().await;
             let community = seeded_community(&state).await;
             let (owner, agent) = (Keys::generate(), Keys::generate());
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                agent.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
                 .expect("sign NIP-OA credential");
             let tag: Vec<String> = serde_json::from_str(&tag).expect("tag JSON");
@@ -2942,12 +2956,12 @@ mod tests {
             );
         }
 
-        /// An agent whose owner link cannot be recorded (here: the agent is
-        /// already linked to a different owner) is refused, because revoking
-        /// its NIP-OA owner could not find it.
+        /// An agent signing in with a NIP-OA tag for an owner other than the
+        /// one its profile names is refused, because revoking that owner
+        /// would not find it.
         ///
-        /// Mutation: restore "continue on a failed owner-link write" in
-        /// `handle_auth` → the agent is admitted → RED.
+        /// Mutation: treat `OwnerLink::Conflict` as linked in `handle_auth`
+        /// → the agent is admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn root_auth_refuses_agent_whose_owner_link_fails() {
@@ -2993,18 +3007,18 @@ mod tests {
             ));
             let refusal = ctrl.try_recv().expect("refusal frame");
             assert!(
-                matches!(&refusal, WsMessage::Text(t) if t.contains(crate::handlers::auth::OWNER_LINK_ERROR)),
-                "refusal names the owner-link failure, got {refusal:?}"
+                matches!(&refusal, WsMessage::Text(t) if t.contains(crate::api::relay_members::OWNER_MISMATCH)),
+                "refusal names the owner mismatch, got {refusal:?}"
             );
         }
 
-        /// On a closed relay with NIP-OA admission off, a member agent's
-        /// verified NIP-OA tag records its owner; a tag for another agent or
-        /// one that has expired records nothing; a refused AUTH (agent not a
-        /// member) records nothing. Removing the recorded owner then refuses
-        /// the agent's next AUTH.
-        /// Mutation: restore the `!require_relay_membership` guard on the
-        /// recording step → the member agent's owner stays NULL → RED.
+        /// On a closed relay with NIP-OA admission off, a member agent whose
+        /// profile names its owner signs in with that owner's tag; a tag for
+        /// another agent or one that has expired records nothing; a refused
+        /// AUTH (agent not a member) records nothing. Removing the owner then
+        /// refuses the agent's next AUTH.
+        /// Mutation: skip the owner check on a closed relay → the agent
+        /// survives its owner's removal → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn closed_relay_auth_records_only_verified_admitted_owner() {
@@ -3039,6 +3053,13 @@ mod tests {
                     .map(|write| write.outcome)
                     .expect("add agent");
             }
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                valid.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             let tag = |agent: &nostr::PublicKey, conditions: &str| -> Vec<String> {
                 let json = buzz_sdk::nip_oa::compute_auth_tag(&owner, agent, conditions)
                     .expect("sign NIP-OA credential");
@@ -3150,6 +3171,13 @@ mod tests {
                 )
                 .await
                 .expect("seed stored owner link"));
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                tagged.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &tagged.public_key(), "")
                 .expect("sign NIP-OA credential");
             let auth_tag: Vec<String> = serde_json::from_str(&auth_tag).expect("tag JSON");
@@ -3312,6 +3340,13 @@ mod tests {
             let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
                 .expect("sign NIP-OA credential");
             let auth_tag: Vec<String> = serde_json::from_str(&auth_tag).expect("tag JSON");
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                agent.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
 
             admit_and_settle(&state, community, &agent, "auto-join-agent", Some(auth_tag)).await;
             assert_eq!(role(&agent).await, None, "an agent is not joined");
@@ -3361,6 +3396,13 @@ mod tests {
             let credential = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
                 .expect("credential");
             let tag: Vec<String> = serde_json::from_str(&credential).expect("tag");
+            crate::test_support::profile_names_owner(
+                &state.db,
+                community,
+                agent.public_key().as_bytes(),
+                owner.public_key().as_bytes(),
+            )
+            .await;
             for (keys, tag, challenge) in [
                 (&person, None, "recover-person"),
                 (&agent, Some(tag), "recover-agent"),
@@ -3537,61 +3579,6 @@ mod tests {
             }
         }
 
-        /// AUTH with NIP-OA records a previously ownerless agent's owner. That
-        /// closes the agent's earlier ownerless socket so it reconnects with
-        /// the owner attached, but not the socket being admitted, even when
-        /// the clusterwide echo of that disconnect arrives after the bind. A
-        /// bystander stays admitted.
-        ///
-        /// Mutations: drop `disconnect_unowned_agent_clusterwide` → the old
-        /// socket stays open → RED; ignore `unowned_only` in the disconnect →
-        /// the admitted socket closes on the echo → RED.
-        #[tokio::test]
-        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
-        async fn owner_link_at_auth_closes_only_earlier_ownerless_sockets() {
-            use std::sync::Arc;
-            let state = auth_test_state_real_db_expect().await;
-            let community = seeded_community(&state).await;
-            let (owner, agent, bystander) = (Keys::generate(), Keys::generate(), Keys::generate());
-            let admit = |keys: &Keys, tag: Option<Vec<String>>, challenge: &'static str| {
-                let (conn, ctrl) = registered_pending_conn(&state, community, challenge);
-                let state = Arc::clone(&state);
-                let event = signed_auth(keys, challenge, tag);
-                async move {
-                    handle_auth(event, Arc::clone(&conn), state).await;
-                    assert!(
-                        matches!(conn.auth_state_snapshot(), AuthState::Authenticated(_)),
-                        "{challenge} is admitted"
-                    );
-                    (conn, ctrl)
-                }
-            };
-            let (ownerless, _c1) = admit(&agent, None, "late-ownerless").await;
-            let (watcher, _c2) = admit(&bystander, None, "late-bystander").await;
-            let auth_tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
-                .expect("sign NIP-OA credential");
-            let tag: Vec<String> = serde_json::from_str(&auth_tag).expect("tag JSON");
-            let (linked, _c3) = admit(&agent, Some(tag), "late-linked").await;
-
-            assert!(
-                ownerless.cancel.is_cancelled(),
-                "the earlier ownerless socket closes"
-            );
-            // The clusterwide publish also reaches this pod after the bind.
-            state.disconnect_pubkey_local(
-                community,
-                &agent.public_key().to_bytes(),
-                &"0".repeat(64),
-                "auth-required: agent owner recorded; reconnect",
-                true,
-            );
-            assert!(
-                !linked.cancel.is_cancelled(),
-                "the socket admitted with its owner stays"
-            );
-            assert!(!watcher.cancel.is_cancelled(), "the bystander stays");
-        }
-
         /// An untagged AUTH that read a NULL stored owner just before a
         /// concurrent owner link commits must not end up admitted ownerless:
         /// either the link's disconnect closes it, or it carries the owner.
@@ -3619,16 +3606,18 @@ mod tests {
                 .expect("AUTH reaches the stored-owner read")
                 .expect("hook armed");
 
-            // The owner link commits through the shared owner writer, which
-            // HTTP `POST /events` also uses, and runs its disconnect now.
+            // The owner link commits through the only owner writer, which a
+            // stored profile naming the owner runs, and runs its disconnect
+            // now.
             assert!(
-                crate::api::relay_members::materialize_nip_oa_owner(
+                crate::api::relay_members::record_profile_owner(
                     &state,
                     &conn.tenant,
                     &agent.public_key(),
-                    &owner.public_key(),
+                    Some(&owner.public_key()),
                 )
-                .await,
+                .await
+                .expect("record the profile's owner"),
                 "the owner link commits"
             );
             release.notify_one();
@@ -3829,9 +3818,18 @@ mod tests {
             let deny_map_for_insert = Arc::clone(&deny_map);
             state.nip_fi_deny_map = Some(deny_map);
             let state = Arc::new(state);
-            // An agent assertion's owner is linked before the deny-set check,
-            // and that link needs the community row.
+            // An agent assertion's owner is checked against the one its
+            // profile names before the deny-set check.
             insert_test_community(&state, community).await;
+            if let Some(owner) = &owner {
+                crate::test_support::profile_names_owner(
+                    &state.db,
+                    community,
+                    key.public_key().as_bytes(),
+                    owner.public_key().as_bytes(),
+                )
+                .await;
+            }
 
             // Register the connection with conn_manager so set_authenticated_pubkey
             // (called by handle_auth after NIP-42 succeeds) stores the pubkey — the
@@ -5021,6 +5019,13 @@ mod tests {
                             .await
                             .map(|write| write.outcome)
                             .expect("add agent");
+                        crate::test_support::profile_names_owner(
+                            &state.db,
+                            community,
+                            agent.as_bytes(),
+                            owner.public_key().as_bytes(),
+                        )
+                        .await;
                         let owner_bytes = owner.public_key().to_bytes();
                         state
                             .db
@@ -5053,7 +5058,16 @@ mod tests {
                             .await
                             .expect("seed prior owner"));
                     }
-                    Case::MemberOwner | Case::NonMemberOwner => {}
+                    // The agent's profile names its token owner.
+                    Case::MemberOwner | Case::NonMemberOwner => {
+                        crate::test_support::profile_names_owner(
+                            &state.db,
+                            community,
+                            agent.as_bytes(),
+                            owner.public_key().as_bytes(),
+                        )
+                        .await;
+                    }
                 }
 
                 harness.run(harness.auth_event(), state.clone()).await;

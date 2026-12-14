@@ -1688,6 +1688,14 @@ async fn evidence_records_verified_owner_and_refuses_owner_switch() {
         "cross-community evidence must not record an owner"
     );
 
+    // Evidence agrees with the owner the agent's profile names (SPEC §6.5).
+    crate::test_support::profile_names_owner(
+        &state.db,
+        tenant.community(),
+        agent.public_key().as_bytes(),
+        owner.public_key().as_bytes(),
+    )
+    .await;
     let event = approval(&owner);
     ingest_event(&state, &tenant, event.clone(), auth(&agent))
         .await
@@ -1749,6 +1757,13 @@ async fn http_governance_commands_are_admitted_like_their_reads() {
     let state = std::sync::Arc::new(configured);
     let agent = Keys::generate();
     let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
+    crate::test_support::profile_names_owner(
+        &state.db,
+        tenant.community(),
+        agent.public_key().as_bytes(),
+        owner.public_key().as_bytes(),
+    )
+    .await;
     let post = |path: &'static str, body: Vec<u8>, tag: Option<String>| {
         let state = state.clone();
         let tenant = tenant.clone();

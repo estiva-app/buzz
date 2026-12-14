@@ -649,6 +649,13 @@ async fn on_a_private_teams_front_someone_outside_adds_and_only_a_member_changes
     // Their own words: edit and delete.
     accepted(&outsider, 40003, &[&["h", &front], &["e", &mine]]).await;
     accepted(&outsider, 5, &[&["e", &reaction], &["k", "7"]]).await;
+    // Deleting a comment of theirs is changing their own words too, with
+    // either delete.
+    for (delete, tags) in [(5u16, vec!["k", "1111"]), (9005, vec!["h", front.as_str()])] {
+        let (ok, body, gone) = send(&outsider, 1111, &on_topic, "Asked by mistake").await;
+        assert!(ok, "a comment to delete: {body}");
+        accepted(&outsider, delete, &[&["e", &gone], &tags]).await;
+    }
     // Their place on a file is theirs.
     let follow = format!("follow:{o}");
     let (ok, body, _) = send(

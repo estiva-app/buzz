@@ -972,6 +972,17 @@ fn check_distinct_targets(targets: &[MemberPut<'_>]) -> Result<()> {
     }
 }
 
+/// Why a team refuses the write-only `writer` role.
+pub const TEAM_TAKES_NO_WRITER: &str =
+    "the writer role is not accepted on a team: everyone on a team reads it";
+
+/// Whether a channel of this stored type is a team (a stream or a forum), as
+/// the relay's team rules count one. Estiva: a team never has a write-only
+/// member (Miky, 14 Dec 2026, BUZ-4).
+pub fn channel_is_team(channel_type: &str) -> bool {
+    matches!(channel_type, "stream" | "forum")
+}
+
 /// The decisions and upsert of [`put_members`], on a transaction that holds
 /// `channel_id`'s [`lock_channel_for_member_put`] locks. The caller owns the
 /// commit.
@@ -987,6 +998,7 @@ async fn put_members_on(
     let private = channel.visibility == "private";
     let join_role = buzz_core::channel::ChannelJoinRole::parse_fail_closed(&channel.join_role);
     let admin_adds = channel.admin_adds;
+    let team = channel_is_team(&channel.channel_type);
 
     // Active roles of everyone the decisions read: the targets and the actor.
     let mut involved: Vec<Vec<u8>> = targets.iter().map(|t| t.pubkey.to_vec()).collect();
@@ -1074,6 +1086,13 @@ async fn put_members_on(
                     continue;
                 }
             };
+
+        // Estiva: a team never has a write-only member; other groups keep
+        // upstream's `writer` (Miky, 14 Dec 2026, BUZ-4).
+        if effective_role == MemberRole::Writer && team {
+            decided.push(Err(DbError::AccessDenied(TEAM_TAKES_NO_WRITER.to_string())));
+            continue;
+        }
 
         let counts = !agent_rows.contains(target.pubkey);
         let was_owner = counts && current_role.as_deref() == Some("owner");
@@ -5591,6 +5610,65 @@ mod postgres_tests {
     /// (`is_member`, `membership_pairs`, `get_accessible_channel_ids`,
     /// `get_member_channels_read_at`, `get_accessible_channels`) and the
     /// matching assertion fails.
+    /// Estiva: a team (a stream or a forum) never has a write-only member, so
+    /// even its owner cannot grant `writer` there; a workflow channel can.
+    /// Removing the refusal in `put_members_on` lets the team grant succeed.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_team_refuses_the_writer_role() {
+        let pool = setup_pool().await;
+        let community_id = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_id);
+        let owner = random_pubkey();
+        let writer = random_pubkey();
+        for pk in [&owner, &writer] {
+            ensure_user(&pool, community, pk).await.expect("ensure user");
+        }
+        for (name, channel_type, team) in [
+            ("writer-stream", ChannelType::Stream, true),
+            ("writer-forum", ChannelType::Forum, true),
+            ("writer-workflow", ChannelType::Workflow, false),
+        ] {
+            let channel = create_test_channel(
+                &pool,
+                community_id,
+                name,
+                channel_type,
+                ChannelVisibility::Private,
+                None,
+                &owner,
+                None,
+            )
+            .await
+            .expect("create channel");
+            let added = add_member(
+                &pool,
+                community,
+                channel.id,
+                &writer,
+                MemberRole::Writer,
+                Some(&owner),
+            )
+            .await;
+            if team {
+                let err = added.expect_err("a team takes no writer");
+                assert!(
+                    matches!(&err, DbError::AccessDenied(m) if m == TEAM_TAKES_NO_WRITER),
+                    "{name}: {err:?}"
+                );
+                assert_eq!(
+                    get_member_role(&pool, community, channel.id, &writer)
+                        .await
+                        .expect("role"),
+                    None,
+                    "{name}: no row is written"
+                );
+            } else {
+                assert_eq!(added.expect("a workflow takes a writer").role, "writer");
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn writer_has_write_authority_and_no_read_authority() {
@@ -5611,11 +5689,12 @@ mod postgres_tests {
             ("writer-private", ChannelVisibility::Private),
             ("writer-open", ChannelVisibility::Open),
         ] {
+            // Estiva: not a team, where the writer role is refused.
             let channel = create_test_channel(
                 &pool,
                 community_id,
                 name,
-                ChannelType::Stream,
+                ChannelType::Workflow,
                 visibility,
                 None,
                 &owner,

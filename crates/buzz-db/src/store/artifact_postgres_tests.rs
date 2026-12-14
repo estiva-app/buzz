@@ -1065,7 +1065,13 @@ async fn demotion_to_writer_is_a_removed_channel_tombstone_and_promotion_redeliv
             .unwrap()
             .0;
 
-    // Demotion: the channel is gone for this reader.
+    // Demotion: the channel is gone for this reader. Estiva: a team takes no
+    // writer, so the channel is a workflow here.
+    sqlx::query("UPDATE channels SET channel_type = 'workflow' WHERE id = $1")
+        .bind(f.b)
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
     f.db.add_member(scope(), &peer, MemberRole::Writer, Some(&owner))
         .await
         .unwrap();

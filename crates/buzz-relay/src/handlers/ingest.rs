@@ -1173,13 +1173,16 @@ impl ChannelWrite {
 
     /// The rule for an author editing or deleting its own event of `kind`.
     /// A chat target needs a [`Self::Chat`] write; any other target needs the
-    /// authority to post it again ([`Self::Post`]), so a writer cannot edit a
-    /// forum post or delete an artifact revision it wrote as a member.
+    /// authority to add it again ([`Self::Add`], a post everywhere but a
+    /// private team's front), so a writer cannot edit a forum post or delete
+    /// an artifact revision it wrote as a member.
+    /// Estiva: changing one's own words is an add, so somebody outside a
+    /// private team edits and deletes what they wrote on its front (SPEC §3).
+    // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/on-a-private-teams-front-anyone-adds-and-only-its-members-change.md
     pub(crate) fn for_own_target_kind(kind: u32) -> Self {
         match Self::for_kind(kind) {
             Self::Chat => Self::Chat,
-            // `for_kind` never answers `Add`: only a front's rule does.
-            Self::Post | Self::Add | Self::Membership => Self::Post,
+            Self::Post | Self::Add | Self::Membership => Self::Add,
         }
     }
 }
@@ -2242,10 +2245,7 @@ async fn validate_edit_ownership(
             // Editing one's own words is an add: on a private team's front,
             // somebody outside it edits what they wrote there (SPEC §3).
             // Elsewhere an add is a post, so a writer edits only chat.
-            let write = match ChannelWrite::for_own_target_kind(target_event.event.kind.as_u16().into()) {
-                ChannelWrite::Post => ChannelWrite::Add,
-                write => write,
-            };
+            let write = ChannelWrite::for_own_target_kind(target_event.event.kind.as_u16().into());
             check_channel_membership(community_id, state, ch_id, &actor, None, write)
                 .await
                 .map_err(|error| match error {
@@ -5888,7 +5888,7 @@ mod writer_write_rule_tests {
         ] {
             assert_eq!(
                 ChannelWrite::for_own_target_kind(kind),
-                ChannelWrite::Post,
+                ChannelWrite::Add,
                 "{kind}"
             );
             assert!(!role_may_post(

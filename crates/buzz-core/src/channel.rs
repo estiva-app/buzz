@@ -1122,6 +1122,20 @@ mod tests {
                 );
             }
         }
+        // Estiva: with `admin_adds` off, a guest still never adds anyone.
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/anyone-may-join-an-open-team-and-only-its-members-add-or-mark.md
+        assert_eq!(
+            decide_member_put(MemberPut {
+                private: false,
+                join_role: ChannelJoinRole::Member,
+                admin_adds: false,
+                actor_role: Some(Guest),
+                target_is_actor: false,
+                target_role: None,
+                requested: None,
+            }),
+            Err(MemberPutDenial::GuestCannotAdd)
+        );
     }
 
     #[test]

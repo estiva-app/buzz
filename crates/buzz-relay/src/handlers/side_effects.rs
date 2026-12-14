@@ -688,7 +688,7 @@ pub async fn validate_standard_deletion_event(
         // it wrote as a member.
         let write =
             super::ingest::ChannelWrite::for_own_target_kind(event_kind_u32(&target_event.event));
-        if let (super::ingest::ChannelWrite::Post, Some(channel_id)) =
+        if let (super::ingest::ChannelWrite::Add, Some(channel_id)) =
             (write, target_event.channel_id)
         {
             match super::ingest::check_channel_membership(

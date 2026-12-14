@@ -2786,6 +2786,12 @@ async fn activity_leaves_out_a_writers_channels() {
     let marker = f.list().await.marker.expect("marker");
     f.age().await;
 
+    // Estiva: a team takes no writer, so the channel is a workflow here.
+    sqlx::query("UPDATE channels SET channel_type = 'workflow' WHERE id = $1")
+        .bind(f.channel)
+        .execute(&f.pool)
+        .await
+        .expect("not a team");
     assert_eq!(f.put_my_role(MemberRole::Writer).await, "writer");
     let page = f.read(&since(marker)).await;
     assert_eq!(

@@ -3553,7 +3553,8 @@ pub(crate) async fn reconcile_profile_owners(
             continue;
         }
         match sync_profile_owner(tenant, state, &agent).await {
-            Ok(()) => changed += 1,
+            Ok(true) => changed += 1,
+            Ok(false) => {}
             Err(e) => warn!(agent = %agent, error = %e, "agent's owner not brought in line with its profile; retried by the next pass"),
         }
     }
@@ -3565,33 +3566,61 @@ pub(crate) async fn reconcile_profile_owners(
 /// never from the event in hand, so a re-sent older profile changes nothing
 /// and a deleted profile leaves whatever profile is still stored, usually
 /// none (a newer profile replaces the older), to answer. A key that gains
-/// an owner comes off the teams' lists (SPEC §3.3).
+/// an owner comes off the teams' lists (SPEC §3.3). Returns whether the
+/// recorded owner changed.
+///
+/// Writes only when the recorded owner differs, so a profile that changes no
+/// owner (a person's own, most often) takes no lock. A sync that read an
+/// older profile can commit after one that read the newer, so each write is
+/// followed by a fresh read, and the late writer puts the newest answer back.
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
 pub(crate) async fn sync_profile_owner(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     agent: &nostr::PublicKey,
-) -> anyhow::Result<()> {
-    let owner = newest_profile(tenant, state, agent)
-        .await?
-        .as_ref()
-        .and_then(bot_profile_owner);
-    let changed =
-        crate::api::relay_members::record_profile_owner(state, tenant, agent, owner.as_ref())
-            .await?;
-    if changed && owner.is_some() {
-        // A key listed on a team before the relay knew whose agent it is comes
-        // off the list now. A group that fails here is taken by the relay's
-        // periodic pass.
-        let key = agent.to_bytes();
-        if let Err(e) = crate::handlers::agent_rows::drop_agent_rows(tenant, state, Some(&key)).await
-        {
-            warn!(agent = %agent, error = %e, "agent's rows not taken off the teams' lists; retried by the periodic pass");
+) -> anyhow::Result<bool> {
+    let mut changed_any = false;
+    for _ in 0..PROFILE_SYNC_ROUNDS {
+        let owner = newest_profile(tenant, state, agent)
+            .await?
+            .as_ref()
+            .and_then(bot_profile_owner);
+        let recorded = state
+            .db
+            .get_agent_channel_policy(Scope::Home(tenant.community()), agent.as_bytes())
+            .await?
+            .and_then(|(_, owner)| owner);
+        if recorded.as_deref() == owner.as_ref().map(|o| o.as_bytes().as_slice()) {
+            return Ok(changed_any);
         }
+        let changed =
+            crate::api::relay_members::record_profile_owner(state, tenant, agent, owner.as_ref())
+                .await?;
+        if changed && owner.is_some() {
+            // A key listed on a team before the relay knew whose agent it is
+            // comes off the list now. A group that fails here is taken by the
+            // relay's periodic pass.
+            let key = agent.to_bytes();
+            if let Err(e) =
+                crate::handlers::agent_rows::drop_agent_seats(tenant, state, Some(&key)).await
+            {
+                warn!(agent = %agent, error = %e, "agent's own seat not taken off the company roster; retried by the periodic pass");
+            }
+            if let Err(e) =
+                crate::handlers::agent_rows::drop_agent_rows(tenant, state, Some(&key)).await
+            {
+                warn!(agent = %agent, error = %e, "agent's rows not taken off the teams' lists; retried by the periodic pass");
+            }
+        }
+        changed_any |= changed;
     }
-    Ok(())
+    // Still moving after every round: the periodic pass settles it.
+    Ok(changed_any)
 }
+
+/// How many read-then-write rounds one [`sync_profile_owner`] makes.
+const PROFILE_SYNC_ROUNDS: usize = 3;
 
 /// Whether the team is archived (SPEC §3.2 `archived`, §3.3, §6.5): its
 /// `kind:9002` archived it, or the newest `archived` change on its address that

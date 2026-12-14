@@ -1866,6 +1866,10 @@ pub struct AppState {
     /// active agent.
     #[allow(clippy::type_complexity)]
     pub observer_owner_cache: Arc<moka::sync::Cache<(CommunityId, Vec<u8>, Vec<u8>), bool>>,
+    /// Bumped by every eviction of owner answers on this pod. A lookup keeps
+    /// its answer only if no eviction ran while it read, so a read that
+    /// started before an owner change cannot put the former owner back.
+    pub owner_answers_epoch: Arc<AtomicU64>,
     /// Cache for the `author_type` metric label on the ingest path.
     /// Key: (community_id, author pubkey bytes). Value: is_agent
     /// (`users.agent_owner_pubkey IS NOT NULL`). The mapping is
@@ -2218,6 +2222,7 @@ impl AppState {
                     .support_invalidation_closures()
                     .build(),
             ),
+            owner_answers_epoch: Arc::new(AtomicU64::new(0)),
             author_type_cache: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(10_000)
@@ -2845,6 +2850,7 @@ impl AppState {
     /// every pod by each clusterwide disconnect of the key, so an owner change
     /// reaches every pod's caches with its sockets.
     fn forget_owner_answers(&self, community: CommunityId, pubkey: &[u8]) {
+        self.owner_answers_epoch.fetch_add(1, Ordering::SeqCst);
         self.author_type_cache
             .invalidate(&(community, pubkey.to_vec()));
         let pubkey = pubkey.to_vec();

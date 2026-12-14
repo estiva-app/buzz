@@ -716,8 +716,16 @@ pub mod relay_members {
         if state.observer_owner_cache.get(&owner_key) == Some(true) {
             return OwnerLink::Linked;
         }
+        let epoch = || {
+            state
+                .owner_answers_epoch
+                .load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let before = epoch();
         let link = stored_owner_link(state, tenant.community(), agent, owner).await;
-        if link == OwnerLink::Linked {
+        // An eviction while this read ran may have been for this agent: the
+        // answer stands for this request, but is not kept.
+        if link == OwnerLink::Linked && epoch() == before {
             state
                 .author_type_cache
                 .insert((tenant.community(), agent.to_bytes().to_vec()), true);

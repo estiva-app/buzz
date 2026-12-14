@@ -12643,6 +12643,84 @@ pub(crate) mod postgres_tests {
         }
     }
 
+    /// An agent's sockets that are already open close when a newer profile
+    /// hands it to another person or to nobody (SPEC §6.5), so nothing it
+    /// admitted on the old owner keeps running; another key's socket stays,
+    /// and a profile that changes nothing closes nothing.
+    /// Mutation: drop `agent_owner_changed_clusterwide` from
+    /// `record_profile_owner` → the open sockets survive → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_owner_change_closes_the_agents_open_sockets() {
+        use crate::state::CommunityConnectionControl;
+        use tokio_util::sync::CancellationToken;
+
+        let state = bridge_handler_test_state()
+            .await
+            .expect("local Postgres and Redis");
+        let host = format!("owner-change-{}.local", uuid::Uuid::new_v4().simple());
+        let community = state
+            .db
+            .ensure_configured_community(Scope::Fleet, &host)
+            .await
+            .expect("ensure community")
+            .id;
+        let tenant = TenantContext::resolved(community, &host);
+        let (first, second, agent, bystander) = (
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+            Keys::generate(),
+        );
+        let open = |key: &Keys| {
+            let control = CommunityConnectionControl::new(CancellationToken::new());
+            control.bind_pubkey(key.public_key().to_bytes());
+            let guard = state.community_connections.register(
+                uuid::Uuid::new_v4(),
+                tenant.community(),
+                control.clone(),
+            );
+            (control, guard)
+        };
+        let record = |owner: Option<&Keys>| {
+            let state = Arc::clone(&state);
+            let tenant = tenant.clone();
+            let agent = agent.public_key();
+            let owner = owner.map(Keys::public_key);
+            async move {
+                super::super::relay_members::record_profile_owner(
+                    &state,
+                    &tenant,
+                    &agent,
+                    owner.as_ref(),
+                )
+                .await
+                .expect("record the profile's owner")
+            }
+        };
+        assert!(record(Some(&first)).await, "the first owner is new");
+
+        let (other, _other_guard) = open(&bystander);
+        for (next, what) in [(Some(&second), "another person"), (None, "nobody")] {
+            let (socket, _guard) = open(&agent);
+            assert!(record(next).await, "{what}: the owner changes");
+            assert!(
+                socket.cancellation_token().is_cancelled(),
+                "{what}: the agent's open socket closes"
+            );
+        }
+        let (socket, _guard) = open(&agent);
+        assert!(!record(None).await, "the same answer again changes nothing");
+        assert!(
+            !socket.cancellation_token().is_cancelled(),
+            "an unchanged owner closes nothing"
+        );
+        assert!(
+            !other.cancellation_token().is_cancelled(),
+            "another key's socket stays"
+        );
+    }
+
     /// Two members' identical profile lookups on `POST /query` take the rows
     /// of one in-flight read instead of each reading the database.
     /// Mutation: read straight from the database in phase 2 → each lookup

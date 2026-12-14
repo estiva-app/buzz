@@ -328,7 +328,9 @@ async fn a_bot_profiles_owner_line_makes_it_its_persons_agent() {
 /// Mutations: keep the first owner (`set_agent_owner_from_profile` only when
 /// unset) → the second profile's refusal is accepted → RED; read the event in
 /// hand instead of storage → the re-sent profile flips it back → RED; skip the
-/// re-read after a delete → the last refusal stays → RED.
+/// re-read after a delete → the last refusal stays → RED; skip
+/// `drop_agent_seats` in `sync_profile_owner` → the key keeps its own seat →
+/// RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn an_agents_owner_follows_its_newest_profile() {
@@ -404,9 +406,34 @@ async fn an_agents_owner_follows_its_newest_profile() {
         "only the team's owners and admins rename it"
     );
 
+    // A seat of its own on the company, from before the relay knew whose
+    // agent the key is (SPEC §2.1: an agent has none).
+    buzz_db::relay_members::add_relay_member(
+        state.db.pool(),
+        tenant.community(),
+        &agent.public_key().to_hex(),
+        "member",
+        None,
+        &Keys::generate(),
+    )
+    .await
+    .map(|write| write.outcome)
+    .expect("seat the key");
+
     let named_by_owner = profile(Some(&owner), 40);
     publish(named_by_owner.clone()).await;
     assert_eq!(recorded().await, Some(owner_key.clone()));
+    assert!(
+        !state
+            .db
+            .is_relay_member(
+                buzz_db::Scope::Home(tenant.community()),
+                &agent.public_key().to_hex()
+            )
+            .await
+            .expect("read the roster"),
+        "a person's agent keeps no seat of its own, so it cannot outlast its person"
+    );
     accepted(&post("as the team's owner's agent").await);
 
     let named_by_outsider = profile(Some(&outsider), 30);

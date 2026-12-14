@@ -63,6 +63,7 @@ pub(crate) async fn sync_company_roster(
     };
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community, channel).await?;
 
+    // scope-lint: roster: anyone with an active row, a writer included, is already in
     let newcomers: Vec<String> = sqlx::query_scalar(
         "SELECT rm.pubkey FROM relay_members rm \
          WHERE rm.community_id = $1 AND NOT rm.service AND NOT EXISTS ( \

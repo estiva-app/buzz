@@ -2,7 +2,8 @@
 
 `estiva-app/buzz` (`nfb-demo-kinds`) against `block/buzz`, written for the
 catch-up from merge base `6861e18a86`, compared with upstream `1d7cca83ec`
-(11 Dec 2026).
+(11 Dec 2026). Kept current by the monthly `/catch-up` run: last compared with
+upstream `5414efb66c` (14 Dec 2026), merge base `6ceb682bbe`.
 
 **The default is to move to upstream's way.** A keep names its reason: an
 Accepted decision record, or something upstream does not do. A later run adds a
@@ -80,6 +81,8 @@ Read the one named before touching its behaviour.
 | An agent follows its person in every access check | Its own access paths, now including live mentions (#10275) and access caches | **Keep** our one definition | It lives only in the SQL of `get_accessible_channel_ids` (`channel_members.rs`: the owner union and `NOT agent_row_in_team`). Upstream's cached check (`state.rs`, `can_read_channel_cached`) reads two halves, member channels and listed open ones, and no longer calls it: put the agent rule into both halves. Probe within seconds of a change (the cache holds 10 s), and once with an agent row in a team: QA-1's agent reads QA-1's private team, an agent row of its own lets it in nowhere, and it reads nothing there seconds after QA-1 leaves |
 | A removed agent stays out; no whole-DM delete; a team's last owner may leave; admins look after an ownerless team | No equivalent | **Keep** | |
 | A move writes both teams' lists in one action | No lists | **Keep** | |
+| Write-only members (`writer`) | New (#10207): only owners and admins grant it; a writer chats, reacts and edits its own chat, reads nothing and adds nobody | **Move**: stays on; our apps grant it to nobody (catch-up 14 Dec) | A writer adds nobody, as a non-member never does (`decide_member_put` takes `can_write_channel`). A writer is not a reader in our agent SQL either: a person's agent never reads where its person is only a writer |
+| On a private team's front, a reaction or an edit or delete of one's own words is an add | Upstream now gates reactions, edits and deletes as `ChannelWrite::Chat` | **Keep**: `on-a-private-teams-front-anyone-adds-and-only-its-members-change` | The front rule in `check_channel_membership` takes `Chat` as an add; an author's own edit or delete takes upstream's `for_own_target_kind`, with `Post` read as an add (catch-up 14 Dec) |
 
 ### Reads, search and live updates
 
@@ -87,7 +90,8 @@ Read the one named before touching its behaviour.
 | --- | --- | --- | --- |
 | Tag filters reach SQL before `LIMIT` | Now does this too (#9339, #9342, #10211) | **Move** to upstream's code where it covers ours | Keep ours only for tags theirs leaves out |
 | A live request hears what asking again would return | Routes by each filter's own scope (#8519) | **Move**, keeping our record's behaviour | |
-| Postgres search with word starts over current fields | Same engine; upstream's OpenSearch change (#10142) does not reach us | **Keep** | |
+| Postgres search with word starts over current fields | Same engine; upstream's OpenSearch changes (#10142, and mapping version 5 keeping message text, #10370) do not reach us | **Keep** | |
+| A reaction row names its target's channel | New column `reactions.channel_id` (#10356), filled by a later backfill | **Move** | Our record `a-reaction-names-whose-message-it-reacts-to` is about the event's tags, which do not change |
 | NIP-77 reconciliation, field heads, file list, history, forms | None | **Keep** | |
 | Subscription ids escaped in live frames | Fixed (#9982) | **Move** | Take theirs (`handlers/event.rs`) |
 | Live mentions | New (#10275), off unless `BUZZ_LIVE_MENTIONS_ENABLED`: a request that opts in with `#t: buzz:mentions` hears mentions in every channel its reader may read; kinds `9`, `40003`, `40007`, `46010`, not `1111` | **Move**: off, as upstream ships it | Turning it on is its own change, after the agent rule is in the cached check |

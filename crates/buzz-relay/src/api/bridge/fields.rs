@@ -610,20 +610,41 @@ fn search_request(filters: &[Value]) -> Result<Option<(&Value, &str)>, QueryErro
             return refuse(&format!("search: {ty} is not indexed"));
         }
     }
-    // A named type is asked for by `#k` (§6.13): one search never finds is
-    // refused, as a kind is, never answered empty.
-    for ty in filter
-        .get("#k")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let ty = ty.as_str().unwrap_or_default();
-        if !file_search::is_indexed_file(KIND_NAMED_FILE, Some(ty)) {
-            return refuse(&format!("search: {ty} is not indexed"));
+    // A named type is asked for by `#k` (§6.13), on a search of named files
+    // or of every kind: one search never finds is refused, as a kind is,
+    // never answered empty, and so is an empty `#k`, which asks for nothing.
+    if let Some(named) = named_types_asked(filter) {
+        if named.is_empty() {
+            return refuse("search: #k names no type");
+        }
+        for ty in named {
+            let Some(ty) = ty.as_str() else {
+                return refuse("search: #k holds type names");
+            };
+            if !file_search::is_indexed_file(KIND_NAMED_FILE, Some(ty)) {
+                return refuse(&format!("search: {ty} is not indexed"));
+            }
         }
     }
     Ok(Some((filter, text)))
+}
+
+/// The `#k` of a search that can find named files (its kinds name 30852, or
+/// it names none): the named types it asks for. `None` for any other search,
+/// whose `#k` only narrows its first records as in any list read.
+fn named_types_asked(filter: &Value) -> Option<&Vec<Value>> {
+    let named_files = match filter.get("kinds").and_then(Value::as_array) {
+        None => true,
+        Some(kinds) => {
+            kinds.is_empty()
+                || kinds
+                    .iter()
+                    .any(|k| k.as_u64() == Some(u64::from(KIND_NAMED_FILE)))
+        }
+    };
+    named_files
+        .then(|| filter.get("#k").and_then(Value::as_array))
+        .flatten()
 }
 
 fn strings_of(filter: &Value, key: &str) -> Option<Vec<String>> {
@@ -663,8 +684,17 @@ async fn search_answer(
     // are the `#k` the filter names. A search that names none is of the named
     // types that are ready, as a search naming no kinds is of the kinds that
     // are: Artifacts joining never take highlights away.
-    let mut named = strings_of(filter, "#k");
-    if named.is_none() && (kinds.is_empty() || kinds.contains(&KIND_NAMED_FILE)) {
+    // A `#k` asks for named files alone: no project, issue or page takes a
+    // candidate's place, and only the types it names must be ready.
+    let mut named: Option<Vec<String>> = named_types_asked(filter).map(|types| {
+        types
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect()
+    });
+    if named.is_some() {
+        kinds = vec![KIND_NAMED_FILE];
+    } else if kinds.is_empty() || kinds.contains(&KIND_NAMED_FILE) {
         let ready_named: Vec<String> = file_search::INDEXED_TYPES
             .iter()
             .filter(|(k, name)| *k == KIND_NAMED_FILE && state.file_search_ready.is_ready(name))

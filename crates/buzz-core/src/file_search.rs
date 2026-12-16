@@ -290,17 +290,19 @@ pub fn html_text(content: &str) -> String {
 const UNSEEN: [&str; 5] = ["style", "script", "noscript", "template", "title"];
 
 /// Elements that sit inside a line: every other tag ends one.
-const INLINE: [&str; 20] = [
-    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "ins", "kbd",
-    "mark", "q", "s", "small", "span", "strong",
+const INLINE: [&str; 32] = [
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "font", "i", "ins",
+    "kbd", "label", "mark", "q", "rp", "rt", "ruby", "s", "samp", "small", "span", "strong", "sub",
+    "sup", "time", "u", "var", "wbr",
 ];
 
 /// What [`html_text`] keeps as it reads.
 #[derive(Default)]
 struct PageWords {
     out: std::cell::RefCell<String>,
-    /// How deep inside an [`UNSEEN`] element the reader is.
-    unseen: std::cell::Cell<u32>,
+    /// The [`UNSEEN`] elements the reader is inside, innermost last: only the
+    /// innermost one's own end tag closes it.
+    unseen: std::cell::RefCell<Vec<String>>,
 }
 
 impl html5ever::tokenizer::TokenSink for PageWords {
@@ -315,7 +317,7 @@ impl html5ever::tokenizer::TokenSink for PageWords {
         use html5ever::tokenizer::{TagKind, Token, TokenSinkResult};
 
         match token {
-            Token::CharacterTokens(words) if self.unseen.get() == 0 => {
+            Token::CharacterTokens(words) if self.unseen.borrow().is_empty() => {
                 let mut out = self.out.borrow_mut();
                 if out.len() <= MAX_TEXT_BYTES {
                     out.push_str(&words);
@@ -325,15 +327,20 @@ impl html5ever::tokenizer::TokenSink for PageWords {
                 let name: &str = &tag.name;
                 if UNSEEN.contains(&name) {
                     match tag.kind {
-                        TagKind::StartTag if !tag.self_closing => {
-                            self.unseen.set(self.unseen.get() + 1);
+                        // A browser ignores `/>` here: `<script/>` still hides all to `</script>`.
+                        TagKind::StartTag => {
+                            self.unseen.borrow_mut().push(name.to_owned());
                             // What a stylesheet or a script holds is never tags: read it to its end tag.
                             if name != "template" {
                                 return TokenSinkResult::RawData(RawKind::Rawtext);
                             }
                         }
-                        TagKind::EndTag => self.unseen.set(self.unseen.get().saturating_sub(1)),
-                        TagKind::StartTag => {}
+                        TagKind::EndTag => {
+                            let mut unseen = self.unseen.borrow_mut();
+                            if unseen.last().is_some_and(|open| open == name) {
+                                unseen.pop();
+                            }
+                        }
                     }
                 } else if !INLINE.contains(&name) {
                     // A block ends its line, so a word never runs into the next block's.
@@ -667,6 +674,11 @@ mod tests {
         ] {
             assert!(!found.text.contains(absent), "{absent}");
         }
+        // As a browser reads it: `<script/>` still hides to `</script>`, a
+        // stray end tag never ends a template, and `<sub>` keeps one word.
+        let tricky = "<script src=\"c.js\"/>hiddenword</script><p>CO<sub>2</sub> levels</p>\
+                      <template><div>draft</div></noscript>planword</template><p>end</p>";
+        assert_eq!(html_text(tricky).trim_end(), "CO2 levels\nend");
     }
 
     /// A document has no key and a topic no text: a change to a field a type

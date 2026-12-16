@@ -3123,22 +3123,32 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
     f.publish(&first).await;
     let page = "<h1>Review</h1><p>The <b>zephyr</b>quartz rollout</p>\
                 <style>p{color:red}/* lostword */</style>";
-    f.publish(&signed(
-        &f.owner,
-        1851,
-        vec![
-            t(&["a", &a]),
-            t(&["O", &d]),
-            t(&["field", buzz_core::fields::TEXT_FIELD]),
-            t(&["value", page]),
-            t(&["h", &h]),
-            t(&["content-format", "estiva-html-1"]),
-            t(&["prev", &first.id.to_hex()]),
-        ],
-        "",
-        now + 1,
-    ))
-    .await;
+    let text = |page: &str, prev: &Event, at: u64| {
+        signed(
+            &f.owner,
+            1851,
+            vec![
+                t(&["a", &a]),
+                t(&["O", &d]),
+                t(&["field", buzz_core::fields::TEXT_FIELD]),
+                t(&["value", page]),
+                t(&["h", &h]),
+                t(&["content-format", "estiva-html-1"]),
+                t(&["prev", &prev.id.to_hex()]),
+            ],
+            "",
+            at,
+        )
+    };
+    let saved = text(page, &first, now + 1);
+    f.publish(&saved).await;
+    // An Artifact saved before the relay indexed Artifacts has no row: the
+    // Artifact backfill is what writes it.
+    sqlx::query("DELETE FROM file_search WHERE community_id = $1")
+        .bind(f.community.as_uuid())
+        .execute(f.state.db.pool())
+        .await
+        .unwrap();
     let count = f
         .state
         .db
@@ -3149,7 +3159,7 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
         )
         .await
         .unwrap();
-    assert_eq!(count.missing, 0, "{count:?}");
+    assert_eq!((count.files, count.missing), (1, 0), "{count:?}");
 
     let found = |body: &Value| -> Vec<String> {
         body["matches"]
@@ -3162,20 +3172,38 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
             .unwrap_or_default()
     };
     let search = |k: &str, typed: &str| json!([{"fields": "newest", "kinds": [30852], "#k": [k], "search": typed}]);
-    let (status, body) = f
-        .request("/query", search("osnova.artifact", "zephyrquartz"))
-        .await;
-    assert_eq!(
-        status,
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-        "not searched before its backfill: {body}"
-    );
-    f.state
-        .file_search_ready
-        .mark(buzz_core::file_search::ARTIFACT_TYPE);
+    // After a start, highlights are ready while Artifacts are still indexed:
+    // a search of Artifacts waits, also beside projects (`#k` asks for named
+    // files alone); one of highlights is answered.
     f.state
         .file_search_ready
         .mark(buzz_core::file_search::HIGHLIGHT_TYPE);
+    f.state.file_search_ready.mark("osnova.project");
+    let mixed = json!([{"fields": "newest", "kinds": [30850, 30852], "#k": ["osnova.artifact"], "search": "zephyrquartz"}]);
+    for (asked, filter) in [
+        ("named files", search("osnova.artifact", "zephyrquartz")),
+        ("beside projects", mixed.clone()),
+    ] {
+        let (status, body) = f.request("/query", filter).await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{asked}: not searched before its backfill: {body}"
+        );
+    }
+    let (status, body) = f
+        .request("/query", search("osnova.highlight", "zephyrquartz"))
+        .await;
+    assert!(status.is_success(), "{body}");
+    let empty = json!([{"fields": "newest", "kinds": [30852], "#k": [], "search": "zephyrquartz"}]);
+    let (status, body) = f.request("/query", empty).await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+    f.state
+        .file_search_ready
+        .mark(buzz_core::file_search::ARTIFACT_TYPE);
+    let (status, body) = f.request("/query", mixed).await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(found(&body), vec![a.clone()], "beside projects: {body}");
     for typed in ["zephyrquartz", "quokkablend", "probe"] {
         let (status, body) = f.request("/query", search("osnova.artifact", typed)).await;
         assert!(status.is_success(), "{typed}: {body}");
@@ -3196,6 +3224,19 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
 
+    // A new version saved after the backfill is found by its own words at
+    // once, and never by the words it took out.
+    f.publish(&text("<p>The wallabyquill rollout</p>", &saved, now + 3))
+        .await;
+    let (_, body) = f
+        .request("/query", search("osnova.artifact", "wallabyquill"))
+        .await;
+    assert_eq!(found(&body), vec![a.clone()], "the new version: {body}");
+    let (_, body) = f
+        .request("/query", search("osnova.artifact", "zephyrquartz"))
+        .await;
+    assert!(found(&body).is_empty(), "the old version: {body}");
+
     // `#k` narrows before the candidates are cut: a highlight holding the
     // word in its title ranks first, yet never takes the Artifact's place.
     let hd = Uuid::new_v4().to_string();
@@ -3206,13 +3247,13 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
             t(&["d", &hd]),
             t(&["k", "osnova.highlight"]),
             t(&["h", &h]),
-            t(&["set", "title", "Zephyrquartz notes"]),
+            t(&["set", "title", "Wallabyquill notes"]),
         ],
         "",
         now + 2,
     ))
     .await;
-    let words = buzz_search::WordStartSql::new("zephyrquartz").unwrap();
+    let words = buzz_search::WordStartSql::new("wallabyquill").unwrap();
     let only = |types: Option<Vec<String>>| buzz_db::file_search::FileSearchQuery {
         kinds: vec![buzz_core::kind::KIND_NAMED_FILE],
         homes: vec![f.home],

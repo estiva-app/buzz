@@ -3183,6 +3183,11 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
     for (asked, filter) in [
         ("named files", search("osnova.artifact", "zephyrquartz")),
         ("beside projects", mixed.clone()),
+        // As the apps ask: both types at once, one of them still indexed.
+        (
+            "with highlights",
+            json!([{"fields": "newest", "kinds": [30852], "#k": ["osnova.highlight", "osnova.artifact"], "search": "zephyrquartz"}]),
+        ),
     ] {
         let (status, body) = f.request("/query", filter).await;
         assert_eq!(

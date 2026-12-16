@@ -16,6 +16,7 @@ use std::sync::Arc;
 use axum::{http::StatusCode, Json};
 use buzz_core::fields::{self, FileAddress, Root};
 use buzz_core::file_search;
+use buzz_core::kind::KIND_NAMED_FILE;
 use buzz_core::TenantContext;
 use buzz_db::fields::{ListedRoot, NewestChanges};
 
@@ -605,11 +606,45 @@ fn search_request(filters: &[Value]) -> Result<Option<(&Value, &str)>, QueryErro
             .and_then(|k| u32::try_from(k).ok())
             .unwrap_or_default();
         if !file_search::is_indexed_kind(kind) {
-            let ty = file_search::type_of_kind(kind);
+            let ty = file_search::type_of_kind(kind, None);
             return refuse(&format!("search: {ty} is not indexed"));
         }
     }
+    // A named type is asked for by `#k` (§6.13), on a search of named files
+    // or of every kind: one search never finds is refused, as a kind is,
+    // never answered empty, and so is an empty `#k`, which asks for nothing.
+    if let Some(named) = named_types_asked(filter) {
+        if named.is_empty() {
+            return refuse("search: #k names no type");
+        }
+        for ty in named {
+            let Some(ty) = ty.as_str() else {
+                return refuse("search: #k holds type names");
+            };
+            if !file_search::is_indexed_file(KIND_NAMED_FILE, Some(ty)) {
+                return refuse(&format!("search: {ty} is not indexed"));
+            }
+        }
+    }
     Ok(Some((filter, text)))
+}
+
+/// The `#k` of a search that can find named files (its kinds name 30852, or
+/// it names none): the named types it asks for. `None` for any other search,
+/// whose `#k` only narrows its first records as in any list read.
+fn named_types_asked(filter: &Value) -> Option<&Vec<Value>> {
+    let named_files = match filter.get("kinds").and_then(Value::as_array) {
+        None => true,
+        Some(kinds) => {
+            kinds.is_empty()
+                || kinds
+                    .iter()
+                    .any(|k| k.as_u64() == Some(u64::from(KIND_NAMED_FILE)))
+        }
+    };
+    named_files
+        .then(|| filter.get("#k").and_then(Value::as_array))
+        .flatten()
 }
 
 fn strings_of(filter: &Value, key: &str) -> Option<Vec<String>> {
@@ -645,13 +680,47 @@ async fn search_answer(
         .flatten()
         .filter_map(|k| k.as_u64().and_then(|k| u32::try_from(k).ok()))
         .collect();
-    let ready = |kind: &u32| state.file_search_ready.is_ready(*kind);
+    // A kind is ready when every type it is asked for by is: a named file's
+    // are the `#k` the filter names. A search that names none is of the named
+    // types that are ready, as a search naming no kinds is of the kinds that
+    // are: Artifacts joining never take highlights away.
+    // A `#k` asks for named files alone: no project, issue or page takes a
+    // candidate's place, and only the types it names must be ready.
+    let mut named: Option<Vec<String>> = named_types_asked(filter).map(|types| {
+        types
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect()
+    });
+    if named.is_some() {
+        kinds = vec![KIND_NAMED_FILE];
+    } else if kinds.is_empty() || kinds.contains(&KIND_NAMED_FILE) {
+        let ready_named: Vec<String> = file_search::INDEXED_TYPES
+            .iter()
+            .filter(|(k, name)| *k == KIND_NAMED_FILE && state.file_search_ready.is_ready(name))
+            .map(|(_, name)| (*name).to_owned())
+            .collect();
+        if !ready_named.is_empty() {
+            named = Some(ready_named);
+        }
+    }
+    let ready = |kind: &u32| {
+        file_search::INDEXED_TYPES
+            .iter()
+            .filter(|(k, name)| {
+                *k == *kind
+                    && (*kind != KIND_NAMED_FILE
+                        || named.as_ref().is_none_or(|ks| ks.iter().any(|t| t == name)))
+            })
+            .all(|(_, name)| state.file_search_ready.is_ready(name))
+    };
     let all_ready = if kinds.is_empty() {
         kinds = file_search::INDEXED_TYPES
             .iter()
             .map(|(k, _)| *k)
             .filter(ready)
             .collect();
+        kinds.dedup();
         !kinds.is_empty()
     } else {
         kinds.iter().all(ready)
@@ -682,6 +751,9 @@ async fn search_answer(
         homes,
         authors: strings_of(filter, "authors"),
         ids: strings_of(filter, "#d"),
+        // Only the named types asked for, or ready: one still being indexed
+        // is never answered from.
+        types: named,
         limit: SEARCH_CANDIDATES,
     };
     let hits = state

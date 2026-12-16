@@ -28,6 +28,7 @@ zeroize           = { workspace = true }
 percent-encoding  = "2.3"
 url               = { workspace = true }
 reqwest           = { workspace = true, optional = true }
+html5ever = "0.40.1"
 
 # NO default tokio, NO sqlx, NO redis, NO axum — zero default I/O dependencies
 # (`http-client` is opt-in for crates that already depend on reqwest)

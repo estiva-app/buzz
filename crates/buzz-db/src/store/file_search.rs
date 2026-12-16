@@ -62,6 +62,10 @@ pub struct FileSearchQuery {
     pub authors: Option<Vec<String>>,
     /// Only files with these ids, when given.
     pub ids: Option<Vec<String>>,
+    /// Only named files (30852) of these types (`k`), when given; other kinds
+    /// are unaffected. Applied before the limit, so another type's hits never
+    /// crowd these out.
+    pub types: Option<Vec<String>>,
     /// Most files answered.
     pub limit: i64,
 }
@@ -197,8 +201,10 @@ pub(crate) async fn reindex_file(tx: &mut CommunityTx, file: &FileAddress) -> Re
     // them (§6.15).
     let changes = load_changes(tx.conn(), community, &[file.to_tag_value()], false).await?;
     let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file.d == file.d));
-    let [title, summary, key, text_field] = words::word_fields(file.kind);
-    let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind)
+    // A named file's words are its type's: a highlight's title, an Artifact's page too.
+    let ty = current_k.as_deref().or_else(|| first(&root_tags, "k"));
+    let [title, summary, key, text_field] = words::word_fields(file.kind, ty);
+    let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind, ty)
         .iter()
         .chain([&DELETED_FIELD])
         .filter_map(|field| heads.get(*field))
@@ -370,6 +376,18 @@ impl Db {
                 .push_bind(ids.clone())
                 .push(")");
         }
+        if let Some(types) = &query.types {
+            qb.push(
+                " AND (s.file_kind <> 30852 OR EXISTS (SELECT 1 FROM events e \
+                 WHERE e.community_id = s.community_id AND e.kind = s.file_kind \
+                 AND e.pubkey = s.file_pubkey AND e.d_tag = s.file_d AND e.deleted_at IS NULL \
+                 AND (SELECT t->>1 FROM jsonb_array_elements(e.tags) WITH ORDINALITY AS x(t, n) \
+                      WHERE t->>0 = 'k' ORDER BY n LIMIT 1) = ANY(",
+            )
+            .push_bind(types.clone())
+            // Its type is its first `k`, as the index reads it.
+            .push("::text[])))");
+        }
         // A hit ranks by its best field: title, then summary and key, then text.
         qb.push(
             " ORDER BY CASE WHEN ts_filter(s.search_tsv, '{a}') @@ sq.any_query THEN 0 \
@@ -476,7 +494,7 @@ impl Db {
         Ok(tx)
     }
 
-    /// Rewrite the row of every indexed file of `kind` in `community` from
+    /// Rewrite the row of every indexed file of `kind` and type `name` in `community` from
     /// what is stored: each live first record of it, and each row whose first
     /// record is gone. Idempotent, in batches of [`BACKFILL_BATCH`] files,
     /// each its own admitted transaction; a community whose deletion has
@@ -488,15 +506,19 @@ impl Db {
         &self,
         community: CommunityId,
         kind: u32,
+        name: &str,
     ) -> Result<BackfillCount> {
-        if !INDEXED_TYPES.iter().any(|(k, _)| *k == kind) {
+        if !INDEXED_TYPES.iter().any(|(k, n)| *k == kind && *n == name) {
             return Ok(BackfillCount::default());
         }
         let kinds: Vec<i32> = vec![kind as i32];
-        // Of named files only highlights are indexed: the others are neither
-        // read again nor counted as missing.
-        const ONLY_HIGHLIGHTS: &str =
-            "(kind <> 30852 OR tags @> jsonb_build_array(jsonb_build_array('k', $3::text)))";
+        // Of named files only the type `name` (a file's first `k`, as the
+        // index reads it) is this run's: the others are neither read again
+        // nor counted as missing. The rows already in the index are read
+        // again whatever their type, and the row counts are the kind's.
+        const ONLY_THIS_TYPE: &str =
+            "(kind <> 30852 OR (SELECT t->>1 FROM jsonb_array_elements(tags) \
+             WITH ORDINALITY AS x(t, n) WHERE t->>0 = 'k' ORDER BY n LIMIT 1) = $3::text)";
         let count_rows = |pool: sqlx::PgPool| async move {
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM file_search WHERE community_id = $1 AND file_kind = $2",
@@ -511,14 +533,14 @@ impl Db {
             // scope-lint: manual: checked by hand: binds community_id = $1
             sqlx::AssertSqlSafe(format!("SELECT kind, pubkey, d_tag FROM events \
              WHERE community_id = $1 AND kind = ANY($2) AND deleted_at IS NULL AND d_tag IS NOT NULL \
-             AND {ONLY_HIGHLIGHTS} UNION SELECT file_kind, file_pubkey, file_d FROM file_search \
+             AND {ONLY_THIS_TYPE} UNION SELECT file_kind, file_pubkey, file_d FROM file_search \
              WHERE community_id = $1 AND file_kind = ANY($2) \
              ORDER BY 1, 2, 3",
         )),
         )
         .bind(community.as_uuid())
         .bind(&kinds)
-        .bind(words::HIGHLIGHT_TYPE)
+        .bind(name)
         .fetch_all(&self.pool)
         .await?;
         let files: Vec<FileAddress> = addresses
@@ -556,13 +578,13 @@ impl Db {
                WHERE s.community_id = e.community_id AND s.file_kind = e.kind \
                AND s.file_pubkey = e.pubkey AND s.file_d = e.d_tag)",
             crate::store::forms::current_form_only("e."),
-            ONLY_HIGHLIGHTS
+            ONLY_THIS_TYPE
                 .replace("kind", "e.kind")
                 .replace("tags", "e.tags"),
         )))
         .bind(community.as_uuid())
         .bind(&kinds)
-        .bind(words::HIGHLIGHT_TYPE)
+        .bind(name)
         .fetch_one(&self.pool)
         .await?;
         Ok(BackfillCount {

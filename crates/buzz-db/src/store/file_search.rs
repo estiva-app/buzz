@@ -197,8 +197,10 @@ pub(crate) async fn reindex_file(tx: &mut CommunityTx, file: &FileAddress) -> Re
     // them (§6.15).
     let changes = load_changes(tx.conn(), community, &[file.to_tag_value()], false).await?;
     let heads = fields::fold_heads(&root, changes.iter().filter(|c| c.file.d == file.d));
-    let [title, summary, key, text_field] = words::word_fields(file.kind);
-    let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind)
+    // A named file's words are its type's: a highlight's title, an Artifact's page too.
+    let ty = current_k.as_deref().or_else(|| first(&root_tags, "k"));
+    let [title, summary, key, text_field] = words::word_fields(file.kind, ty);
+    let head_ids: Vec<Vec<u8>> = words::word_fields(file.kind, ty)
         .iter()
         .chain([&DELETED_FIELD])
         .filter_map(|field| heads.get(*field))
@@ -476,7 +478,7 @@ impl Db {
         Ok(tx)
     }
 
-    /// Rewrite the row of every indexed file of `kind` in `community` from
+    /// Rewrite the row of every indexed file of `kind` and type `name` in `community` from
     /// what is stored: each live first record of it, and each row whose first
     /// record is gone. Idempotent, in batches of [`BACKFILL_BATCH`] files,
     /// each its own admitted transaction; a community whose deletion has
@@ -488,13 +490,14 @@ impl Db {
         &self,
         community: CommunityId,
         kind: u32,
+        name: &str,
     ) -> Result<BackfillCount> {
-        if !INDEXED_TYPES.iter().any(|(k, _)| *k == kind) {
+        if !INDEXED_TYPES.iter().any(|(k, n)| *k == kind && *n == name) {
             return Ok(BackfillCount::default());
         }
         let kinds: Vec<i32> = vec![kind as i32];
-        // Of named files only highlights are indexed: the others are neither
-        // read again nor counted as missing.
+        // Of named files only the type `name` is this run's: the others are
+        // neither read again nor counted as missing.
         const ONLY_HIGHLIGHTS: &str =
             "(kind <> 30852 OR tags @> jsonb_build_array(jsonb_build_array('k', $3::text)))";
         let count_rows = |pool: sqlx::PgPool| async move {
@@ -518,7 +521,7 @@ impl Db {
         )
         .bind(community.as_uuid())
         .bind(&kinds)
-        .bind(words::HIGHLIGHT_TYPE)
+        .bind(name)
         .fetch_all(&self.pool)
         .await?;
         let files: Vec<FileAddress> = addresses
@@ -562,7 +565,7 @@ impl Db {
         )))
         .bind(community.as_uuid())
         .bind(&kinds)
-        .bind(words::HIGHLIGHT_TYPE)
+        .bind(name)
         .fetch_one(&self.pool)
         .await?;
         Ok(BackfillCount {

@@ -16,25 +16,45 @@ use crate::kind::{KIND_DOCUMENT, KIND_FILE, KIND_LL_ISSUE, KIND_LL_PROJECT, KIND
 /// The SPEC §13.3 block document, the one labelled text format the relay reads.
 pub const BLOCKS_FORMAT: &str = "estiva-blocks-1";
 
-/// The one named type search finds (§6.1: a named file's type is its first
-/// record's `k`): of the files a named record holds, only highlights are
-/// indexed, so kind 30852 in search means a highlight.
+/// A named type search finds (§6.1: a named file's type is its first record's
+/// `k`): a highlight, found by its title.
 pub const HIGHLIGHT_TYPE: &str = "osnova.highlight";
 
-/// The types search finds by their words, each by its first-record kind. A
-/// type is listed in NIP-11 `file_search` once every file of it is indexed.
-pub const INDEXED_TYPES: [(u32, &str); 5] = [
+/// A named type search finds: an Artifact, a page an AI made, found by its
+/// title, summary and the words on its page (TYPES.md `osnova.artifact`).
+pub const ARTIFACT_TYPE: &str = "osnova.artifact";
+
+/// The §13.7 page format an Artifact's text is written in.
+pub const HTML_FORMAT: &str = "estiva-html-1";
+
+/// The types search finds by their words, each by its first-record kind and,
+/// for a named file, its type. A type is listed in NIP-11 `file_search` once
+/// every file of it is indexed. Kind 30852 in search is one of the named
+/// types here, told apart by `#k`.
+pub const INDEXED_TYPES: [(u32, &str); 6] = [
     (KIND_LL_PROJECT, "osnova.project"),
     (KIND_LL_ISSUE, "osnova.issue"),
     (KIND_DOCUMENT, "osnova.document"),
     (KIND_FILE, "osnova.topic"),
     (KIND_NAMED_FILE, HIGHLIGHT_TYPE),
+    (KIND_NAMED_FILE, ARTIFACT_TYPE),
 ];
 
+/// The NIP-11 name of a file of `kind` whose first record names type `k`, when
+/// search finds it: a named file by its `k`, every other indexed kind by its
+/// own name. `None` for a file search never finds.
+pub fn indexed_type(kind: u32, k: Option<&str>) -> Option<&'static str> {
+    INDEXED_TYPES
+        .iter()
+        .find(|(ik, name)| *ik == kind && (kind != KIND_NAMED_FILE || k == Some(*name)))
+        .map(|(_, name)| *name)
+}
+
 /// Whether a file of `kind` whose first record names type `k` is indexed: a
-/// named file only when it is a highlight, every other indexed kind always.
+/// named file only when its type is a highlight or an Artifact, every other
+/// indexed kind always.
 pub fn is_indexed_file(kind: u32, k: Option<&str>) -> bool {
-    is_indexed_kind(kind) && (kind != KIND_NAMED_FILE || k == Some(HIGHLIGHT_TYPE))
+    indexed_type(kind, k).is_some()
 }
 
 /// The fields a project's words come from (TYPES.md): its title, summary, key
@@ -61,13 +81,18 @@ pub const TOPIC_WORD_FIELDS: [&str; 4] = ["title", "summary", NO_FIELD, NO_FIELD
 /// passages are not words: the passage is found as its page is.
 pub const HIGHLIGHT_WORD_FIELDS: [&str; 4] = ["title", NO_FIELD, NO_FIELD, NO_FIELD];
 
-/// The fields a file of `kind`'s words come from, in the order title,
-/// summary, key, text; [`NO_FIELD`] where the type has none.
-pub fn word_fields(kind: u32) -> [&'static str; 4] {
+/// The fields an Artifact's words come from: its title, summary and the words
+/// on its page. It has no key.
+pub const ARTIFACT_WORD_FIELDS: [&str; 4] = ["title", "summary", NO_FIELD, TEXT_FIELD];
+
+/// The fields a file of `kind` and type `k`'s words come from, in the order
+/// title, summary, key, text; [`NO_FIELD`] where the type has none.
+pub fn word_fields(kind: u32, k: Option<&str>) -> [&'static str; 4] {
     match kind {
         KIND_LL_ISSUE => ISSUE_WORD_FIELDS,
         KIND_DOCUMENT => DOCUMENT_WORD_FIELDS,
         KIND_FILE => TOPIC_WORD_FIELDS,
+        KIND_NAMED_FILE if k == Some(ARTIFACT_TYPE) => ARTIFACT_WORD_FIELDS,
         KIND_NAMED_FILE => HIGHLIGHT_WORD_FIELDS,
         _ => WORD_FIELDS,
     }
@@ -80,28 +105,28 @@ pub fn word_fields(kind: u32) -> [&'static str; 4] {
 pub struct Ready([AtomicBool; INDEXED_TYPES.len()]);
 
 impl Ready {
-    fn slot(&self, kind: u32) -> Option<&AtomicBool> {
-        let i = INDEXED_TYPES.iter().position(|(k, _)| *k == kind)?;
+    fn slot(&self, name: &str) -> Option<&AtomicBool> {
+        let i = INDEXED_TYPES.iter().position(|(_, n)| *n == name)?;
         self.0.get(i)
     }
 
-    /// Mark files of `kind` searchable.
-    pub fn mark(&self, kind: u32) {
-        if let Some(slot) = self.slot(kind) {
+    /// Mark files of the type named `name` searchable.
+    pub fn mark(&self, name: &str) {
+        if let Some(slot) = self.slot(name) {
             slot.store(true, Ordering::Release);
         }
     }
 
-    /// Whether files of `kind` are searchable.
-    pub fn is_ready(&self, kind: u32) -> bool {
-        self.slot(kind).is_some_and(|s| s.load(Ordering::Acquire))
+    /// Whether files of the type named `name` are searchable.
+    pub fn is_ready(&self, name: &str) -> bool {
+        self.slot(name).is_some_and(|s| s.load(Ordering::Acquire))
     }
 
     /// The searchable types, by NIP-11 name.
     pub fn types(&self) -> Vec<&'static str> {
         INDEXED_TYPES
             .iter()
-            .filter(|(kind, _)| self.is_ready(*kind))
+            .filter(|(_, name)| self.is_ready(name))
             .map(|(_, name)| *name)
             .collect()
     }
@@ -121,22 +146,27 @@ pub fn is_indexed_kind(kind: u32) -> bool {
     INDEXED_TYPES.iter().any(|(k, _)| *k == kind)
 }
 
-/// The type a first-record kind holds, for a refusal's words.
-pub fn type_of_kind(kind: u32) -> String {
-    match kind {
-        crate::kind::KIND_FILE => "osnova.topic".to_owned(),
-        crate::kind::KIND_DOCUMENT => "osnova.document".to_owned(),
-        KIND_LL_PROJECT => "osnova.project".to_owned(),
-        crate::kind::KIND_LL_ISSUE => "osnova.issue".to_owned(),
-        KIND_NAMED_FILE => HIGHLIGHT_TYPE.to_owned(),
-        other => format!("kind {other}"),
+/// The type a first-record kind holds, for a refusal's words: a named file's
+/// is its `k`.
+pub fn type_of_kind(kind: u32, k: Option<&str>) -> String {
+    match (kind, k) {
+        (KIND_NAMED_FILE, Some(k)) => k.to_owned(),
+        (KIND_NAMED_FILE, None) => "a named type".to_owned(),
+        _ => indexed_type(kind, None).map_or_else(|| format!("kind {kind}"), str::to_owned),
     }
 }
 
 /// Whether a change to `field` of a file of `kind` can change its words or
-/// whether it is found at all.
+/// whether it is found at all. A change does not name its file's type, so for
+/// a named file it is any field one of its indexed types is found by: the
+/// re-index then reads the words its own type has.
 pub fn changes_words(kind: u32, field: &str) -> bool {
-    field == DELETED_FIELD || (field != NO_FIELD && word_fields(kind).contains(&field))
+    field == DELETED_FIELD
+        || (field != NO_FIELD
+            && INDEXED_TYPES
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .any(|(_, name)| word_fields(kind, Some(name)).contains(&field)))
 }
 
 /// A file's current text and the format its writer named.
@@ -166,6 +196,7 @@ pub struct SearchWords {
 pub fn search_words(title: &str, summary: &str, key: &str, text: Text<'_>) -> SearchWords {
     let words = match text.format {
         Some(BLOCKS_FORMAT) => block_text(text.value),
+        Some(HTML_FORMAT) => html_text(text.value),
         // A text with no label is §13.2 marker text (§13.4).
         None => marker_text(text.value),
         // A format the relay does not read adds no words.
@@ -235,6 +266,86 @@ fn collect(node: &Value, out: &mut String) {
     // A block ends its line, so a word never runs into the next block's.
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
+    }
+}
+
+/// The words on a §13.7 page: its text, a block per line, with what a
+/// stylesheet, a script, a template or a title holds left out. Read with an
+/// HTML tokenizer, so a `<` inside an attribute or a comment never makes words
+/// and a tag's name or attributes never are any.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-artifact-is-shared-like-a-signal-and-the-document-app-draws-the-whole-page.md
+pub fn html_text(content: &str) -> String {
+    use html5ever::tendril::StrTendril;
+    use html5ever::tokenizer::{BufferQueue, Tokenizer, TokenizerOpts};
+
+    let tokenizer = Tokenizer::new(PageWords::default(), TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from(content));
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.out.take()
+}
+
+/// Elements whose content is never words on the page.
+const UNSEEN: [&str; 5] = ["style", "script", "noscript", "template", "title"];
+
+/// Elements that sit inside a line: every other tag ends one.
+const INLINE: [&str; 20] = [
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "data", "del", "dfn", "em", "i", "ins", "kbd",
+    "mark", "q", "s", "small", "span", "strong",
+];
+
+/// What [`html_text`] keeps as it reads.
+#[derive(Default)]
+struct PageWords {
+    out: std::cell::RefCell<String>,
+    /// How deep inside an [`UNSEEN`] element the reader is.
+    unseen: std::cell::Cell<u32>,
+}
+
+impl html5ever::tokenizer::TokenSink for PageWords {
+    type Handle = ();
+
+    fn process_token(
+        &self,
+        token: html5ever::tokenizer::Token,
+        _line: u64,
+    ) -> html5ever::tokenizer::TokenSinkResult<()> {
+        use html5ever::tokenizer::states::RawKind;
+        use html5ever::tokenizer::{TagKind, Token, TokenSinkResult};
+
+        match token {
+            Token::CharacterTokens(words) if self.unseen.get() == 0 => {
+                let mut out = self.out.borrow_mut();
+                if out.len() <= MAX_TEXT_BYTES {
+                    out.push_str(&words);
+                }
+            }
+            Token::TagToken(tag) => {
+                let name: &str = &tag.name;
+                if UNSEEN.contains(&name) {
+                    match tag.kind {
+                        TagKind::StartTag if !tag.self_closing => {
+                            self.unseen.set(self.unseen.get() + 1);
+                            // What a stylesheet or a script holds is never tags: read it to its end tag.
+                            if name != "template" {
+                                return TokenSinkResult::RawData(RawKind::Rawtext);
+                            }
+                        }
+                        TagKind::EndTag => self.unseen.set(self.unseen.get().saturating_sub(1)),
+                        TagKind::StartTag => {}
+                    }
+                } else if !INLINE.contains(&name) {
+                    // A block ends its line, so a word never runs into the next block's.
+                    let mut out = self.out.borrow_mut();
+                    if !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+            _ => {}
+        }
+        TokenSinkResult::Continue
     }
 }
 
@@ -472,7 +583,11 @@ mod tests {
         assert!(!is_indexed_file(KIND_NAMED_FILE, None));
         assert!(is_indexed_file(KIND_LL_ISSUE, None));
         assert!(!is_indexed_file(9802, Some("osnova.highlight")));
-        assert_eq!(type_of_kind(KIND_LL_ISSUE), "osnova.issue");
+        assert_eq!(type_of_kind(KIND_LL_ISSUE, None), "osnova.issue");
+        assert_eq!(
+            type_of_kind(KIND_NAMED_FILE, Some("acme.invoice")),
+            "acme.invoice"
+        );
     }
 
     /// A type is searchable on its own: issues joining never take projects
@@ -481,16 +596,16 @@ mod tests {
     fn each_type_is_searchable_on_its_own() {
         let ready = Ready::default();
         assert!(ready.types().is_empty());
-        ready.mark(KIND_LL_PROJECT);
+        ready.mark("osnova.project");
         assert_eq!(ready.types(), ["osnova.project"]);
-        assert!(!ready.is_ready(KIND_LL_ISSUE));
-        ready.mark(KIND_LL_ISSUE);
-        ready.mark(9802);
+        assert!(!ready.is_ready("osnova.issue"));
+        ready.mark("osnova.issue");
+        ready.mark("acme.invoice");
         assert_eq!(ready.types(), ["osnova.project", "osnova.issue"]);
-        assert!(!ready.is_ready(KIND_NAMED_FILE));
-        assert!(!ready.is_ready(KIND_DOCUMENT));
-        ready.mark(KIND_DOCUMENT);
-        ready.mark(KIND_FILE);
+        assert!(!ready.is_ready(HIGHLIGHT_TYPE));
+        assert!(!ready.is_ready("osnova.document"));
+        ready.mark("osnova.document");
+        ready.mark("osnova.topic");
         assert_eq!(
             ready.types(),
             [
@@ -500,8 +615,58 @@ mod tests {
                 "osnova.topic"
             ]
         );
-        ready.mark(KIND_NAMED_FILE);
+        ready.mark(HIGHLIGHT_TYPE);
         assert_eq!(ready.types().last(), Some(&"osnova.highlight"));
+        // Artifacts joining, of the same kind, never take highlights away while they are indexed.
+        assert!(!ready.is_ready(ARTIFACT_TYPE));
+        ready.mark(ARTIFACT_TYPE);
+        assert_eq!(ready.types()[4..], ["osnova.highlight", "osnova.artifact"]);
+    }
+
+    /// An Artifact is found by its title, summary and the words on its page; a
+    /// highlight, of the same kind, still only by its title.
+    #[test]
+    fn an_artifact_is_found_by_the_words_on_its_page() {
+        assert!(is_indexed_file(KIND_NAMED_FILE, Some(ARTIFACT_TYPE)));
+        assert_eq!(
+            indexed_type(KIND_NAMED_FILE, Some(ARTIFACT_TYPE)),
+            Some(ARTIFACT_TYPE)
+        );
+        assert_eq!(
+            indexed_type(KIND_NAMED_FILE, Some(HIGHLIGHT_TYPE)),
+            Some(HIGHLIGHT_TYPE)
+        );
+        assert_eq!(
+            indexed_type(KIND_LL_ISSUE, Some("anything")),
+            Some("osnova.issue")
+        );
+        assert_eq!(
+            word_fields(KIND_NAMED_FILE, Some(ARTIFACT_TYPE)),
+            ["title", "summary", "", "description"]
+        );
+        let page = "<h1>Review</h1><p>The <b>zephyr</b>quartz sits <a href=\"x<y\">here</a></p>\
+                    <style>p{color:red}/* lostword */</style><script>scriptword()</script>\
+                    <template><p>templateword</p></template><!-- commentword --><td>cell</td><td>two</td>";
+        let found = search_words(
+            "Title",
+            "Sum",
+            "",
+            Text {
+                value: page,
+                format: Some(HTML_FORMAT),
+            },
+        );
+        assert_eq!(found.text, "Review\nThe zephyrquartz sits here\ncell\ntwo");
+        for absent in [
+            "lostword",
+            "scriptword",
+            "templateword",
+            "commentword",
+            "href",
+            "color",
+        ] {
+            assert!(!found.text.contains(absent), "{absent}");
+        }
     }
 
     /// A document has no key and a topic no text: a change to a field a type
@@ -510,10 +675,10 @@ mod tests {
     #[test]
     fn a_topic_has_no_text_and_a_document_no_key() {
         assert_eq!(
-            word_fields(KIND_DOCUMENT),
+            word_fields(KIND_DOCUMENT, None),
             ["title", "summary", "", "description"]
         );
-        assert_eq!(word_fields(KIND_FILE), ["title", "summary", "", ""]);
+        assert_eq!(word_fields(KIND_FILE, None), ["title", "summary", "", ""]);
         assert!(changes_words(KIND_DOCUMENT, TEXT_FIELD));
         assert!(!changes_words(KIND_FILE, TEXT_FIELD));
         assert!(!changes_words(KIND_DOCUMENT, "key"));
@@ -525,10 +690,17 @@ mod tests {
     /// deleting it takes it out; its word, sources and passages are never words.
     #[test]
     fn a_highlight_is_found_by_its_title() {
-        assert_eq!(word_fields(KIND_NAMED_FILE), ["title", "", "", ""]);
+        assert_eq!(
+            word_fields(KIND_NAMED_FILE, Some(HIGHLIGHT_TYPE)),
+            ["title", "", "", ""]
+        );
         assert!(changes_words(KIND_NAMED_FILE, "title"));
         assert!(changes_words(KIND_NAMED_FILE, DELETED_FIELD));
-        for field in ["word", "summary", "sources", "description"] {
+        // A change names no type: a named file's summary and text are an Artifact's words, so they re-index it.
+        for field in ["summary", "description"] {
+            assert!(changes_words(KIND_NAMED_FILE, field), "{field}");
+        }
+        for field in ["word", "sources", "status"] {
             assert!(!changes_words(KIND_NAMED_FILE, field), "{field}");
         }
     }

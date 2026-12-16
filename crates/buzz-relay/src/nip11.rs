@@ -778,12 +778,14 @@ mod tests {
     /// every file (SPEC §6.13); before, an app searches by title.
     #[tokio::test]
     async fn file_search_is_advertised_only_after_the_backfill() {
-        let state =
-            crate::state::tests::test_state_with_unreachable_database_url("postgres://127.0.0.1:1/none")
-                .await;
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
         cache_example_host(&state);
         let doc = |state| async move {
-            serde_json::to_value(super::nip11_document(state, "relay.example").await.unwrap()).unwrap()
+            serde_json::to_value(super::nip11_document(state, "relay.example").await.unwrap())
+                .unwrap()
         };
         assert!(doc(&state).await.get("file_search").is_none());
         // The list read is advertised on its own key from the start, and
@@ -796,14 +798,12 @@ mod tests {
             doc(&state).await["files"],
             serde_json::json!({"requires_prev": ["osnova.project", "osnova.issue", "osnova.document", "osnova.topic"]})
         );
-        state
-            .file_search_ready
-            .mark(buzz_core::kind::KIND_LL_PROJECT);
+        state.file_search_ready.mark("osnova.project");
         assert_eq!(
             doc(&state).await["file_search"],
             serde_json::json!({"types": ["osnova.project"], "max_page_size": 20})
         );
-        state.file_search_ready.mark(buzz_core::kind::KIND_LL_ISSUE);
+        state.file_search_ready.mark("osnova.issue");
         assert_eq!(
             doc(&state).await["file_search"],
             serde_json::json!({"types": ["osnova.project", "osnova.issue"], "max_page_size": 20})
@@ -1075,13 +1075,17 @@ mod tests {
     /// the four base types and never growing (SPEC §6.13, "NIP-11").
     #[tokio::test]
     async fn files_names_the_four_base_types_with_no_switch() {
-        let state =
-            crate::state::tests::test_state_with_unreachable_database_url("postgres://127.0.0.1:1/none")
-                .await;
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
         cache_example_host(&state);
-        let doc =
-            serde_json::to_value(super::nip11_document(&state, "relay.example").await.unwrap())
-                .unwrap();
+        let doc = serde_json::to_value(
+            super::nip11_document(&state, "relay.example")
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             doc["files"],
             serde_json::json!({"requires_prev": [

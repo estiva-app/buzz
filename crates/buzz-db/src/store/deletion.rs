@@ -10514,9 +10514,13 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         // The backfill, the other writer, skips a community whose deletion
         // has started and writes nothing.
         assert_eq!(
-            db.backfill_file_search(request.community_id, buzz_core::kind::KIND_LL_PROJECT)
-                .await
-                .expect("backfill skips a quiescing community"),
+            db.backfill_file_search(
+                request.community_id,
+                buzz_core::kind::KIND_LL_PROJECT,
+                "osnova.project"
+            )
+            .await
+            .expect("backfill skips a quiescing community"),
             crate::file_search::BackfillCount::default()
         );
         assert_eq!(

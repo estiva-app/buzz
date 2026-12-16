@@ -16,6 +16,7 @@ use std::sync::Arc;
 use axum::{http::StatusCode, Json};
 use buzz_core::fields::{self, FileAddress, Root};
 use buzz_core::file_search;
+use buzz_core::kind::KIND_NAMED_FILE;
 use buzz_core::TenantContext;
 use buzz_db::fields::{ListedRoot, NewestChanges};
 
@@ -605,7 +606,20 @@ fn search_request(filters: &[Value]) -> Result<Option<(&Value, &str)>, QueryErro
             .and_then(|k| u32::try_from(k).ok())
             .unwrap_or_default();
         if !file_search::is_indexed_kind(kind) {
-            let ty = file_search::type_of_kind(kind);
+            let ty = file_search::type_of_kind(kind, None);
+            return refuse(&format!("search: {ty} is not indexed"));
+        }
+    }
+    // A named type is asked for by `#k` (§6.13): one search never finds is
+    // refused, as a kind is, never answered empty.
+    for ty in filter
+        .get("#k")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let ty = ty.as_str().unwrap_or_default();
+        if !file_search::is_indexed_file(KIND_NAMED_FILE, Some(ty)) {
             return refuse(&format!("search: {ty} is not indexed"));
         }
     }
@@ -645,13 +659,45 @@ async fn search_answer(
         .flatten()
         .filter_map(|k| k.as_u64().and_then(|k| u32::try_from(k).ok()))
         .collect();
-    let ready = |kind: &u32| state.file_search_ready.is_ready(*kind);
+    // A kind is ready when every type it is asked for by is: a named file's
+    // are the `#k` the filter names. A search of named files alone that names
+    // none is of the named types that are ready, as a search naming no kinds
+    // is of the kinds that are: Artifacts joining never take highlights away.
+    let mut named = strings_of(filter, "#k");
+    let mut narrowed = false;
+    if named.is_none() && kinds == [KIND_NAMED_FILE] {
+        let ready_named: Vec<String> = file_search::INDEXED_TYPES
+            .iter()
+            .filter(|(k, name)| *k == KIND_NAMED_FILE && state.file_search_ready.is_ready(name))
+            .map(|(_, name)| (*name).to_owned())
+            .collect();
+        narrowed = !ready_named.is_empty()
+            && ready_named.len()
+                < file_search::INDEXED_TYPES
+                    .iter()
+                    .filter(|(k, _)| *k == KIND_NAMED_FILE)
+                    .count();
+        if !ready_named.is_empty() {
+            named = Some(ready_named);
+        }
+    }
+    let ready = |kind: &u32| {
+        file_search::INDEXED_TYPES
+            .iter()
+            .filter(|(k, name)| {
+                *k == *kind
+                    && (*kind != KIND_NAMED_FILE
+                        || named.as_ref().is_none_or(|ks| ks.iter().any(|t| t == name)))
+            })
+            .all(|(_, name)| state.file_search_ready.is_ready(name))
+    };
     let all_ready = if kinds.is_empty() {
         kinds = file_search::INDEXED_TYPES
             .iter()
             .map(|(k, _)| *k)
             .filter(ready)
             .collect();
+        kinds.dedup();
         !kinds.is_empty()
     } else {
         kinds.iter().all(ready)
@@ -707,6 +753,10 @@ async fn search_answer(
         // another kind with a hit's `d` never takes its place in the read.
         f.insert("kinds".to_owned(), json!(query.kinds));
         f.insert("limit".to_owned(), json!(hits.len()));
+        // A named type still being indexed is never answered from.
+        if let (true, Some(named)) = (narrowed, &named) {
+            f.insert("#k".to_owned(), json!(named));
+        }
     }
     let mut roots: HashMap<FileAddress, (Value, ListedRoot)> =
         read(state, tenant, caller, vec![root_filter])

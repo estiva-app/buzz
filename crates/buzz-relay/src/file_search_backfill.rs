@@ -33,7 +33,7 @@ pub async fn run(state: Arc<AppState>) {
         loop {
             match backfill_once(&state, kind, name).await {
                 Ok(true) => {
-                    state.file_search_ready.mark(kind);
+                    state.file_search_ready.mark(name);
                     info!(
                         file_type = name,
                         "file search backfill complete; NIP-11 file_search lists it"
@@ -58,7 +58,7 @@ pub async fn run(state: Arc<AppState>) {
 async fn backfill_once(state: &AppState, kind: u32, name: &str) -> buzz_db::Result<bool> {
     let mut complete = true;
     for community in state.db.active_community_ids().await? {
-        let count = state.db.backfill_file_search(community, kind).await?;
+        let count = state.db.backfill_file_search(community, kind, name).await?;
         info!(
             community_id = %community.as_uuid(),
             file_type = name,

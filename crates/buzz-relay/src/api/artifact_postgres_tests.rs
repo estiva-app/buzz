@@ -175,7 +175,11 @@ impl Fixture {
         let stored = self
             .state
             .db
-            .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(self.community, None), event, &d)
+            .replace_parameterized_event_with_status(
+                buzz_db::Scope::channel_or_home(self.community, None),
+                event,
+                &d,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1297,7 +1301,11 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
     // An issue from before the close, with its text in its first record.
     f.state
         .db
-        .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(f.community, Some(f.private)), &issue, &issue_d)
+        .replace_parameterized_event_with_status(
+            buzz_db::Scope::channel_or_home(f.community, Some(f.private)),
+            &issue,
+            &issue_d,
+        )
         .await
         .unwrap();
     let change = |a: &str, d: &str, field: &str, value: &str, prev: &Event, at: u64| {
@@ -1465,9 +1473,7 @@ async fn a_search_answers_records_and_matches_only_to_readers_of_the_home() {
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "{body}"
     );
-    f.state
-        .file_search_ready
-        .mark(buzz_core::kind::KIND_LL_PROJECT);
+    f.state.file_search_ready.mark("osnova.project");
 
     let (status, body) = f.request("/query", search("zanzib")).await;
     assert!(status.is_success(), "{body}");
@@ -1610,12 +1616,15 @@ impl Fixture {
         let meta = self
             .state
             .db
-            .query_events(buzz_db::Scope::Community(community), &buzz_db::event::EventQuery {
-                kinds: Some(vec![39000]),
-                d_tag: Some(folder.to_string()),
-                limit: Some(1),
-                ..buzz_db::event::EventQuery::for_community(community)
-            })
+            .query_events(
+                buzz_db::Scope::Community(community),
+                &buzz_db::event::EventQuery {
+                    kinds: Some(vec![39000]),
+                    d_tag: Some(folder.to_string()),
+                    limit: Some(1),
+                    ..buzz_db::event::EventQuery::for_community(community)
+                },
+            )
             .await
             .unwrap();
         let event = &meta.first().expect("a signed kind:39000").event;
@@ -1672,7 +1681,12 @@ async fn the_company_folder_is_marked_once_and_born_with_a_workspace() {
     let write = f
         .state
         .db
-        .create_community_with_owner(buzz_db::Scope::Fleet, &host, &owner.public_key().to_hex(), &f.state.relay_keypair)
+        .create_community_with_owner(
+            buzz_db::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &f.state.relay_keypair,
+        )
         .await
         .unwrap();
     let buzz_db::CreateCommunityWithOwnerResult::Created(created) = write.outcome else {
@@ -2072,7 +2086,11 @@ async fn issues_are_kept_in_order_with_no_switch() {
     let (hidden_d, hidden) = issue(&f.peer, &f.private.to_string(), vec![], "", now - 15);
     f.state
         .db
-        .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(f.community, None), &hidden, &hidden_d)
+        .replace_parameterized_event_with_status(
+            buzz_db::Scope::channel_or_home(f.community, None),
+            &hidden,
+            &hidden_d,
+        )
         .await
         .unwrap();
     // By its first record: told nothing of the file.
@@ -2181,7 +2199,13 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&f.owner), "admin", None, &keys)
+        .add_relay_member(
+            buzz_db::Scope::Home(f.community),
+            &hex(&f.owner),
+            "admin",
+            None,
+            &keys,
+        )
         .await
         .unwrap();
     assert!(write.company.is_empty(), "{:?}", write.company);
@@ -2190,7 +2214,13 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&f.peer), "member", None, &keys)
+        .add_relay_member(
+            buzz_db::Scope::Home(f.community),
+            &hex(&f.peer),
+            "member",
+            None,
+            &keys,
+        )
         .await
         .unwrap();
     assert_eq!(write.company.len(), 1);
@@ -2351,7 +2381,13 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let _ = f
         .state
         .db
-        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&colleague), "admin", None, &keys)
+        .add_relay_member(
+            buzz_db::Scope::Home(f.community),
+            &hex(&colleague),
+            "admin",
+            None,
+            &keys,
+        )
         .await
         .unwrap();
     let mark = signed(
@@ -2388,7 +2424,13 @@ async fn everyone_in_the_company_is_on_the_company_team_and_stays() {
     let write = f
         .state
         .db
-        .add_relay_member(buzz_db::Scope::Home(f.community), &hex(&operator), "member", None, &keys)
+        .add_relay_member(
+            buzz_db::Scope::Home(f.community),
+            &hex(&operator),
+            "member",
+            None,
+            &keys,
+        )
         .await
         .unwrap();
     command(&write.company[0], 9000, &hex(&operator));
@@ -2808,7 +2850,12 @@ async fn a_team_that_ever_held_a_file_is_archived_not_deleted() {
     assert!(f
         .state
         .db
-        .soft_delete_event_and_update_thread(buzz_db::Scope::Community(f.community), root.id.as_bytes().as_slice(), None, None)
+        .soft_delete_event_and_update_thread(
+            buzz_db::Scope::Community(f.community),
+            root.id.as_bytes().as_slice(),
+            None,
+            None
+        )
         .await
         .unwrap());
     let (_, body) = f.try_publish(&delete_team(&removed, now - 18)).await;
@@ -2896,7 +2943,11 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
     // A topic from before the close, with content in its first record.
     f.state
         .db
-        .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(f.community, Some(f.home)), &topic, &topic_d)
+        .replace_parameterized_event_with_status(
+            buzz_db::Scope::channel_or_home(f.community, Some(f.home)),
+            &topic,
+            &topic_d,
+        )
         .await
         .unwrap();
 
@@ -2914,9 +2965,7 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
         |kinds: Value, typed: &str| json!([{"fields": "newest", "kinds": kinds, "search": typed}]);
 
     // Documents ready, topics still being indexed.
-    f.state
-        .file_search_ready
-        .mark(buzz_core::kind::KIND_DOCUMENT);
+    f.state.file_search_ready.mark("osnova.document");
     for typed in ["wombatq", "numbatz", "bilbyj"] {
         let (status, body) = f.request("/query", search(json!([30842]), typed)).await;
         assert!(status.is_success(), "{typed}: {body}");
@@ -2932,7 +2981,7 @@ async fn search_finds_a_page_by_its_words_and_a_topic_by_its_title() {
     );
 
     // Topics ready: found by its title, never by its old content.
-    f.state.file_search_ready.mark(buzz_core::kind::KIND_FILE);
+    f.state.file_search_ready.mark("osnova.topic");
     let topic_a = format!("30840:{me}:{topic_d}");
     let (status, body) = f.request("/query", search(json!([30840]), "dingop")).await;
     assert!(status.is_success(), "{body}");
@@ -2997,7 +3046,11 @@ async fn search_finds_a_highlight_by_its_title_and_no_other_named_type() {
     let count = f
         .state
         .db
-        .backfill_file_search(f.community, buzz_core::kind::KIND_NAMED_FILE)
+        .backfill_file_search(
+            f.community,
+            buzz_core::kind::KIND_NAMED_FILE,
+            buzz_core::file_search::HIGHLIGHT_TYPE,
+        )
         .await
         .unwrap();
     assert_eq!(count.missing, 0, "{count:?}");
@@ -3021,7 +3074,7 @@ async fn search_finds_a_highlight_by_its_title_and_no_other_named_type() {
     );
     f.state
         .file_search_ready
-        .mark(buzz_core::kind::KIND_NAMED_FILE);
+        .mark(buzz_core::file_search::HIGHLIGHT_TYPE);
     let (status, body) = f.request("/query", search("numbatzorp")).await;
     assert!(status.is_success(), "{body}");
     assert_eq!(found(&body), vec![mark_a], "{body}");
@@ -3032,6 +3085,114 @@ async fn search_finds_a_highlight_by_its_title_and_no_other_named_type() {
             "{typed}: {body}"
         );
     }
+}
+
+/// 6d75ae75, SPEC §6.13: an Artifact is found by the words on its page (its
+/// §13.7 HTML read for its text, never a tag, a stylesheet or a script) and by
+/// its summary, when the search names it by `#k`; a highlight search of the
+/// same words finds nothing, a `#k` naming a type search never finds is
+/// refused, and Artifacts are not searched before their backfill.
+/// Mutations: drop `HTML_FORMAT`'s reader → RED (the page's word finds
+/// nothing); index `<style>` text → RED ("lostword" finds it); drop the `#k`
+/// refusal → RED (`acme.invoice` is answered).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn search_finds_an_artifact_by_the_words_on_its_page() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs() - 100;
+    let t = tag_of;
+    let h = f.home.to_string();
+    let me = f.owner.public_key().to_hex();
+    let d = Uuid::new_v4().to_string();
+    let a = format!("30852:{me}:{d}");
+    let first = signed(
+        &f.owner,
+        30852,
+        vec![
+            t(&["d", &d]),
+            t(&["k", "osnova.artifact"]),
+            t(&["h", &h]),
+            t(&["set", "title", "Probe review"]),
+            t(&["set", "summary", "About the quokkablend"]),
+        ],
+        "",
+        now,
+    );
+    f.publish(&first).await;
+    let page = "<h1>Review</h1><p>The <b>zephyr</b>quartz rollout</p>\
+                <style>p{color:red}/* lostword */</style>";
+    f.publish(&signed(
+        &f.owner,
+        1851,
+        vec![
+            t(&["a", &a]),
+            t(&["O", &d]),
+            t(&["field", buzz_core::fields::TEXT_FIELD]),
+            t(&["value", page]),
+            t(&["h", &h]),
+            t(&["content-format", "estiva-html-1"]),
+            t(&["prev", &first.id.to_hex()]),
+        ],
+        "",
+        now + 1,
+    ))
+    .await;
+    let count = f
+        .state
+        .db
+        .backfill_file_search(
+            f.community,
+            buzz_core::kind::KIND_NAMED_FILE,
+            buzz_core::file_search::ARTIFACT_TYPE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(count.missing, 0, "{count:?}");
+
+    let found = |body: &Value| -> Vec<String> {
+        body["matches"]
+            .as_array()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|m| m["a"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let search = |k: &str, typed: &str| json!([{"fields": "newest", "kinds": [30852], "#k": [k], "search": typed}]);
+    let (status, body) = f
+        .request("/query", search("osnova.artifact", "zephyrquartz"))
+        .await;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "not searched before its backfill: {body}"
+    );
+    f.state
+        .file_search_ready
+        .mark(buzz_core::file_search::ARTIFACT_TYPE);
+    f.state
+        .file_search_ready
+        .mark(buzz_core::file_search::HIGHLIGHT_TYPE);
+    for typed in ["zephyrquartz", "quokkablend", "probe"] {
+        let (status, body) = f.request("/query", search("osnova.artifact", typed)).await;
+        assert!(status.is_success(), "{typed}: {body}");
+        assert_eq!(found(&body), vec![a.clone()], "{typed}: {body}");
+    }
+    for (k, typed) in [
+        ("osnova.artifact", "lostword"),
+        ("osnova.highlight", "zephyrquartz"),
+    ] {
+        let (status, body) = f.request("/query", search(k, typed)).await;
+        assert!(
+            status.is_success() && found(&body).is_empty(),
+            "{k} {typed}: {body}"
+        );
+    }
+    let (status, body) = f
+        .request("/query", search("acme.invoice", "zephyrquartz"))
+        .await;
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
 }
 
 /// ATO-2, SPEC §6.15: a To-do converts into an issue in place and back. The
@@ -3052,7 +3213,7 @@ async fn search_finds_a_highlight_by_its_title_and_no_other_named_type() {
 #[ignore = "requires Postgres"]
 async fn a_to_do_converts_into_an_issue_and_back() {
     let f = Fixture::new().await;
-    f.state.file_search_ready.mark(30851);
+    f.state.file_search_ready.mark("osnova.issue");
     let now = nostr::Timestamp::now().as_secs() - 100;
     let h = f.private.to_string();
     let other = f.home.to_string();

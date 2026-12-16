@@ -86,7 +86,11 @@ impl Fixture {
     /// field's first change follows.
     async fn store_root(&self, root: &Event, d: &str) {
         self.db
-            .replace_parameterized_event_with_status(buzz_db::Scope::channel_or_home(self.community, None), root, d)
+            .replace_parameterized_event_with_status(
+                buzz_db::Scope::channel_or_home(self.community, None),
+                root,
+                d,
+            )
             .await
             .expect("store first record");
         let key = (d.to_owned(), String::new());
@@ -279,7 +283,8 @@ impl Fixture {
     async fn remove(&self, event: &Event) {
         assert!(self
             .db
-            .soft_delete_event_and_update_thread(buzz_db::Scope::Community(self.community),
+            .soft_delete_event_and_update_thread(
+                buzz_db::Scope::Community(self.community),
                 event.id.as_bytes().as_slice(),
                 None,
                 None
@@ -370,7 +375,13 @@ async fn a_deleted_project_is_not_found_and_a_restored_one_is() {
     let pubkey = f.qa1.public_key().to_bytes();
     assert!(f
         .db
-        .soft_delete_by_coordinate(buzz_db::Scope::Home(f.community), 30850, &pubkey, "p1", (T0 + 10) as i64)
+        .soft_delete_by_coordinate(
+            buzz_db::Scope::Home(f.community),
+            30850,
+            &pubkey,
+            "p1",
+            (T0 + 10) as i64
+        )
         .await
         .unwrap());
     assert!(f.found("delta").await.is_empty());
@@ -477,7 +488,10 @@ async fn the_backfill_indexes_every_project_and_is_idempotent() {
         .unwrap();
     assert!(f.found("novemb").await.is_empty());
 
-    let count = f.db.backfill_file_search(f.community, 30850).await.unwrap();
+    let count =
+        f.db.backfill_file_search(f.community, 30850, "osnova.project")
+            .await
+            .unwrap();
     assert_eq!(
         (
             count.rows_before,
@@ -488,7 +502,10 @@ async fn the_backfill_indexes_every_project_and_is_idempotent() {
         (0, 2, 2, 0)
     );
     assert_eq!(f.found("novemb").await, vec!["b1"]);
-    let again = f.db.backfill_file_search(f.community, 30850).await.unwrap();
+    let again =
+        f.db.backfill_file_search(f.community, 30850, "osnova.project")
+            .await
+            .unwrap();
     assert_eq!(
         (again.rows_before, again.rows_after, again.missing),
         (2, 2, 0)
@@ -539,7 +556,10 @@ async fn an_issue_is_found_by_the_words_of_its_current_fields() {
         .await
         .unwrap();
     f.project("p1", "Mike plan", &[]).await;
-    let count = f.db.backfill_file_search(f.community, 30851).await.unwrap();
+    let count =
+        f.db.backfill_file_search(f.community, 30851, "osnova.issue")
+            .await
+            .unwrap();
     assert_eq!((count.files, count.rows_after, count.missing), (1, 1, 0));
     assert_eq!(f.found_issues(vec![f.home], "oxfor").await, vec!["i1"]);
 }
@@ -566,7 +586,10 @@ async fn an_issue_record_of_a_file_now_in_another_form_is_not_missing() {
     .await
     .unwrap();
 
-    let count = f.db.backfill_file_search(f.community, 30851).await.unwrap();
+    let count =
+        f.db.backfill_file_search(f.community, 30851, "osnova.issue")
+            .await
+            .unwrap();
     assert_eq!((count.rows_after, count.missing), (1, 0));
     assert_eq!(f.found_issues(vec![f.home], "sprock").await, vec!["i1"]);
 }

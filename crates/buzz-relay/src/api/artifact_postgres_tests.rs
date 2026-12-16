@@ -3091,10 +3091,12 @@ async fn search_finds_a_highlight_by_its_title_and_no_other_named_type() {
 /// §13.7 HTML read for its text, never a tag, a stylesheet or a script) and by
 /// its summary, when the search names it by `#k`; a highlight search of the
 /// same words finds nothing, a `#k` naming a type search never finds is
-/// refused, and Artifacts are not searched before their backfill.
+/// refused, Artifacts are not searched before their backfill, and a
+/// highlight ranked above it never takes its place among the candidates.
 /// Mutations: drop `HTML_FORMAT`'s reader → RED (the page's word finds
 /// nothing); index `<style>` text → RED ("lostword" finds it); drop the `#k`
-/// refusal → RED (`acme.invoice` is answered).
+/// refusal → RED (`acme.invoice` is answered); ignore `FileSearchQuery::types`
+/// → RED (the highlight is the one candidate; seen 16 Dec).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn search_finds_an_artifact_by_the_words_on_its_page() {
@@ -3193,6 +3195,51 @@ async fn search_finds_an_artifact_by_the_words_on_its_page() {
         .request("/query", search("acme.invoice", "zephyrquartz"))
         .await;
     assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+    // `#k` narrows before the candidates are cut: a highlight holding the
+    // word in its title ranks first, yet never takes the Artifact's place.
+    let hd = Uuid::new_v4().to_string();
+    f.publish(&signed(
+        &f.owner,
+        30852,
+        vec![
+            t(&["d", &hd]),
+            t(&["k", "osnova.highlight"]),
+            t(&["h", &h]),
+            t(&["set", "title", "Zephyrquartz notes"]),
+        ],
+        "",
+        now + 2,
+    ))
+    .await;
+    let words = buzz_search::WordStartSql::new("zephyrquartz").unwrap();
+    let only = |types: Option<Vec<String>>| buzz_db::file_search::FileSearchQuery {
+        kinds: vec![buzz_core::kind::KIND_NAMED_FILE],
+        homes: vec![f.home],
+        authors: None,
+        ids: None,
+        types,
+        limit: 1,
+    };
+    let first = |hits: Vec<buzz_db::file_search::FileHit>| -> Vec<String> {
+        hits.into_iter().map(|h| h.file.to_tag_value()).collect()
+    };
+    let db = &f.state.db;
+    let all = db
+        .search_files(f.community, &only(None), &words)
+        .await
+        .unwrap();
+    assert_eq!(
+        first(all),
+        vec![format!("30852:{me}:{hd}")],
+        "the highlight ranks first"
+    );
+    let artifacts = only(Some(vec!["osnova.artifact".to_owned()]));
+    let hits = db
+        .search_files(f.community, &artifacts, &words)
+        .await
+        .unwrap();
+    assert_eq!(first(hits), vec![a.clone()]);
 }
 
 /// ATO-2, SPEC §6.15: a To-do converts into an issue in place and back. The

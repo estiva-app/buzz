@@ -660,23 +660,16 @@ async fn search_answer(
         .filter_map(|k| k.as_u64().and_then(|k| u32::try_from(k).ok()))
         .collect();
     // A kind is ready when every type it is asked for by is: a named file's
-    // are the `#k` the filter names. A search of named files alone that names
-    // none is of the named types that are ready, as a search naming no kinds
-    // is of the kinds that are: Artifacts joining never take highlights away.
+    // are the `#k` the filter names. A search that names none is of the named
+    // types that are ready, as a search naming no kinds is of the kinds that
+    // are: Artifacts joining never take highlights away.
     let mut named = strings_of(filter, "#k");
-    let mut narrowed = false;
-    if named.is_none() && kinds == [KIND_NAMED_FILE] {
+    if named.is_none() && (kinds.is_empty() || kinds.contains(&KIND_NAMED_FILE)) {
         let ready_named: Vec<String> = file_search::INDEXED_TYPES
             .iter()
             .filter(|(k, name)| *k == KIND_NAMED_FILE && state.file_search_ready.is_ready(name))
             .map(|(_, name)| (*name).to_owned())
             .collect();
-        narrowed = !ready_named.is_empty()
-            && ready_named.len()
-                < file_search::INDEXED_TYPES
-                    .iter()
-                    .filter(|(k, _)| *k == KIND_NAMED_FILE)
-                    .count();
         if !ready_named.is_empty() {
             named = Some(ready_named);
         }
@@ -728,6 +721,9 @@ async fn search_answer(
         homes,
         authors: strings_of(filter, "authors"),
         ids: strings_of(filter, "#d"),
+        // Only the named types asked for, or ready: one still being indexed
+        // is never answered from.
+        types: named,
         limit: SEARCH_CANDIDATES,
     };
     let hits = state
@@ -753,10 +749,6 @@ async fn search_answer(
         // another kind with a hit's `d` never takes its place in the read.
         f.insert("kinds".to_owned(), json!(query.kinds));
         f.insert("limit".to_owned(), json!(hits.len()));
-        // A named type still being indexed is never answered from.
-        if let (true, Some(named)) = (narrowed, &named) {
-            f.insert("#k".to_owned(), json!(named));
-        }
     }
     let mut roots: HashMap<FileAddress, (Value, ListedRoot)> =
         read(state, tenant, caller, vec![root_filter])

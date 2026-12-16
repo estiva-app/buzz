@@ -62,6 +62,10 @@ pub struct FileSearchQuery {
     pub authors: Option<Vec<String>>,
     /// Only files with these ids, when given.
     pub ids: Option<Vec<String>>,
+    /// Only named files (30852) of these types (`k`), when given; other kinds
+    /// are unaffected. Applied before the limit, so another type's hits never
+    /// crowd these out.
+    pub types: Option<Vec<String>>,
     /// Most files answered.
     pub limit: i64,
 }
@@ -371,6 +375,18 @@ impl Db {
             qb.push(" AND s.file_d = ANY(")
                 .push_bind(ids.clone())
                 .push(")");
+        }
+        if let Some(types) = &query.types {
+            qb.push(
+                " AND (s.file_kind <> 30852 OR EXISTS (SELECT 1 FROM events e \
+                 WHERE e.community_id = s.community_id AND e.kind = s.file_kind \
+                 AND e.pubkey = s.file_pubkey AND e.d_tag = s.file_d AND e.deleted_at IS NULL \
+                 AND EXISTS (SELECT 1 FROM unnest(",
+            )
+            .push_bind(types.clone())
+            .push(
+                "::text[]) t(k) WHERE e.tags @> jsonb_build_array(jsonb_build_array('k', t.k)))))",
+            );
         }
         // A hit ranks by its best field: title, then summary and key, then text.
         qb.push(

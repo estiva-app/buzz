@@ -254,6 +254,7 @@ impl Fixture {
                     homes,
                     authors: None,
                     ids: None,
+                    types: None,
                     limit: 20,
                 },
                 &words,

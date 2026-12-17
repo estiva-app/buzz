@@ -2820,7 +2820,11 @@ async fn a_private_teams_archive_is_read_by_everyone_and_its_front_is_archived_o
                 &["value", value],
                 &["h", &h],
             ];
-            send(&state, &tenant, &owner, 1851, &tags).await
+            // An archive is dated ten seconds back, so the restore after it is
+            // newer rather than tied on the second (ties go by id).
+            let ago = if value.is_empty() { 0 } else { 10 };
+            let event = signed_ago(&owner, 1851, &tags, ago);
+            Box::pin(ingest_event(&state, &tenant, event, http_auth(&owner))).await
         }
     };
     let id = |result: Result<IngestResult, IngestError>| {

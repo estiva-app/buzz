@@ -3633,7 +3633,7 @@ const PROFILE_SYNC_ROUNDS: usize = 3;
 /// its team is (SPEC §3).
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
-async fn team_is_archived(
+pub(crate) async fn team_is_archived(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     team: Uuid,
@@ -3720,7 +3720,9 @@ async fn archive_authors(
     for form in ["field", "set"] {
         let found = query_in_own_scope(&state.db, &buzz_db::event::EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_LL_CHANGE as i32]),
-                channel_id: Some(team),
+                // A private team's archive is stored globally (ingest's `is_private_team_archive`).
+                channel_ids: Some(vec![team]),
+                channel_ids_include_global: true,
                 tag_values: vec![("a".into(), vec![address.to_owned()])],
                 custom_tag: Some((form.into(), "archived".into())),
                 limit: Some(500),
@@ -3749,7 +3751,13 @@ async fn archived_by(
     for form in ["field", "set"] {
         let found = query_in_own_scope(&state.db, &buzz_db::event::EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_LL_CHANGE as i32]),
-                channel_id: channel,
+                // A team's: its own channel, and globally, where a private
+                // team's archive is stored (SPEC §3). Only that ingest path
+                // stores a `kind:1851` globally, so a global row naming the
+                // team's own address is the team's.
+                // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/whether-a-private-team-is-archived-is-read-by-the-whole-company.md
+                channel_ids: channel.map(|team| vec![team]),
+                channel_ids_include_global: true,
                 authors: Some(authors.clone()),
                 tag_values: vec![("a".into(), vec![address.clone()])],
                 custom_tag: Some((form.into(), "archived".into())),

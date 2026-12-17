@@ -2899,3 +2899,80 @@ async fn a_private_teams_archive_is_read_by_everyone_and_its_front_is_archived_o
         "invalid: front-of-team: a private team's public side is archived with the team",
     );
 }
+
+const PRIVATE_TEAM_ARCHIVE_GLOBAL: &str =
+    include_str!("../../../../scripts/maintenance/private_team_archive_global.sql");
+
+/// Run scripts/maintenance/private_team_archive_global.sql as psql would,
+/// naming this relay's key; returns how many rows it moved.
+async fn move_private_team_archives(state: &AppState) -> i64 {
+    let (_, query) = PRIVATE_TEAM_ARCHIVE_GLOBAL
+        .split_once("\nWITH")
+        .expect("move query");
+    sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+        "WITH{}",
+        query.trim_end().trim_end_matches(';').replace(":'relay'", "$1")
+    )))
+        .bind(state.relay_keypair.public_key().to_hex())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("move")
+}
+
+/// An archive stored inside a private team before the relay stored them
+/// globally is moved by the maintenance script to where everyone reads it;
+/// the team's other changes and an open team's archive stay where they are,
+/// and a second run moves nothing.
+/// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/whether-a-private-team-is-archived-is-read-by-the-whole-company.md
+/// Mutation: drop the `front IS NOT NULL` test → the open team's archive
+/// moves → RED; drop the `archived` test → the rename moves → RED; drop the
+/// signer test → the member's archive moves → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_move_puts_a_private_teams_old_archive_where_everyone_reads_it() {
+    let (state, tenant, owner, member, open) = team("private-archive-move").await;
+    let private = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let relay = state.relay_keypair.public_key().to_hex();
+    let person = member.public_key().to_hex();
+    let h = private.to_string();
+    accepted(&send(&state, &tenant, &owner, 9000, &[&["h", &h], &["p", &person]]).await);
+    // Stored inside, as the relay did before: straight into the team's channel.
+    let stored_inside = |by: &Keys, team: Uuid, field: &'static str, value: &'static str| {
+        let (state, tenant, owner) = (state.clone(), tenant.clone(), by.clone());
+        let (h, address) = (team.to_string(), format!("39000:{relay}:{team}"));
+        async move {
+            let tags: [&[&str]; 5] = [
+                &["a", &address],
+                &["O", &h],
+                &["field", field],
+                &["value", value],
+                &["h", &h],
+            ];
+            let event = signed_ago(&owner, 1851, &tags, 0);
+            buzz_db::event::insert_event(state.db.pool(), tenant.community(), &event, Some(team))
+                .await
+                .expect("insert");
+            event.id.to_hex()
+        }
+    };
+
+    let archive = stored_inside(&owner, private, "archived", "true").await;
+    let rename = stored_inside(&owner, private, "name", "Renamed").await;
+    let open_archive = stored_inside(&owner, open, "archived", "true").await;
+    let by_member = stored_inside(&member, private, "archived", "true").await;
+
+    assert_eq!(move_private_team_archives(&state).await, 1, "one row moved");
+    assert_eq!(
+        stored_in(&state, &tenant, &by_member).await,
+        Some(private),
+        "a member's archive, which does not count, stays inside"
+    );
+    assert_eq!(
+        stored_in(&state, &tenant, &archive).await,
+        None,
+        "the archive is where everyone reads it"
+    );
+    assert_eq!(stored_in(&state, &tenant, &rename).await, Some(private));
+    assert_eq!(stored_in(&state, &tenant, &open_archive).await, Some(open));
+    assert_eq!(move_private_team_archives(&state).await, 0, "a rerun moves nothing");
+}

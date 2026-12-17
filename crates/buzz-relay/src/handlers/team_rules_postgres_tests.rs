@@ -2793,11 +2793,13 @@ async fn stored_in(state: &AppState, tenant: &TenantContext, event_id: &str) -> 
 /// Mutation: store it in the team (drop `is_private_team_archive`) → the
 /// archive is stored in the team → RED; read only the team's channel in
 /// `archived_by` → the team reads as not archived → RED; drop the front
-/// refusal → the front's archive lands → RED.
+/// refusal → the front's archive lands → RED; drop the signer test → the
+/// member's archive is stored globally → RED; drop the only-archived test →
+/// the bundled change is stored globally → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_private_teams_archive_is_read_by_everyone_and_its_front_is_archived_only_with_it() {
-    let (state, tenant, owner, _outsider, open) = team("private-archive").await;
+    let (state, tenant, owner, member, open) = team("private-archive").await;
     let private = create_team(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
     let front = state
         .db
@@ -2852,6 +2854,40 @@ async fn a_private_teams_archive_is_read_by_everyone_and_its_front_is_archived_o
     // An open team's archive stays in the team, where everyone already reads it.
     let open_archive = id(archive(open, "true").await);
     assert_eq!(stored_in(&state, &tenant, &open_archive).await, Some(open));
+
+    // A plain member's archive does not count, so its note stays with the
+    // members; so does a change that bundles another field with archived.
+    let h = private.to_string();
+    let address = format!("39000:{relay}:{private}");
+    let person = member.public_key().to_hex();
+    accepted(&send(&state, &tenant, &owner, 9000, &[&["h", &h], &["p", &person]]).await);
+    let tags: [&[&str]; 5] = [
+        &["a", &address],
+        &["O", &h],
+        &["field", "archived"],
+        &["value", "true"],
+        &["h", &h],
+    ];
+    let by_member = id(send(&state, &tenant, &member, 1851, &tags).await);
+    assert_eq!(
+        stored_in(&state, &tenant, &by_member).await,
+        Some(private),
+        "a member's archive stays inside"
+    );
+    assert!(!is_archived(private).await, "and does not archive the team");
+    let bundled: [&[&str]; 5] = [
+        &["a", &address],
+        &["O", &h],
+        &["set", "archived", "true"],
+        &["set", "name", "Renamed"],
+        &["h", &h],
+    ];
+    let bundled = id(send(&state, &tenant, &owner, 1851, &bundled).await);
+    assert_eq!(
+        stored_in(&state, &tenant, &bundled).await,
+        Some(private),
+        "a bundled change stays inside"
+    );
 
     // The front is archived only with its team, even by the team's owner.
     coded(

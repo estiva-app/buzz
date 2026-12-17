@@ -3653,6 +3653,24 @@ pub(crate) async fn team_is_archived(
         buzz_core::kind::KIND_NIP29_GROUP_METADATA,
         state.relay_keypair.public_key().to_hex()
     );
+    let authors = team_archive_authors(tenant, state, team, None).await?;
+    archived_by(tenant, state, address, authors, Some(team)).await
+}
+
+/// The keys whose `archived` change on `team` counts (SPEC §3.3), as
+/// [`team_is_archived`] counts them; `also` is one more key whose profile is
+/// read, such as the signer of a change not yet stored.
+pub(crate) async fn team_archive_authors(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    team: Uuid,
+    also: Option<Vec<u8>>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let address = format!(
+        "{}:{}:{team}",
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+        state.relay_keypair.public_key().to_hex()
+    );
     let members = state.db.get_members(Scope::Channel(tenant.community(), team)).await?;
     let rows: Vec<(Vec<u8>, bool)> = members
         .into_iter()
@@ -3664,6 +3682,7 @@ pub(crate) async fn team_is_archived(
     // as every reader reads them.
     let mut keys: Vec<Vec<u8>> = rows.iter().map(|(key, _)| key.clone()).collect();
     keys.extend(archive_authors(tenant, state, &address, team).await?);
+    keys.extend(also);
     keys.sort();
     keys.dedup();
     let owner_of = profile_owners(tenant, state, keys).await?;
@@ -3704,7 +3723,7 @@ pub(crate) async fn team_is_archived(
         let agents = profile_owners(tenant, state, stewards.clone()).await?;
         authors.extend(stewards.into_iter().filter(|key| !agents.contains_key(key)));
     }
-    archived_by(tenant, state, address, authors, Some(team)).await
+    Ok(authors)
 }
 
 /// The keys that signed a `kind:1851` changing `archived` on `address` in the

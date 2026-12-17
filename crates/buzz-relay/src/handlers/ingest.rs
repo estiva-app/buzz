@@ -5471,7 +5471,12 @@ async fn ingest_event_in_mode(
         // in the workspace reads it, at a REQ and live (SPEC §3).
         // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/whether-a-private-team-is-archived-is-read-by-the-whole-company.md
         let stored_channel = match channel_id {
-            Some(ch) if is_private_team_archive(state, &event, channel_row.as_ref(), ch) => None,
+            Some(ch)
+                if is_private_team_archive(tenant, state, &event, channel_row.as_ref(), ch)
+                    .await? =>
+            {
+                None
+            }
             other => other,
         };
         match state
@@ -5641,17 +5646,18 @@ fn changes_archived(event: &Event) -> bool {
 /// `39000` address, in a team that carries a front (SPEC §3). Only this is
 /// stored where the whole workspace reads it; any other change in the team,
 /// a direct message's or a hidden group's archive included, stays inside.
-fn is_private_team_archive(
-    state: &AppState,
+async fn is_private_team_archive(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
     event: &Event,
     channel_row: Option<&buzz_db::channel::ChannelRecord>,
     channel: Uuid,
-) -> bool {
+) -> Result<bool, IngestError> {
     if !channel_row.is_some_and(|row| row.front.is_some() && row.front_of.is_none()) {
-        return false;
+        return Ok(false);
     }
     if !changes_archived(event) {
-        return false;
+        return Ok(false);
     }
     let own = format!(
         "{}:{}:{channel}",
@@ -5659,11 +5665,32 @@ fn is_private_team_archive(
         state.relay_keypair.public_key().to_hex()
     );
     let tags = tag_lists(event);
+    // It changes `archived` and nothing else: a change bundling another field
+    // stays inside, with everything else filed in the team.
+    let only_archived = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "field" || n == "set"))
+        .all(|t| t.get(1).is_some_and(|f| f == "archived"));
     let mut addresses = tags
         .iter()
         .filter(|t| t.first().is_some_and(|n| n == "a"))
         .filter_map(|t| t.get(1));
-    addresses.next().is_some_and(|a| *a == own) && addresses.next().is_none()
+    let own_only = addresses.next().is_some_and(|a| *a == own) && addresses.next().is_none();
+    if !only_archived || !own_only {
+        return Ok(false);
+    }
+    // Only a change that counts, by whoever may archive the team, is read by
+    // everyone; a member's note stays with the members (SPEC §3.3).
+    let signer = event.pubkey.to_bytes().to_vec();
+    let authors = crate::handlers::side_effects::team_archive_authors(
+        tenant,
+        state,
+        channel,
+        Some(signer.clone()),
+    )
+    .await
+    .map_err(|e| IngestError::Internal(format!("error: reading who archives the team: {e}")))?;
+    Ok(authors.contains(&signer))
 }
 
 async fn company_folder_archive_refusal(

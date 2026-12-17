@@ -3633,7 +3633,7 @@ const PROFILE_SYNC_ROUNDS: usize = 3;
 /// its team is (SPEC §3).
 ///
 /// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/the-relay-reads-whose-agent-a-key-is-from-its-current-profile.md
-async fn team_is_archived(
+pub(crate) async fn team_is_archived(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     team: Uuid,
@@ -3653,6 +3653,24 @@ async fn team_is_archived(
         buzz_core::kind::KIND_NIP29_GROUP_METADATA,
         state.relay_keypair.public_key().to_hex()
     );
+    let authors = team_archive_authors(tenant, state, team, None).await?;
+    archived_by(tenant, state, address, authors, Some(team)).await
+}
+
+/// The keys whose `archived` change on `team` counts (SPEC §3.3), as
+/// [`team_is_archived`] counts them; `also` is one more key whose profile is
+/// read, such as the signer of a change not yet stored.
+pub(crate) async fn team_archive_authors(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    team: Uuid,
+    also: Option<Vec<u8>>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let address = format!(
+        "{}:{}:{team}",
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+        state.relay_keypair.public_key().to_hex()
+    );
     let members = state.db.get_members(Scope::Channel(tenant.community(), team)).await?;
     let rows: Vec<(Vec<u8>, bool)> = members
         .into_iter()
@@ -3664,6 +3682,7 @@ async fn team_is_archived(
     // as every reader reads them.
     let mut keys: Vec<Vec<u8>> = rows.iter().map(|(key, _)| key.clone()).collect();
     keys.extend(archive_authors(tenant, state, &address, team).await?);
+    keys.extend(also);
     keys.sort();
     keys.dedup();
     let owner_of = profile_owners(tenant, state, keys).await?;
@@ -3704,7 +3723,7 @@ async fn team_is_archived(
         let agents = profile_owners(tenant, state, stewards.clone()).await?;
         authors.extend(stewards.into_iter().filter(|key| !agents.contains_key(key)));
     }
-    archived_by(tenant, state, address, authors, Some(team)).await
+    Ok(authors)
 }
 
 /// The keys that signed a `kind:1851` changing `archived` on `address` in the
@@ -3720,7 +3739,9 @@ async fn archive_authors(
     for form in ["field", "set"] {
         let found = query_in_own_scope(&state.db, &buzz_db::event::EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_LL_CHANGE as i32]),
-                channel_id: Some(team),
+                // A private team's archive is stored globally (ingest's `is_private_team_archive`).
+                channel_ids: Some(vec![team]),
+                channel_ids_include_global: true,
                 tag_values: vec![("a".into(), vec![address.to_owned()])],
                 custom_tag: Some((form.into(), "archived".into())),
                 limit: Some(500),
@@ -3749,7 +3770,13 @@ async fn archived_by(
     for form in ["field", "set"] {
         let found = query_in_own_scope(&state.db, &buzz_db::event::EventQuery {
                 kinds: Some(vec![buzz_core::kind::KIND_LL_CHANGE as i32]),
-                channel_id: channel,
+                // A team's: its own channel, and globally, where a private
+                // team's archive is stored (SPEC §3). Only that ingest path
+                // stores a `kind:1851` globally, so a global row naming the
+                // team's own address is the team's.
+                // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/whether-a-private-team-is-archived-is-read-by-the-whole-company.md
+                channel_ids: channel.map(|team| vec![team]),
+                channel_ids_include_global: true,
                 authors: Some(authors.clone()),
                 tag_values: vec![("a".into(), vec![address.clone()])],
                 custom_tag: Some((form.into(), "archived".into())),

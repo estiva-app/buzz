@@ -1203,6 +1203,10 @@ const FRONT_MEMBERS_ONLY: &str =
 /// `invalid: front-of-team: `.
 const FRONT_HAS_NO_CHAT: &str =
     "a private team's public side has no chat: write in one of its topics";
+/// The refusal of an archive sent to a private team's front, after
+/// `invalid: front-of-team: `: a front is archived only with its team.
+const FRONT_ARCHIVED_WITH_TEAM: &str =
+    "a private team's public side is archived with the team: archive the team itself";
 /// The refusal of a write into an archived channel, after
 /// `invalid: archived: `.
 pub(crate) const CHANNEL_ARCHIVED: &str = "channel is archived";
@@ -3974,6 +3978,14 @@ async fn ingest_event_in_mode(
                     Code::FrontOfTeam.refuse(FRONT_HAS_NO_CHAT),
                 ));
             }
+            // Nothing archives a front on its own: it is archived with its
+            // team, whose one archive the whole company reads (SPEC §3).
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/whether-a-private-team-is-archived-is-read-by-the-whole-company.md
+            if on_front && kind_u32 == KIND_LL_CHANGE && changes_archived(&event) {
+                return Err(IngestError::Rejected(
+                    Code::FrontOfTeam.refuse(FRONT_ARCHIVED_WITH_TEAM),
+                ));
+            }
             let write = match ChannelWrite::for_kind(kind_u32) {
                 ChannelWrite::Post if on_front => {
                     front_write(state, tenant.community(), &event, &pubkey_bytes).await?
@@ -5454,10 +5466,23 @@ async fn ingest_event_in_mode(
         (stored_event, inserted)
     } else {
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
+        // A private team's own archive change passed the team's gates above
+        // and is stored where the team's name and members are, so everyone
+        // in the workspace reads it, at a REQ and live (SPEC §3).
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/whether-a-private-team-is-archived-is-read-by-the-whole-company.md
+        let stored_channel = match channel_id {
+            Some(ch)
+                if is_private_team_archive(tenant, state, &event, channel_row.as_ref(), ch)
+                    .await? =>
+            {
+                None
+            }
+            other => other,
+        };
         match state
             .db
             .insert_event_with_thread_metadata(
-                buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
+                buzz_db::Scope::channel_or_home(tenant.community(), stored_channel),
                 &event,
                 thread_params,
             )
@@ -5603,6 +5628,71 @@ fn parse_file_change(event: &Event) -> Result<Option<buzz_core::fields::Change>,
 /// (`field`/`value` or `set`), is refused. Restoring (empty) lands. Any other
 /// Folder's archive stays the consumer's to check (§3.3).
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/every-workspace-has-one-company-folder-the-relay-marks-and-keeps.md
+/// Whether `event` is a `kind:1851` changing `archived`, in either form
+/// (`field`/`value` or `set`), to any value.
+fn changes_archived(event: &Event) -> bool {
+    if event_kind_u32(event) != KIND_LL_CHANGE {
+        return false;
+    }
+    let tags = tag_lists(event);
+    tags.iter().any(|t| {
+        let name = t.first().map(String::as_str);
+        (name == Some("field") || name == Some("set")) && t.get(1).is_some_and(|f| f == "archived")
+    })
+}
+
+/// Whether `event`, stored in `channel`, is that private team's own archive
+/// change: a `kind:1851` changing `archived` whose only `a` is the team's own
+/// `39000` address, in a team that carries a front (SPEC §3). Only this is
+/// stored where the whole workspace reads it; any other change in the team,
+/// a direct message's or a hidden group's archive included, stays inside.
+async fn is_private_team_archive(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    channel_row: Option<&buzz_db::channel::ChannelRecord>,
+    channel: Uuid,
+) -> Result<bool, IngestError> {
+    if !channel_row.is_some_and(|row| row.front.is_some() && row.front_of.is_none()) {
+        return Ok(false);
+    }
+    if !changes_archived(event) {
+        return Ok(false);
+    }
+    let own = format!(
+        "{}:{}:{channel}",
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA,
+        state.relay_keypair.public_key().to_hex()
+    );
+    let tags = tag_lists(event);
+    // It changes `archived` and nothing else: a change bundling another field
+    // stays inside, with everything else filed in the team.
+    let only_archived = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "field" || n == "set"))
+        .all(|t| t.get(1).is_some_and(|f| f == "archived"));
+    let mut addresses = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "a"))
+        .filter_map(|t| t.get(1));
+    let own_only = addresses.next().is_some_and(|a| *a == own) && addresses.next().is_none();
+    if !only_archived || !own_only {
+        return Ok(false);
+    }
+    // Only a change that counts, by whoever may archive the team, is read by
+    // everyone; a member's note stays with the members (SPEC §3.3).
+    let signer = event.pubkey.to_bytes().to_vec();
+    let authors = crate::handlers::side_effects::team_archive_authors(
+        tenant,
+        state,
+        channel,
+        Some(signer.clone()),
+    )
+    .await
+    .map_err(|e| IngestError::Internal(format!("error: reading who archives the team: {e}")))?;
+    Ok(authors.contains(&signer))
+}
+
 async fn company_folder_archive_refusal(
     state: &AppState,
     community: buzz_core::CommunityId,

@@ -1678,6 +1678,12 @@ mod postgres_tests {
         }
         for (index, shape) in [
             ("idx_events_tags_gin", "USING gin (tags jsonb_path_ops)"),
+            // Estiva: conversation reads by tag recheck only comments and
+            // messages (migrations/20261221114356, SAPOCW-7).
+            (
+                "idx_events_conversation_tags",
+                "USING gin (tags jsonb_path_ops) WHERE ((kind = ANY (ARRAY[1111, 9])) AND (deleted_at IS NULL))",
+            ),
             ("operator_listener_pubkeys_target", ""),
             ("operator_listener_pubkeys_created_at", ""),
             (

@@ -19,7 +19,8 @@
 -- scripts/maintenance/estiva_conversation_tags_index.sql; this migration then
 -- only checks it. With BUZZ_AUTO_MIGRATE on and nothing prebuilt, it builds
 -- the index inline under the budgets below, as 0049 does (docs/database.md
--- Rule 6): about 0.1 s for production's 7,400 comments.
+-- Rule 6). That build scans every row of `events`, not only the comments, so
+-- on a large table it can pass the budget and stop the relay: prebuild first.
 SET LOCAL lock_timeout = '1s';
 SET LOCAL statement_timeout = '5s';
 SET LOCAL search_path = public, pg_catalog;

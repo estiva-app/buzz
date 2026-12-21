@@ -472,14 +472,22 @@ async fn current_changes(
         .collect();
     wanted.sort_unstable();
     wanted.dedup();
+    // One re-entered read, a filter per chunk: `/query` runs its filters a few
+    // at a time (FILTER_QUERY_CONCURRENCY). One read per chunk in turn put
+    // seven 500-id reads end to end for Miky's 1,000 issues (SAPOCW-9).
+    let filters: Vec<Value> = wanted
+        .chunks(IDS_PER_READ)
+        .map(|chunk| {
+            json!({
+                "kinds": [buzz_core::kind::KIND_LL_CHANGE],
+                "ids": chunk,
+                "limit": chunk.len(),
+            })
+        })
+        .collect();
     let mut changes: HashMap<String, Value> = HashMap::with_capacity(wanted.len());
-    for chunk in wanted.chunks(IDS_PER_READ) {
-        let filter = json!({
-            "kinds": [buzz_core::kind::KIND_LL_CHANGE],
-            "ids": chunk,
-            "limit": chunk.len(),
-        });
-        for event in read(state, tenant, caller, vec![filter]).await? {
+    if !filters.is_empty() {
+        for event in read(state, tenant, caller, filters).await? {
             if let Some(id) = str_of(&event, "id") {
                 changes.insert(id.to_owned(), event);
             }

@@ -40,6 +40,7 @@ Read the one named before touching its behaviour.
 | --- | --- | --- | --- |
 | Ours are 1001–1010 | Stopped numbering at 0126; new ones are 14-digit UTC timestamps (#10284), enforced by `just migration-lint` | **Move** for new ones. **Keep** the ten applied ones: their versions and checksums are recorded | Number our next migration with a timestamp; let the lint allow 1001–1010 |
 | Triggers and functions in our migrations | No new triggers, functions or foreign keys (`docs/database.md`) | **Move** | No new ones. See "Our writes" below for the checks that move into code |
+| `20261221114356` adds `idx_events_conversation_tags`, the tags GIN over kinds 1111 and 9 only | One tags GIN over every kind | **Keep**: upstream stores no kind:1851 changes, whose large tags made our apps' conversation reads by `#A`/`#O` recheck thousands of rows (SAPOCW-7, 21 Dec 2026) | Nothing; production prebuilds it with `scripts/maintenance/estiva_conversation_tags_index.sql` |
 | `0083` makes listed open channel names unique | Same | **Move** (Miky, 9 Dec: names are unique, archived teams included) | Clear duplicates before it runs |
 
 ### Kinds

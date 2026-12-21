@@ -94,6 +94,13 @@ CREATE INDEX idx_events_search_tsv ON events USING GIN (search_tsv);
 -- reads. Mirrors migrations/0004; jsonb_path_ops supports exactly @>.
 CREATE INDEX idx_events_tags_gin ON events USING GIN (tags jsonb_path_ops);
 
+-- Estiva: the same tags index over comments and chat messages only, so a
+-- conversation read by tag (`#A`, `#O`, … over many files) never rechecks the
+-- large tags of other kinds. Mirrors
+-- migrations/20261221114356_events_conversation_tags_index.sql.
+CREATE INDEX idx_events_conversation_tags ON events USING GIN (tags jsonb_path_ops)
+    WHERE kind IN (1111, 9) AND deleted_at IS NULL;
+
 -- Estiva: each live change (kind:1851) by its file, its first `a` with a
 -- value (its first 256 characters), so a list folds only the listed files'
 -- changes. Mirrors migrations/1010; a query must spell the key as

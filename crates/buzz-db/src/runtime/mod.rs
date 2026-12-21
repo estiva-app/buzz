@@ -920,6 +920,18 @@ pub const DEFAULT_IDLE_TXN_TIMEOUT_MS: u64 = 60_000;
 /// [`crate::event::READ_STATEMENT_TIMEOUT`] per statement.
 pub const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 120_000;
 
+/// The `jit` setting of every writer and reader session: off.
+///
+/// The relay's reads are short index lookups, and Postgres decides to JIT a
+/// statement from its plan cost, not from what compiling it buys. Reads
+/// carrying the visibility predicates (and one bind per requested id) cost
+/// enough to cross `jit_above_cost`, and compiling them then took longer than
+/// running them: a 500-id read measured 5.8–12.4 s with JIT (503 functions
+/// emitted) against 20–95 ms without, on the same database. Compile time also
+/// grows with the number of partitions and binds, so it hurt the largest
+/// workspaces most.
+pub const SESSION_JIT: &str = "off";
+
 /// Upper bound on any writer session `statement_timeout`, in milliseconds
 /// (5 minutes). Configuration cannot disable or exceed it.
 pub const MAX_STATEMENT_TIMEOUT_MS: u64 = 300_000;
@@ -1127,6 +1139,7 @@ impl Db {
                     // milliseconds. Migration/schema-destruction connections
                     // reset lock and statement timeouts before their intentional
                     // long wait (see `with_exclusive_schema_destruction_lock`).
+                    // `jit` is off for the reason in [`SESSION_JIT`].
                     let timeouts = DbConnectionStepAttempt::start(
                         setup_role,
                         DbConnectionStep::SessionTimeouts,
@@ -1137,7 +1150,8 @@ impl Db {
                                 set_config('statement_timeout', $3, false), \
                                 set_config('default_transaction_read_only', $4, false), \
                                 set_config('buzz.push_enabled', $5, false), \
-                                set_config('buzz.push_async_enqueue', 'on', false)",
+                                set_config('buzz.push_async_enqueue', 'on', false), \
+                                set_config('jit', $6, false)",
                     )
                     .bind(lock_timeout_ms.to_string())
                     .bind(idle_txn_timeout_ms.to_string())
@@ -1148,6 +1162,7 @@ impl Db {
                         "off"
                     })
                     .bind(if push_enabled { "on" } else { "off" })
+                    .bind(SESSION_JIT)
                     .execute(&mut *conn)
                     .await
                     {
@@ -1274,11 +1289,15 @@ impl Db {
     /// overrides any database or role default. The release check in
     /// [`Db::read_pool_options_with`] relies on it: routed reads begin
     /// `REPEATABLE READ`, so a session default of `read committed` is what
-    /// makes a transaction left open by a dropped `BEGIN` visible.
+    /// makes a transaction left open by a dropped `BEGIN` visible. It also
+    /// turns `jit` off, as the writer's session hook does ([`SESSION_JIT`]).
     pub(crate) fn reader_connect_options(
         options: sqlx::postgres::PgConnectOptions,
     ) -> sqlx::postgres::PgConnectOptions {
-        options.options([("default_transaction_isolation", "read committed")])
+        options.options([
+            ("default_transaction_isolation", "read committed"),
+            ("jit", SESSION_JIT),
+        ])
     }
 
     /// Leave headroom inside SQLx's five-second whole-return deadline so this

@@ -64,7 +64,7 @@ log "new image: ${before:0:19} -> ${after:0:19}"
 ACCESS_SAVE="${ACCESS_SAVE:-/opt/estiva-relay-access/save.sh}"
 save_access() {
   [[ -x "$ACCESS_SAVE" ]] || return 0
-  "$ACCESS_SAVE" || log 'WARNING: saving the relay access log failed; deploying anyway'
+  timeout 300 "$ACCESS_SAVE" || log 'WARNING: saving the relay access log failed; deploying anyway'
 }
 
 save_access

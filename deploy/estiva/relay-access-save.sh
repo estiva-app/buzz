@@ -36,9 +36,13 @@ log() { echo "[$(date -Is)] $*"; }
 umask 077
 install -d -m 700 "$OUT" "$STATE"
 
-# The timer and update.sh can start this at the same moment.
+# The timer and update.sh can start this at the same moment. Never wait long:
+# update.sh may be holding the relay stopped while it waits for this.
 exec 9>"$STATE/lock"
-flock 9
+if ! flock -w 60 9; then
+  log 'another save is still running; nothing saved'
+  exit 1
+fi
 
 tmp="$(mktemp -d "$STATE/run.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -77,7 +81,10 @@ else
   from="the start of container ${id:0:12}"
 fi
 
-docker logs "${since_args[@]}" --until "$now" "$CONTAINER" > "$tmp/raw" 2>&1
+# By id, not name: if a recreate replaces the container mid-run, this fails
+# and the state stays on the old one, instead of saving the new container's
+# lines under the old id (and again on the next run).
+docker logs "${since_args[@]}" --until "$now" "$id" > "$tmp/raw" 2>&1
 
 # Route each access line to the day of its own timestamp, so a run across
 # midnight splits correctly. A line without one goes to today.

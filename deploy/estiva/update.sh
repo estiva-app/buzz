@@ -58,7 +58,19 @@ fi
 
 log "new image: ${before:0:19} -> ${after:0:19}"
 
+# Recreating the container erases its log, so save its access lines first
+# (SWW-2): once while it still serves, then the last seconds after it stops.
+# A failed save warns and the deploy goes ahead.
+ACCESS_SAVE="${ACCESS_SAVE:-/opt/estiva-relay-access/save.sh}"
+save_access() {
+  [[ -x "$ACCESS_SAVE" ]] || return 0
+  timeout 300 "$ACCESS_SAVE" || log 'WARNING: saving the relay access log failed; deploying anyway'
+}
+
+save_access
 log 'restarting service'
+docker compose stop "$SERVICE"
+save_access
 docker compose up -d --force-recreate "$SERVICE"
 
 container_health() {

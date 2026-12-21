@@ -40,6 +40,31 @@ compose would recreate Postgres too if its definition had changed.
 - **Start a fresh window:** `SELECT pg_stat_statements_reset();` The stats
   survive clean restarts.
 
+## Access log kept 30 days (SWW-2)
+
+The relay's access lines (`"message":"access"`: each auth and read, with its
+kinds, teams, counts and outcome) live in the container's log, which every
+recreate erases. `relay-access-save.sh` copies them, since its last run, into
+one gzip file per UTC day, `/var/log/estiva/relay-access/<YYYY-MM-DD>.jsonl.gz`,
+and deletes days older than 30. `estiva-relay-access.timer` runs it hourly, and
+`update.sh` runs it before and after it stops the old container, so a deploy
+loses nothing. The folder is root-only: the lines hold who read what and when.
+An erased person's lines age out with the files (decided at SWW-2's kickoff).
+
+```bash
+ssh root@<box> 'install -d -m 700 /opt/estiva-relay-access'
+scp deploy/estiva/relay-access-save.sh root@<box>:/opt/estiva-relay-access/save.sh
+scp deploy/estiva/estiva-relay-access.service deploy/estiva/estiva-relay-access.timer root@<box>:/etc/systemd/system/
+scp deploy/estiva/update.sh root@<box>:/opt/buzz/update.sh
+ssh root@<box> 'chmod 700 /opt/estiva-relay-access/save.sh && systemctl daemon-reload && systemctl enable --now estiva-relay-access.timer && systemctl start estiva-relay-access'
+```
+
+- **Read a day:** `zcat /var/log/estiva/relay-access/2026-12-21.jsonl.gz | jq -c 'select(.event == "req")'`
+- **What it saved:** `journalctl -u estiva-relay-access -n 20 --output=cat`
+- **Recreating the relay by hand** (not through `update.sh`): run
+  `systemctl start estiva-relay-access` first, or the minutes since the last
+  hourly run are lost.
+
 ## Error reports (PROD-7)
 
 The relay sends its own faults (an `error!` line, a panic, `main` returning an

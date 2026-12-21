@@ -1,0 +1,7 @@
+[Unit]
+Description=Save the relay's access log lines into /var/log/estiva/relay-access (SWW-2)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/estiva-relay-access/save.sh

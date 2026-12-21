@@ -4924,6 +4924,9 @@ async fn ingest_event_in_mode(
         None
     };
     if kind_u32 == KIND_LL_CHANGE {
+        if let Some(reason) = buzz_core::fields::second_file_refusal(&tag_lists(&event)) {
+            return Err(IngestError::Rejected(reason));
+        }
         if let Some(reason) =
             buzz_core::fields::membership_change_refusal(&event.pubkey.to_hex(), &tag_lists(&event))
         {

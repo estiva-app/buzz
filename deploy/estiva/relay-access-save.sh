@@ -53,7 +53,8 @@ prune() {
   for f in "$OUT"/*.jsonl.gz; do
     [[ -e "$f" ]] || continue
     day="$(basename "$f" .jsonl.gz)"
-    if [[ "$day" < "$cutoff" ]]; then
+    # The day KEEP_DAYS ago goes too: its first lines are already that old.
+    if [[ ! "$day" > "$cutoff" ]]; then
       rm -f -- "$f"
       log "deleted $day (older than $KEEP_DAYS days)"
     fi

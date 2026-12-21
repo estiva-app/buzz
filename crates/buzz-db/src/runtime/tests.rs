@@ -3583,6 +3583,49 @@ async fn session_statement_timeouts_bound_writer_and_reader_sessions() {
     }
 }
 
+/// Writer and reader sessions both run with `jit` off ([`SESSION_JIT`]),
+/// whatever the server's default: JIT compiling a relay read took seconds
+/// longer than running it. Dropping either the writer's `set_config` or the
+/// reader's startup option leaves the server default (`on`) and fails here.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn writer_and_reader_sessions_run_with_jit_off() {
+    let url = crate::test_support::database_url();
+    let db = Db::new(&DbConfig {
+        database_url: url.clone(),
+        read_database_url: Some(url.clone()),
+        max_connections: 1,
+        min_connections: 0,
+        ..DbConfig::default()
+    })
+    .await
+    .expect("connect Db with reader");
+    let server_default: String =
+        sqlx::query_scalar("SELECT reset_val FROM pg_settings WHERE name = 'jit'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("server jit default");
+    assert_eq!(
+        server_default, "on",
+        "the test proves nothing unless the server default is on"
+    );
+    let writer: String = sqlx::query_scalar("SHOW jit")
+        .fetch_one(&db.pool)
+        .await
+        .expect("writer jit");
+    assert_eq!(writer, SESSION_JIT, "writer");
+    let reader_pool = db.read_pool.clone().expect("reader configured");
+    db.read_pool_boot_ping_for_tests().await;
+    await_idle_floor(&reader_pool, 1).await;
+    let reader: String = sqlx::query_scalar("SHOW jit")
+        .fetch_one(&reader_pool)
+        .await
+        .expect("reader jit");
+    assert_eq!(reader, SESSION_JIT, "reader");
+    db.pool.close().await;
+    reader_pool.close().await;
+}
+
 /// The production writer constructor installs all three timeout GUCs, bounds
 /// ordinary lock waits, and exempts the intentional migration lock wait.
 #[tokio::test]

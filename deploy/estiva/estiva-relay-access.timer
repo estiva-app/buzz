@@ -1,0 +1,10 @@
+[Unit]
+Description=Every hour, save the relay's access log lines (SWW-2)
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

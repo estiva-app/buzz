@@ -66,6 +66,27 @@ const CHANGE_FILE: &str = "(jsonb_path_query_first(e.tags, \
 /// naming a longer file must still be stored.
 const CHANGE_FILE_KEY_CHARS: usize = 256;
 
+/// AND, for a read of changes only, the [`changes_to_files`] index key of the
+/// `#a` values bound here, so the read walks `idx_events_change_file` instead
+/// of rechecking every change's tags against the jsonpath, which still follows
+/// as the exact match. A change carries one `a` (refused otherwise), so its
+/// first `a` is every `a` it has. The literal kind lets the planner prove the
+/// index's predicate under a generic plan too; `deleted_at IS NULL` is every
+/// read's.
+pub(crate) fn push_change_file_key(
+    qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    files: &[String],
+) {
+    let n = CHANGE_FILE_KEY_CHARS;
+    let key = CHANGE_FILE.replace("e.tags", &format!("{col_prefix}tags"));
+    qb.push(format!(
+        " AND {col_prefix}kind = {KIND_LL_CHANGE} AND left({key}, {n}) = ANY(ARRAY(SELECT left(f, {n}) FROM unnest("
+    ))
+    .push_bind(files.to_vec())
+    .push("::text[]) f))");
+}
+
 /// The live changes (over `events e`) in community `$1` to one of the files
 /// the `text[]` parameter `files` names, read through
 /// `idx_events_change_file`. The index key is spelled exactly as the index

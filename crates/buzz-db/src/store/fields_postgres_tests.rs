@@ -981,3 +981,96 @@ async fn a_list_finds_its_files_changes_through_their_index() {
         "the filter compares the whole file, not only the index's 256 characters"
     );
 }
+
+/// Estiva (SAPOCW-9): a client's read of files' changes, `kinds:[1851]` and
+/// `#a`, walks `idx_events_change_file` before the exact tag match, as a
+/// prepared read under a generic plan. The jsonpath alone went through the
+/// tags GIN index, which matched every event naming those files: 31 ms
+/// against 3.9 ms for one of Miky's team reads on production, and up to
+/// 2.1 s while his apps opened (21 Dec 2026). The read answers the same
+/// changes, by the whole address, and a read of other kinds is unchanged.
+/// Mutation: drop the key from the `#a` pushdown → RED (no index condition);
+/// bind the kind instead of writing it → RED (the partial index cannot serve
+/// a generic plan); drop the exact match → RED (a file alike for 256
+/// characters answers the other's change).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_read_of_changes_by_file_walks_their_index() {
+    let f = Fixture::new().await;
+    let alike = "x".repeat(300);
+    let (d1, d2) = (format!("{alike}-1"), format!("{alike}-2"));
+    let one = f.project(&d1).await;
+    let two = f.project(&d2).await;
+    let to_one = Fixture::change(
+        &f.qa1,
+        &one,
+        &d1,
+        T0 + 1,
+        FOLDER,
+        &[("title", "One", Some(&one))],
+    );
+    f.written_before_the_close(&to_one).await;
+    let address = |root: &Event, d: &str| format!("30850:{}:{d}", root.pubkey.to_hex());
+    let read = |kinds: Vec<i32>, files: Vec<String>| {
+        let mut q = super::event::EventQuery::for_community(f.community);
+        q.kinds = Some(kinds);
+        q.a_tags = Some(files);
+        let pool = f.db.pool.clone();
+        async move {
+            let rows = super::event::query_events(&pool, &q).await.unwrap();
+            rows.iter().map(|r| r.event.id.to_hex()).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        read(vec![1851], vec![address(&one, &d1)]).await,
+        vec![to_one.id.to_hex()]
+    );
+    assert!(
+        read(vec![1851], vec![address(&two, &d2)]).await.is_empty(),
+        "a file alike for 256 characters is not the same file"
+    );
+    assert_eq!(
+        read(vec![1851], vec![address(&two, &d2), address(&one, &d1)]).await,
+        vec![to_one.id.to_hex()]
+    );
+
+    let q = {
+        let mut q = super::event::EventQuery::for_community(f.community);
+        q.kinds = Some(vec![1851]);
+        q.a_tags = Some(vec![address(&one, &d1)]);
+        q
+    };
+    let mut qb =
+        sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT id FROM events WHERE community_id = ");
+    qb.push_bind(f.community.as_uuid());
+    qb.push(" AND deleted_at IS NULL");
+    super::event::push_a_tag_filter(&mut qb, "", &q);
+    let mut conn = f.db.pool.acquire().await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "SET plan_cache_mode = force_generic_plan; SET enable_seqscan = off; \
+         PREPARE a_read_probe(uuid, text[], text) AS {}",
+        qb.sql().as_str()
+    )))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN EXECUTE a_read_probe('{}', ARRAY['{}'], '{}')",
+        f.community.as_uuid(),
+        address(&one, &d1),
+        super::event::exact_tag_jsonpath("a", &[address(&one, &d1)]).replace('\'', "''")
+    )))
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    sqlx::raw_sql("DEALLOCATE a_read_probe; RESET plan_cache_mode; RESET enable_seqscan")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let plan = plan.join("\n");
+    assert!(
+        plan.lines()
+            .any(|l| l.contains("Index Cond") && l.contains("jsonb_path_query_first")),
+        "a read of changes by file walks idx_events_change_file:\n{plan}"
+    );
+}

@@ -242,6 +242,18 @@ fn invalid(reason: &str) -> String {
     format!("invalid: {reason}")
 }
 
+/// The refusal of a `kind:1851` change that names more than one file: it
+/// carries one `a` (SPEC §6.2's tag table). A read of a file's changes by `#a`
+/// finds them by their first `a` (`idx_events_change_file`), so a second one
+/// would make that read and a plain tag match disagree.
+pub fn second_file_refusal(tags: &[Vec<String>]) -> Option<String> {
+    let files = tags
+        .iter()
+        .filter(|t| t.first().is_some_and(|n| n == "a"))
+        .count();
+    (files > 1).then(|| invalid("a change names one file, in one a"))
+}
+
 /// The type a change says for its file: its first `K` (§6.2). `None` for a
 /// change that says none, which is accepted: one written before the rule, or
 /// by a tab or an agent loaded before it. [`check_said_type`] has refused a
@@ -1362,6 +1374,21 @@ mod tests {
     const PK: &str = "c562b90f00000000000000000000000000000000000000000000000000000000";
     const D: &str = "a78e60b1-0000-4000-8000-000000000001";
     const FOLDER: &str = "folder-1";
+
+    /// A change names one file: a second `a`, even an empty one, is refused,
+    /// so a read of a file's changes by its first `a` misses none.
+    /// Mutation: count from two → RED.
+    #[test]
+    fn a_change_naming_a_second_file_is_refused() {
+        let file = format!("30850:{PK}:{D}");
+        let one = tags(&[&["a", &file], &["O", D], &["h", FOLDER]]);
+        assert_eq!(second_file_refusal(&one), None);
+        for second in [&["a", "30851:x:y"][..], &["a"][..]] {
+            let mut two = one.clone();
+            two.push(second.iter().map(|s| s.to_string()).collect());
+            assert!(second_file_refusal(&two).is_some(), "{second:?}");
+        }
+    }
 
     /// A file has one address: a kind written another way names no file, so
     /// its change is never folded, as the relay never keeps it (ALO-25).

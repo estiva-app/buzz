@@ -189,6 +189,42 @@ async fn a_membership_change_names_its_person() {
     }
 }
 
+/// SAPOCW-9: a change names one file, in one `a` (SPEC §6.2's tag table), so
+/// a read of a file's changes through their file index misses none. The
+/// relay refuses a change with a second `a`, and takes the same change with
+/// one.
+/// Mutation: drop the `second_file_refusal` arm in ingest → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_change_naming_a_second_file_is_refused() {
+    let (state, tenant, owner, _outsider, team) = team("second-file").await;
+    let h = team.to_string();
+    let (_, topic) = new_topic(&state, &tenant, &owner, &h).await;
+    let (_, other) = new_topic(&state, &tenant, &owner, &h).await;
+    let person = Keys::generate().public_key().to_hex();
+    let member = format!("member:{person}");
+    let (a, f, v, hh, p) = (
+        ["a", topic.as_str()],
+        ["field", member.as_str()],
+        ["value", "true"],
+        ["h", h.as_str()],
+        ["p", person.as_str()],
+    );
+    let second = ["a", other.as_str()];
+    refused(
+        &send(
+            &state,
+            &tenant,
+            &owner,
+            1851,
+            &[&a, &f, &v, &hh, &p, &second],
+        )
+        .await,
+        "invalid: a change names one file, in one a",
+    );
+    accepted(&send(&state, &tenant, &owner, 1851, &[&a, &f, &v, &hh, &p]).await);
+}
+
 /// CLAU-7 (Miky, 2026-12-09): a person's own agent is never added to a file;
 /// naming one adds its person. An Add of the agent is refused
 /// `agent-not-member`, the same Add of its person is taken, and the agent's

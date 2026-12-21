@@ -919,13 +919,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         }
     }
 
-    // a-tag pushdown: the same exact match and GIN prefilter as `#e`.
-    if let Some(ref a_tags) = q.a_tags {
-        if !a_tags.is_empty() {
-            qb.push(" AND ");
-            push_exact_tag_match(qb, col_prefix, "a", a_tags);
-        }
-    }
+    push_a_tag_filter(qb, col_prefix, q);
 
     if let Some(ref values) = q.d_tag_values {
         push_artifact_d_tag_predicate(qb, col_prefix, values);
@@ -1415,6 +1409,27 @@ fn push_exact_tag_match(
     qb.push(format!("({col_prefix}tags @? "))
         .push_bind(exact_tag_jsonpath(name, values))
         .push("::jsonpath)");
+}
+
+// scope-lint: manual: pushes tag tests on the caller's row; reads no table
+/// AND the `#a` match of [`EventQuery::a_tags`]: the same exact match and GIN
+/// prefilter as `#e`. A read of changes alone (`kinds:[1851]`) walks their
+/// file index first ([`crate::store::fields::push_change_file_key`]): the
+/// jsonpath alone rechecked every change naming one of the files, up to 2.1 s
+/// for a team's changes while Miky's apps opened (Estiva, SAPOCW-9).
+pub(crate) fn push_a_tag_filter(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    col_prefix: &str,
+    q: &EventQuery,
+) {
+    let Some(a_tags) = q.a_tags.as_deref().filter(|a| !a.is_empty()) else {
+        return;
+    };
+    if q.kinds.as_deref() == Some(&[buzz_core::kind::KIND_LL_CHANGE as i32][..]) {
+        crate::store::fields::push_change_file_key(qb, col_prefix, a_tags);
+    }
+    qb.push(" AND ");
+    push_exact_tag_match(qb, col_prefix, "a", a_tags);
 }
 
 /// `strict $[*] ? (@[0] == name && (@[1] == v1 || @[1] == v2 …))`: some tag
@@ -3933,6 +3948,33 @@ mod e_tag_filter_shape_tests {
             .sql()
             .as_str()
             .contains("tags @? "));
+    }
+
+    /// A read of changes alone by `#a` walks their file index with a literal
+    /// kind, and still applies the exact match; a read of any other kinds,
+    /// changes among them, is the plain match (SAPOCW-9).
+    #[test]
+    fn a_read_of_changes_alone_adds_their_file_key() {
+        let sql = |kinds: Vec<i32>| {
+            let mut q = EventQuery::for_community(CommunityId::from_uuid(uuid::Uuid::nil()));
+            q.kinds = Some(kinds);
+            q.a_tags = Some(vec![format!("30850:{}:p", "ab".repeat(32))]);
+            build_query_events_sql(&q, Range::All, page_limit(&q))
+                .sql()
+                .as_str()
+                .to_owned()
+        };
+        let changes = sql(vec![buzz_core::kind::KIND_LL_CHANGE as i32]);
+        assert!(changes.contains(&format!(
+            " AND kind = {} AND left((jsonb_path_query_first(tags, ",
+            buzz_core::kind::KIND_LL_CHANGE
+        )));
+        assert_eq!(changes.matches("tags @? ").count(), 1);
+        for kinds in [vec![7], vec![buzz_core::kind::KIND_LL_CHANGE as i32, 1111]] {
+            let other = sql(kinds);
+            assert!(!other.contains("jsonb_path_query_first"), "{other}");
+            assert_eq!(other.matches("tags @? ").count(), 1);
+        }
     }
 
     #[test]

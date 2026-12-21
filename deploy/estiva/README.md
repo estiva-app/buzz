@@ -26,6 +26,20 @@ ssh root@<box> 'chmod 755 /opt/buzz/update.sh && systemctl daemon-reload && syst
 - **Hold deploys** (e.g. during a manual migration):
   `systemctl stop estiva-buzz-update.timer`. `start` resumes.
 
+## Which statement is slow (SWW-1)
+
+Postgres loads `pg_stat_statements` (the `command:` of the `postgres` service
+in `compose.yml`). `/opt/buzz/compose.yml` is a hand-installed copy, so a
+change to that service is made in both places, then applied with
+`docker compose up -d postgres` at a quiet hour: the relay answers "busy" for
+a few seconds and its pools reconnect. Leave the box's file and the running
+container in step: the next `update.sh` recreates the relay with compose, and
+compose would recreate Postgres too if its definition had changed.
+
+- **Slowest statements:** `docker exec buzz-prod-postgres-1 psql -U buzz -d buzz -c "SELECT calls, round(mean_exec_time) AS mean_ms, round(total_exec_time) AS total_ms, left(query, 200) FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 20"`
+- **Start a fresh window:** `SELECT pg_stat_statements_reset();` The stats
+  survive clean restarts.
+
 ## Error reports (PROD-7)
 
 The relay sends its own faults (an `error!` line, a panic, `main` returning an

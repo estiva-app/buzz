@@ -101,6 +101,7 @@ Read the one named before touching its behaviour.
 | Difference | Upstream | Answer | What the merge does |
 | --- | --- | --- | --- |
 | Our image (`relay-image.yml`), update timer and `deploy/estiva` | Publishes Block's images and charts | **Keep** | We already pass `BUZZ_SOURCE_SHA`; after the merge, check NIP-11 names the live commit (#9827) |
+| Postgres in `deploy/compose/compose.yml` loads `pg_stat_statements` and keeps 4 kB of each statement in `pg_stat_activity` (SWW-1) | Plain `postgres`, no preload, 1 kB | **Keep** | Keep our `command:` on the `postgres` service |
 | 13 files touched in `desktop/` and `mobile/` | Removed them | **Move** | Delete ours |
 | Erasing an account | Purges the person's messages, reactions, edits and settings; keeps repositories and canvases (#10348); the build fails on an unclassified kind | **Move**, as upstream (Miky, 11 Dec: what a person said goes, comments included; the work they did stays) | Content: add `1111`, as upstream erases its own comments (`45003`). Retained: `1851`, `1852`, `1853`, `9101`, `9802`, `30840`, `30842`, `30850`, `30851`, `30852`, `30890`, `31989`, `31990` |
 | Backfill framework and its admin API (#10314, #10317), auto-join index (#9222) | New | **Move** | Run its migrations in the rehearsal |

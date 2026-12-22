@@ -2527,7 +2527,7 @@ mod postgres_tests {
             (&person, "member", false),
             (&admin, "admin", true),
         ] {
-            admit_relay_member(&pool, community, pubkey, role, is_service, None, &relay)
+            let _ = admit_relay_member(&pool, community, pubkey, role, is_service, None, &relay)
                 .await
                 .expect("seed member");
         }
@@ -2593,7 +2593,7 @@ mod postgres_tests {
         let relay = nostr::Keys::generate();
         let (community, owner) = owned_community(&pool).await;
         let app = test_pubkey();
-        admit_relay_app(&pool, community, &app, Some(&owner), &relay)
+        let _ = admit_relay_app(&pool, community, &app, Some(&owner), &relay)
             .await
             .expect("admit app");
         for role in ["admin", "member"] {

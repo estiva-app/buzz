@@ -4240,7 +4240,7 @@ mod postgres_tests {
         // Ownership never goes to a person's own agent, nor to an app: refused,
         // and nothing moves.
         let [agent, app] = [Keys::generate(), Keys::generate()];
-        state
+        let _ = state
             .db
             .admit_relay_app(
                 community.id,

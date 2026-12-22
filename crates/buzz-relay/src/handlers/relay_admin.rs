@@ -1401,7 +1401,7 @@ mod postgres_tests {
             (&person, "member", false),
             (&service, "member", true),
         ] {
-            state
+            let _ = state
                 .db
                 .admit_relay_member(
                     tenant.community(),

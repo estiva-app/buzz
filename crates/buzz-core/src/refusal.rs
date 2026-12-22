@@ -36,7 +36,7 @@ pub enum Code {
     /// The change puts a service key on a team.
     ServiceKey,
     /// The change makes an app of a key that is not a service: a person's, an
-    /// admin's or the owner's (SPEC §3.4).
+    /// admin's or the owner's (SPEC §2.1).
     NotAService,
     /// The change puts a person's own agent on a team: it stands where its
     /// person stands and is never a member beside them.

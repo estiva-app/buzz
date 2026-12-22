@@ -762,6 +762,22 @@ async fn lock_owner_mutation_admission(
     .fetch_all(&mut **tx)
     .await?;
 
+    // An app stops being one only by being removed (SPEC §2.1), so its key is
+    // never made the owner in place. Locked as the owner's upsert locks it.
+    let proposed_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM relay_members \
+         WHERE community_id = $1 AND pubkey = $2 FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(proposed_owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if proposed_role.as_deref() == Some("app") {
+        return Err(DbError::AccessDenied(format!(
+            "{proposed_owner} is an app; remove it before making it the owner"
+        )));
+    }
+
     let changes_existing_owner = match mode {
         OwnerMutationMode::Transfer => true,
         OwnerMutationMode::Converge => {
@@ -2568,7 +2584,8 @@ mod postgres_tests {
     /// nothing makes an app by a role change or without the service mark.
     /// Mutation: drop `app` from `update_relay_member_role`'s `NOT IN` → the
     /// app becomes an admin → RED; drop `relay_members_app_is_service` → the
-    /// raw write lands → RED.
+    /// raw write lands → RED; drop the `app` check from
+    /// `lock_owner_mutation_admission` → the app becomes the owner → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn an_app_changes_role_only_by_removal() {
@@ -2597,6 +2614,17 @@ mod postgres_tests {
         .execute(&pool)
         .await;
         assert!(unmarked.is_err(), "an app is always a service");
+        let transfer = transfer_ownership(&pool, community, &app, &owner, &relay).await;
+        let configured = bootstrap_owner(&pool, community, &app, &relay).await;
+        for (case, refusal) in [
+            ("ownership transfer", transfer.err()),
+            ("the configured owner", configured.err()),
+        ] {
+            let refusal = refusal.expect(case).to_string();
+            assert!(refusal.contains("is an app"), "{case}: {refusal}");
+            assert_role(&pool, community, &app, "app").await;
+            assert_role(&pool, community, &owner, "owner").await;
+        }
         assert_eq!(
             remove_relay_member_if_role(&pool, community, &app, &["member"], &relay)
                 .await

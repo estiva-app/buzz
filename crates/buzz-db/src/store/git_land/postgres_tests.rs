@@ -161,7 +161,11 @@ async fn member_removal_leaves_admission_available_to_a_git_decision() {
             let signer = nostr::Keys::generate();
             if conditional {
                 crate::relay_members::remove_relay_member_if_role(
-                    &pool, community, &member, &["member"], &signer,
+                    &pool,
+                    community,
+                    &member,
+                    &["member"],
+                    &signer,
                 )
                 .await
             } else {

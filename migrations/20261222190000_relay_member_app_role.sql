@@ -6,7 +6,8 @@
 -- always `["member", <key>, "app", "service"]`.
 --
 -- No row changes here. A relay that predates the role reads `app` as neither
--- admin nor owner, so a rollback gives an app nothing.
+-- admin nor owner. Going back to one needs auto-migrate off, as after any
+-- migration, and its kind:9032 could still change an app's role.
 --
 -- Lock note: relay_members holds one row per admitted key, so both checks scan
 -- it in passing.

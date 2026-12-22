@@ -559,9 +559,11 @@ async fn times_answer(
             let mut ids: Vec<&String> = newest.ids.iter().collect();
             ids.sort_unstable();
             ids.dedup();
-            current.extend(ids.into_iter().filter_map(|id| {
-                change_times(id, *times.get(id)?, newest.names.get(id)?, text)
-            }));
+            current.extend(
+                ids.into_iter().filter_map(|id| {
+                    change_times(id, *times.get(id)?, newest.names.get(id)?, text)
+                }),
+            );
         }
         current.sort_by_key(|c| std::cmp::Reverse(c["created_at"].as_i64().unwrap_or_default()));
         let tags = tags_of(event);

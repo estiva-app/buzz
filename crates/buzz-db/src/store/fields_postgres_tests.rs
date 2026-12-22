@@ -1140,28 +1140,26 @@ async fn a_change_read_as_a_row_is_the_event_a_read_by_id_answers() {
     by_id.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(by_id.len(), 3, "the deleted and the erased are not read");
 
-    let mut rows: Vec<_> = f
-        .db
-        .change_events(f.community, &ids)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| {
-            let id = r.event["id"].as_str().unwrap().to_owned();
-            (id, r.channel_id, r.event)
-        })
-        .collect();
+    let mut rows: Vec<_> =
+        f.db.change_events(f.community, &ids)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let id = r.event["id"].as_str().unwrap().to_owned();
+                (id, r.channel_id, r.event)
+            })
+            .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(rows, by_id);
 
-    let mut teams: Vec<_> = f
-        .db
-        .change_teams(f.community, &ids)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| (hex::encode(r.id), r.channel_id, r.created_at))
-        .collect();
+    let mut teams: Vec<_> =
+        f.db.change_teams(f.community, &ids)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (hex::encode(r.id), r.channel_id, r.created_at))
+            .collect();
     teams.sort();
     let mut expected: Vec<_> = by_id
         .iter()

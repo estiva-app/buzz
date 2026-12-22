@@ -1420,6 +1420,59 @@ async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {
     assert_eq!(files[0]["changes"][0]["fields"], json!(["deleted"]));
 }
 
+/// Estiva: a change stored outside any team is everyone's to read, as a plain
+/// read of it by id is: the list read answers its event and the times read its
+/// time, to someone who shares no private team with its author.
+/// Mutation: in `change_in_scope`, refuse a row with no team → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_change_outside_any_team_is_answered_to_everyone() {
+    let f = Fixture::new().await;
+    let now = nostr::Timestamp::now().as_secs();
+    let d = Uuid::new_v4().to_string();
+    let project = signed(&f.owner, 30850, vec![tag_of(&["d", &d])], "", now - 100);
+    f.store_from_before_the_rule(&project).await;
+    let address = format!("30850:{}:{d}", f.owner.public_key().to_hex());
+    let title = signed(
+        &f.owner,
+        1851,
+        vec![
+            tag_of(&["a", &address]),
+            tag_of(&["O", &d]),
+            tag_of(&["field", "title"]),
+            tag_of(&["value", "Atlas"]),
+            tag_of(&["prev", &project.id.to_hex()]),
+        ],
+        "",
+        now - 60,
+    );
+    let tags: Vec<Vec<String>> = title.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    let change = buzz_core::fields::parse_change(&title.id.to_hex(), (now - 60) as i64, &tags)
+        .unwrap()
+        .unwrap();
+    // Past ingest, which files a change in its file's team.
+    let (_, status) = f
+        .state
+        .db
+        .insert_change_checked(f.community, &title, &change, None, None, true)
+        .await
+        .unwrap();
+    assert_eq!(status, buzz_db::fields::ChangeWriteStatus::Inserted);
+
+    let list = json!([{"fields": "newest", "kinds": [30850], "#d": [d.clone()]}]);
+    let times = json!([{"fields": "times", "kinds": [30850], "#d": [d]}]);
+    for reader in [&f.owner, &f.peer] {
+        let (_, body) = f.request_as(reader, "/query", list.clone()).await;
+        assert_eq!(body, json!([project, title]), "{body}");
+        let (_, body) = f.request_as(reader, "/query", times.clone()).await;
+        assert_eq!(
+            body["times"][0]["changes"],
+            json!([{"id": title.id.to_hex(), "created_at": now - 60, "fields": ["title"]}]),
+            "{body}"
+        );
+    }
+}
+
 /// Estiva: the list read with `search` (SPEC §6.13) answers the signed records
 /// and, beside them, a match per file in rank order, with the words around a
 /// text match; someone who cannot read the project's home finds nothing; a

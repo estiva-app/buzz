@@ -38,6 +38,9 @@ pub enum Code {
     /// The change makes an app of a key that is not a service: a person's, an
     /// admin's or the owner's (SPEC §2.1).
     NotAService,
+    /// The signer of an app manifest (`kind:31990`) is not on the workspace's
+    /// list as `app` (SPEC §2.1).
+    NotAnApp,
     /// The change puts a person's own agent on a team: it stands where its
     /// person stands and is never a member beside them.
     AgentNotMember,
@@ -108,6 +111,7 @@ impl Code {
             Self::NotInCompany => "not-in-company",
             Self::ServiceKey => "service-key",
             Self::NotAService => "not-a-service",
+            Self::NotAnApp => "not-an-app",
             Self::AgentNotMember => "agent-not-member",
             Self::AgentNotAdmin => "agent-not-admin",
             Self::PersonNotNamed => "person-not-named",
@@ -130,9 +134,11 @@ impl Code {
     /// `invalid` for a rule.
     pub const fn prefix(self) -> &'static str {
         match self {
-            Self::NotMember | Self::MembersOnly | Self::AgentNotAdmin | Self::SourceReaders => {
-                "restricted"
-            }
+            Self::NotMember
+            | Self::MembersOnly
+            | Self::NotAnApp
+            | Self::AgentNotAdmin
+            | Self::SourceReaders => "restricted",
             _ => "invalid",
         }
     }
@@ -157,6 +163,7 @@ impl Code {
             Self::NotInCompany,
             Self::ServiceKey,
             Self::NotAService,
+            Self::NotAnApp,
             Self::AgentNotMember,
             Self::AgentNotAdmin,
             Self::PersonNotNamed,
@@ -232,6 +239,8 @@ mod tests {
             Code::of(&Code::NotMember.refuse("x")),
             Some(Code::NotMember)
         );
+        // Who signs decides it, so it is an access refusal.
+        assert_eq!(Code::of("restricted: not-an-app: x"), Some(Code::NotAnApp));
         for uncoded in [
             "invalid: channel not found",
             "invalid: not-member: wrong prefix",

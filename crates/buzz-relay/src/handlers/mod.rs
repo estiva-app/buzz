@@ -10,6 +10,8 @@ pub mod admin_outbox_worker;
 pub mod agent_rows;
 #[cfg(test)]
 mod agent_rows_postgres_tests;
+#[cfg(test)]
+mod app_manifest_postgres_tests;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
 #[cfg(test)]

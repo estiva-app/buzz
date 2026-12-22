@@ -9,7 +9,8 @@
 -- `light_tags_of` is the change they were taken from. A relay that predates
 -- the columns replaces `change_id` and leaves both as they were, so a reader
 -- uses `light_tags` only where `light_tags_of = change_id`, and works them out
--- from `events` otherwise. Both stay nullable for the same reason.
+-- from `events` otherwise. `light_tags` is also left empty for a change with
+-- very many tags, which would be copied into a row for each field it sets.
 --
 -- The relay writes them in Rust, with the row. Existing rows are filled by its
 -- startup backfill, which rewrites every file (docs/data-backfills.md): this

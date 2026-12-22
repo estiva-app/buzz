@@ -722,6 +722,45 @@ async fn a_list_reads_each_current_changes_light_tags_from_its_row() {
     assert!(!read[&file].ids.contains(&body.id.to_hex()));
 }
 
+/// A change that sets very many fields keeps its light tags in none of its
+/// rows, so what it stores grows with its fields and not with their square; a
+/// list works them out from the change. Mutation: raise
+/// `MAX_KEPT_TAGS` to 1000 → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_change_of_many_fields_keeps_its_light_tags_in_no_row() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let names: Vec<String> = (0..200).map(|n| format!("field{n}")).collect();
+    let sets: Vec<(&str, &str, Option<&Event>)> =
+        names.iter().map(|n| (n.as_str(), "v", None)).collect();
+    let many = Fixture::change(&f.qa1, &root, &d, T0 + 1, FOLDER, &sets);
+    f.written_before_the_close(&many).await;
+    let few = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 2,
+        FOLDER,
+        &[("field0", "v", Some(&many))],
+    );
+    f.written_before_the_close(&few).await;
+    let kept = "SELECT count(*), count(light_tags) FROM file_field_heads WHERE community_id = $1";
+    let mut current = vec![many.id.to_hex(), few.id.to_hex()];
+    current.sort();
+    for _ in 0..2 {
+        let counted: (i64, i64) = sqlx::query_as(kept)
+            .bind(f.community.as_uuid())
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(counted, (200, 1), "only the small change's row keeps them");
+        assert_eq!(f.newest(&root, &d).await.ids, current);
+        assert_eq!(f.backfill().await, (0, 200));
+    }
+}
+
 /// Every file is kept in order on every team, with no switch (SPEC §6.13,
 /// from the close): a change naming no `prev` is refused with the code on a
 /// project and an issue alike, one from another team gets an absent first

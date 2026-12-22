@@ -54,6 +54,19 @@ fn file_address_regex() -> String {
     format!("^({}):[^:]+:.+$", kinds.join("|"))
 }
 
+/// A change with more tags than this keeps no light tags in its rows, and a
+/// list works them out from the change. A change has a row per field it sets,
+/// each with all of its light tags, and nothing limits how many fields one
+/// sets: at 3,000 the rows took 39 s to write. The largest on production sets
+/// 6 (22 Dec 2026).
+const MAX_KEPT_TAGS: usize = 32;
+
+/// A `ranked` row's light tags, NULL over [`MAX_KEPT_TAGS`]. The tags are
+/// counted before any are worked out.
+fn kept_light_tags() -> String {
+    format!("CASE WHEN jsonb_array_length(tags) <= {MAX_KEPT_TAGS} THEN {LIGHT_TAGS} END")
+}
+
 /// Every (file, Folder, field)'s current change among the stored changes that
 /// `filter` keeps, as `ranked (file, folder, field, id, created_at, order_ms,
 /// tags)`. The caller takes [`LIGHT_TAGS`] of the winners alone.
@@ -81,7 +94,7 @@ pub(crate) async fn add_change(tx: &mut CommunityTx, event_id: &[u8]) -> Result<
          INSERT INTO file_field_heads \
            (community_id, file, folder, field, change_id, change_created_at, order_ms, \
             light_tags, light_tags_of) \
-         SELECT $1, file, folder, field, id, created_at, order_ms, {LIGHT_TAGS}, id \
+         SELECT $1, file, folder, field, id, created_at, order_ms, {light}, id \
          FROM ranked \
          ON CONFLICT (community_id, file, folder, field) DO UPDATE SET \
            change_id = EXCLUDED.change_id, \
@@ -91,6 +104,7 @@ pub(crate) async fn add_change(tx: &mut CommunityTx, event_id: &[u8]) -> Result<
            light_tags_of = EXCLUDED.light_tags_of \
          WHERE (EXCLUDED.order_ms, EXCLUDED.change_id) \
            > (file_field_heads.order_ms, file_field_heads.change_id)",
+        light = kept_light_tags(),
         ranked = ranked_cte(
             "e.community_id = $1 AND e.kind = $2 AND e.id = $4 AND e.deleted_at IS NULL"
         ),
@@ -130,9 +144,10 @@ async fn refresh_files(tx: &mut CommunityTx, files: &[String]) -> Result<()> {
          INSERT INTO file_field_heads \
            (community_id, file, folder, field, change_id, change_created_at, order_ms, \
             light_tags, light_tags_of) \
-         SELECT $1, file, folder, field, id, created_at, order_ms, {LIGHT_TAGS}, id \
+         SELECT $1, file, folder, field, id, created_at, order_ms, {light}, id \
          FROM ranked \
          WHERE file = ANY($4)",
+        light = kept_light_tags(),
         ranked = ranked_cte(&crate::store::fields::changes_to_files("$2")),
     )))
     .bind(community.as_uuid())
@@ -238,8 +253,10 @@ impl Db {
              ) \
              SELECT (SELECT count(*) FROM kept), count(*) FILTER ( \
                WHERE r.id IS DISTINCT FROM k.change_id \
-                 OR (k.light_tags_of = k.change_id \
-                     AND k.light_tags IS DISTINCT FROM ({LIGHT_TAGS}))) \
+                 OR CASE WHEN jsonb_array_length(tags) <= {MAX_KEPT_TAGS} \
+                      THEN k.light_tags_of = k.change_id \
+                        AND k.light_tags IS DISTINCT FROM ({LIGHT_TAGS}) \
+                      ELSE false END) \
              FROM ranked r FULL JOIN kept k \
                ON k.file = r.file AND k.folder = r.folder AND k.field = r.field",
             ranked = ranked_cte("e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL"),

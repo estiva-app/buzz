@@ -9,7 +9,7 @@
 //! words of each file's current fields, in `file_search`.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use buzz_core::fields::{self, Change, FileAddress, Root};
 use buzz_core::kind::{KIND_LL_CHANGE, KIND_NAMED_FILE};
@@ -751,6 +751,9 @@ pub struct NewestChanges {
     /// The text's current change, when it has one; opening a file returns it
     /// to a reader of the file's home (`"text": true`).
     pub text: Option<String>,
+    /// For each change above, by id, the names of the fields it sets, in its
+    /// tags' order: the times read answers them (§6.13).
+    pub names: HashMap<String, Vec<String>>,
 }
 
 /// One stored change, as much as a list's NIP-77 set needs of it
@@ -765,6 +768,16 @@ pub struct ChangeRow {
     pub channel_id: Option<Uuid>,
     /// Its tags, only when one of them names the `deleted` field.
     pub deleted_tags: Option<Vec<Vec<String>>>,
+}
+
+/// One stored change as the event its author signed, in JSON, and the team it
+/// is stored in, as a by-id read scopes it ([`Db::change_events`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangeEvent {
+    /// The team it is stored in.
+    pub channel_id: Option<Uuid>,
+    /// The signed event, as `/query` answers it.
+    pub event: serde_json::Value,
 }
 
 impl Db {
@@ -854,9 +867,107 @@ impl Db {
             .map(|(id, created_at, channel_id, tags)| ChangeRow {
                 id,
                 created_at: created_at.timestamp().max(0) as u64,
-                channel_id,
+                channel_id: crate::channel_from_db(channel_id),
                 deleted_tags: tags.map(tags_of),
             })
+            .collect())
+    }
+
+    /// The stored, undeleted changes among `ids`: each one's id, time and
+    /// team, no tag read. The times read needs no more: the fold already named
+    /// the fields each sets ([`NewestChanges::names`]). The caller admits each
+    /// row by its team as the same by-id read would.
+    #[datastore_span(name = "change_teams", system = "postgresql")]
+    pub async fn change_teams(
+        &self,
+        community: CommunityId,
+        ids: &[Vec<u8>],
+    ) -> Result<Vec<ChangeRow>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        let rows: Vec<(Vec<u8>, DateTime<Utc>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT e.id, e.created_at, e.channel_id FROM events e \
+             WHERE e.community_id = $1 AND e.kind = $2 AND e.id = ANY($3) \
+               AND e.deleted_at IS NULL AND e.pubkey <> ''::bytea",
+        )
+        .bind(community.as_uuid())
+        .bind(KIND_LL_CHANGE as i32)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, created_at, channel_id)| ChangeRow {
+                id,
+                created_at: created_at.timestamp().max(0) as u64,
+                channel_id: crate::channel_from_db(channel_id),
+                deleted_tags: None,
+            })
+            .collect())
+    }
+
+    /// The stored, undeleted changes among `ids` as their signed events, the
+    /// JSON put together from the row: parsing each into a typed event and
+    /// back took about 60 of the 80 ms a 500-change read cost the relay on
+    /// production (22 Dec 2026, SAPOCW-9). The caller admits each one by its
+    /// team as the same by-id read would. An erased author's row is kept
+    /// without a key or signature: it is never an event.
+    #[datastore_span(name = "change_events", system = "postgresql")]
+    pub async fn change_events(
+        &self,
+        community: CommunityId,
+        ids: &[Vec<u8>],
+    ) -> Result<Vec<ChangeEvent>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        type Row = (
+            Vec<u8>,
+            Vec<u8>,
+            DateTime<Utc>,
+            serde_json::Value,
+            String,
+            Vec<u8>,
+            Option<Uuid>,
+        );
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT e.id, e.pubkey, e.created_at, e.tags, e.content, e.sig, e.channel_id \
+             FROM events e \
+             WHERE e.community_id = $1 AND e.kind = $2 AND e.id = ANY($3) \
+               AND e.deleted_at IS NULL AND e.pubkey <> ''::bytea",
+        )
+        .bind(community.as_uuid())
+        .bind(KIND_LL_CHANGE as i32)
+        .bind(ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, pubkey, created_at, tags, content, sig, channel_id)| ChangeEvent {
+                    channel_id: crate::channel_from_db(channel_id),
+                    event: serde_json::json!({
+                        "id": hex::encode(id),
+                        "pubkey": hex::encode(pubkey),
+                        "created_at": created_at.timestamp(),
+                        "kind": KIND_LL_CHANGE,
+                        "tags": tags,
+                        "content": content,
+                        "sig": hex::encode(sig),
+                    }),
+                },
+            )
             .collect())
     }
 
@@ -895,7 +1006,22 @@ impl Db {
                 let ids = fields::listed_change_ids(&heads, changes.iter().copied());
                 let deleted = heads.get(fields::DELETED_FIELD).map(|head| head.id.clone());
                 let text = heads.get(fields::TEXT_FIELD).map(|head| head.id.clone());
-                (listed.file.clone(), NewestChanges { ids, deleted, text })
+                let returned: HashSet<&String> = ids.iter().chain(&text).collect();
+                let names = changes
+                    .iter()
+                    .filter(|c| returned.contains(&c.id))
+                    .map(|c| {
+                        let names = c.fields.iter().map(|f| f.name.clone()).collect();
+                        (c.id.clone(), names)
+                    })
+                    .collect();
+                let newest = NewestChanges {
+                    ids,
+                    deleted,
+                    text,
+                    names,
+                };
+                (listed.file.clone(), newest)
             })
             .collect())
     }

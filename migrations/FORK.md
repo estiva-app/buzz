@@ -42,6 +42,7 @@ Read the one named before touching its behaviour.
 | Triggers and functions in our migrations | No new triggers, functions or foreign keys (`docs/database.md`) | **Move** | No new ones. See "Our writes" below for the checks that move into code |
 | `20261221114356` adds `idx_events_conversation_tags`, the tags GIN over kinds 1111 and 9 only | One tags GIN over every kind | **Keep**: upstream stores no kind:1851 changes, whose large tags made our apps' conversation reads by `#A`/`#O` recheck thousands of rows (SAPOCW-7, 21 Dec 2026) | Nothing; production prebuilds it with `scripts/maintenance/estiva_conversation_tags_index.sql` |
 | `20261222132429` adds `light_tags` and `light_tags_of` to our own table `file_field_heads` | No such table | **Keep**: a list worked those tags out of every page's whole text on each read, three quarters of its database time (SAPOCW-10, 22 Dec 2026) | Nothing; the relay fills them at its start |
+| `20261222190000` lets `relay_members.role` be `app`, and an app is always a `service` | Roles are owner, admin and member | **Keep**: a workspace adds an app by letting its key in with that role, and only such a key's app manifest is to count (SPEC §2.1, WOR-1, 22 Dec 2026) | Nothing; if upstream changes the role check, keep `app` in it |
 | `0083` makes listed open channel names unique | Same | **Move** (Miky, 9 Dec: names are unique, archived teams included) | Clear duplicates before it runs |
 
 ### Kinds

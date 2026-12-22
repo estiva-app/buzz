@@ -934,6 +934,19 @@ pub async fn transfer_community(
                 .refuse("a person's own agent holds no workspace role; ownership goes to a person"),
         ));
     }
+    // An app's key is only ever an app until it is removed (SPEC §2.1). The
+    // transfer checks again under its lock.
+    let listed = state
+        .db
+        .get_relay_member(Scope::Home(community), &new_owner_pubkey)
+        .await
+        .map_err(|e| internal_error(&format!("transfer role lookup: {e}")))?;
+    if listed.is_some_and(|m| m.role == "app") {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "new_owner_pubkey is an app; ownership goes to a person",
+        ));
+    }
 
     let write = state
         .db
@@ -4224,8 +4237,19 @@ mod postgres_tests {
         let initial_owner_hex = initial_owner.public_key().to_hex();
         let new_owner_hex = new_owner.public_key().to_hex();
 
-        // Ownership never goes to a person's own agent: refused, and nothing moves.
-        let agent = Keys::generate();
+        // Ownership never goes to a person's own agent, nor to an app: refused,
+        // and nothing moves.
+        let [agent, app] = [Keys::generate(), Keys::generate()];
+        let _ = state
+            .db
+            .admit_relay_app(
+                community.id,
+                &app.public_key().to_hex(),
+                None,
+                &state.relay_keypair,
+            )
+            .await
+            .expect("admit app");
         for keys in [&initial_owner, &agent] {
             state
                 .db
@@ -4241,23 +4265,25 @@ mod postgres_tests {
             )
             .await
             .expect("link agent"));
-        let to_agent = serde_json::json!({
-            "community_id": community_id,
-            "new_owner_pubkey": agent.public_key().to_hex(),
-            "expected_owner_pubkey": initial_owner_hex,
-        })
-        .to_string();
-        let response = signed_operator_request(
-            state.clone(),
-            &operator,
-            "POST",
-            "/operator/communities/transfer",
-            Some(to_agent),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let refusal = read_json(response).await.to_string();
-        assert!(refusal.contains("agent-not-admin"), "{refusal}");
+        for (target, reason) in [(&agent, "agent-not-admin"), (&app, "is an app")] {
+            let body = serde_json::json!({
+                "community_id": community_id,
+                "new_owner_pubkey": target.public_key().to_hex(),
+                "expected_owner_pubkey": initial_owner_hex,
+            })
+            .to_string();
+            let response = signed_operator_request(
+                state.clone(),
+                &operator,
+                "POST",
+                "/operator/communities/transfer",
+                Some(body),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let refusal = read_json(response).await.to_string();
+            assert!(refusal.contains(reason), "{refusal}");
+        }
         assert_eq!(
             state
                 .db

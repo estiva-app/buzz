@@ -35,6 +35,9 @@ pub enum Code {
     NotInCompany,
     /// The change puts a service key on a team.
     ServiceKey,
+    /// The change makes an app of a key that is not a service: a person's, an
+    /// admin's or the owner's (SPEC §2.1).
+    NotAService,
     /// The change puts a person's own agent on a team: it stands where its
     /// person stands and is never a member beside them.
     AgentNotMember,
@@ -104,6 +107,7 @@ impl Code {
             Self::CompanyTeamKept => "company-team-kept",
             Self::NotInCompany => "not-in-company",
             Self::ServiceKey => "service-key",
+            Self::NotAService => "not-a-service",
             Self::AgentNotMember => "agent-not-member",
             Self::AgentNotAdmin => "agent-not-admin",
             Self::PersonNotNamed => "person-not-named",
@@ -152,6 +156,7 @@ impl Code {
             Self::CompanyTeamKept,
             Self::NotInCompany,
             Self::ServiceKey,
+            Self::NotAService,
             Self::AgentNotMember,
             Self::AgentNotAdmin,
             Self::PersonNotNamed,

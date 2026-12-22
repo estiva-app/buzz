@@ -23,7 +23,7 @@ use buzz_core::kind::{
     RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
-use buzz_db::relay_members::RemoveResult;
+use buzz_db::relay_members::{AppAdmission, RemoveResult};
 
 use crate::handlers::side_effects::{
     auto_join_default_channels, fan_out_nip43_membership_list, publish_nip43_member_added,
@@ -40,6 +40,10 @@ pub(crate) const AGENT_NEVER_ON_THE_COMPANY_LIST: &str =
     "a person's own agent is in the company because its person is; it is never added on its own";
 /// The refusal sentence for giving a person's own agent a workspace role.
 const AGENT_HOLDS_NO_WORKSPACE_ROLE: &str = "a person's own agent holds no workspace role";
+
+/// The refusal sentence for making an app of a key that is someone.
+pub(crate) const APP_IS_A_KEY_OF_ITS_OWN: &str =
+    "an app is a key of its own; this one is let in as a person or runs the workspace";
 
 /// Whether `pubkey` is a person's own agent here: a key the relay has tied to
 /// an owner by NIP-OA, whether or not that person is still in the company.
@@ -218,7 +222,7 @@ pub(crate) enum MemberWriteError {
     RevokeIncomplete(String),
 }
 
-/// Whose authority a removal uses: an admin removes only members; an owner
+/// Whose authority a removal uses: an admin removes only members and apps; an owner
 /// (or the deployment operator) removes anyone but an owner.
 #[derive(Clone, Copy)]
 pub(crate) enum RemoveAs {
@@ -275,6 +279,34 @@ pub(crate) async fn add_member(
     Ok(was_inserted)
 }
 
+/// Let `target_hex` in as an app, the effect of a kind:9030 with
+/// `["role","app"]` (SPEC §2.1). Announces kind:8000 only for a new key, and
+/// republishes the kind:13534 roster when it changed.
+async fn add_app(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    actor_hex: &str,
+) -> Result<AppAdmission, buzz_db::DbError> {
+    let write = state
+        .db
+        .admit_relay_app(
+            tenant.community(),
+            target_hex,
+            Some(actor_hex),
+            &state.relay_keypair,
+        )
+        .await?;
+    info!(sender = %actor_hex, target_pubkey = %target_hex, outcome = ?write.outcome, "relay app add attempted");
+    if write.outcome == AppAdmission::Added {
+        if let Err(e) = publish_nip43_member_added(tenant, state, target_hex).await {
+            warn!(error = %e, "failed to publish NIP-43 member added event");
+        }
+    }
+    fan_out_nip43_membership_list(tenant, state, write.snapshot, write.company).await;
+    Ok(write.outcome)
+}
+
 /// Remove `target_hex`, the effect of a kind:9031 remove. Only a `Removed`
 /// outcome has side effects: it closes the member's and their agents' live
 /// sessions, announces kind:8001 and republishes the kind:13534 roster.
@@ -298,7 +330,7 @@ pub(crate) async fn remove_member(
                 .remove_relay_member_if_role(
                     Scope::Home(tenant.community()),
                     target_hex,
-                    "member",
+                    &["member", "app"],
                     &state.relay_keypair,
                 )
                 .await
@@ -528,12 +560,26 @@ async fn execute_relay_admin_command(
             // Default role is "member" when no role tag is present.
             let role = extract_tag_value(event, "role").unwrap_or_else(|| "member".to_string());
 
-            // Owners can add admins or members; admins can only add members.
+            // Owners can add admins, members or apps; admins members or apps.
             if role == "owner" {
                 return Err("invalid role: use kind:9032 to promote to owner".to_string());
             }
             if role == "admin" && sender_role != "owner" {
                 return Err("actor not authorized: only owner can grant admin role".to_string());
+            }
+            // An app's key: its manifest counts here (SPEC §2.1). It is always a
+            // service, so a ["service"] beside the role adds nothing.
+            // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-app-counts-only-once-the-workspace-adds-it.md
+            if role == "app" {
+                return match add_app(tenant, state, &target_hex, &sender_hex)
+                    .await
+                    .map_err(|e| format!("database error: {e}"))?
+                {
+                    AppAdmission::NotAService => {
+                        Err(Code::NotAService.refuse(APP_IS_A_KEY_OF_ITS_OWN))
+                    }
+                    AppAdmission::Added | AppAdmission::Became | AppAdmission::Already => Ok(()),
+                };
             }
             if role != "admin" && role != "member" {
                 return Err(format!("invalid role: {role}"));
@@ -548,13 +594,14 @@ async fn execute_relay_admin_command(
                 .any(|tag| tag.as_slice() == ["service".to_string()]);
             // Marking an existing member follows the grant rule: an admin may
             // mark only a member; an admin or the owner is marked by the owner.
+            // An app is a service already, so marking one changes nothing.
             if service && sender_role != "owner" {
                 let existing = state
                     .db
                     .get_relay_member(buzz_db::Scope::Home(tenant.community()), &target_hex)
                     .await
                     .map_err(|e| format!("database error: {e}"))?;
-                if existing.is_some_and(|m| m.role != "member") {
+                if existing.is_some_and(|m| m.role != "member" && m.role != "app") {
                     return Err(
                         "actor not authorized: only owner can mark an admin or owner a service"
                             .to_string(),
@@ -613,7 +660,9 @@ async fn execute_relay_admin_command(
                     return Err(format!("member not found: {target_hex}"));
                 }
                 RemoveResult::RoleMismatch => {
-                    return Err("actor not authorized: admins can only remove members".to_string());
+                    return Err(
+                        "actor not authorized: admins can only remove members and apps".to_string(),
+                    );
                 }
             }
         }
@@ -658,16 +707,18 @@ async fn execute_relay_admin_command(
                 .map_err(|e| format!("database error: {e}"))?;
 
             if !write.outcome {
-                // Distinguish "owner (protected)" from "doesn't exist"
+                // Distinguish the protected roles from "doesn't exist"
                 let exists = state
                     .db
                     .get_relay_member(Scope::Home(tenant.community()), &target_hex)
                     .await
                     .map_err(|e| format!("database error: {e}"))?;
-                return Err(if exists.is_some() {
-                    "cannot change the relay owner's role".to_string()
-                } else {
-                    format!("member not found: {target_hex}")
+                return Err(match exists {
+                    Some(m) if m.role == "app" => {
+                        "an app leaves its role only by being removed (kind:9031)".to_string()
+                    }
+                    Some(_) => "cannot change the relay owner's role".to_string(),
+                    None => format!("member not found: {target_hex}"),
                 });
             }
 
@@ -1328,6 +1379,172 @@ mod postgres_tests {
         };
         assert!(looks_after(&person).await);
         assert!(!looks_after(&agent).await);
+    }
+
+    /// An admin adds an app and removes it (SPEC §2.1). Nobody below an admin
+    /// adds one; a person, whoever runs the workspace and a person's own agent
+    /// never become one; and a role change neither makes nor moves one.
+    /// Mutation: drop the `role == "app"` branch → every add is `invalid role`
+    /// → RED; drop `"app"` from `RemoveAs::Admin` → the removal is refused → RED;
+    /// drop the `is_persons_agent` gate → the agent becomes an app → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_admin_adds_and_removes_an_app() {
+        let host = format!("add-app-{}.example", uuid::Uuid::new_v4().simple());
+        let (state, tenant) = workspace_profile_test_state(&host, true).await;
+        let scope = || Scope::Home(tenant.community());
+        let [owner, admin, person, agent, service, app] =
+            std::array::from_fn::<_, 6, _>(|_| Keys::generate());
+        for (keys, role, is_service) in [
+            (&owner, "owner", false),
+            (&admin, "admin", false),
+            (&person, "member", false),
+            (&service, "member", true),
+        ] {
+            let _ = state
+                .db
+                .admit_relay_member(
+                    tenant.community(),
+                    &keys.public_key().to_hex(),
+                    role,
+                    is_service,
+                    None,
+                    &state.relay_keypair,
+                )
+                .await
+                .expect("seed member");
+        }
+        for keys in [&person, &agent] {
+            state
+                .db
+                .ensure_user(scope(), keys.public_key().as_bytes())
+                .await
+                .expect("ensure user");
+        }
+        assert!(state
+            .db
+            .set_agent_owner(
+                scope(),
+                agent.public_key().as_bytes(),
+                person.public_key().as_bytes(),
+            )
+            .await
+            .expect("link agent"));
+
+        let role_of = |keys: &Keys| {
+            let (state, hex) = (&state, keys.public_key().to_hex());
+            async move {
+                state
+                    .db
+                    .get_relay_member(scope(), &hex)
+                    .await
+                    .expect("read role")
+                    .map(|m| m.role)
+            }
+        };
+        let command = |kind: u32, signer: &Keys, target: &Keys, tags: &[&[&str]]| {
+            let tags = tags
+                .iter()
+                .map(|tag| Tag::parse(tag.iter().copied()).expect("tag"))
+                .chain([Tag::public_key(target.public_key())]);
+            EventBuilder::new(Kind::Custom(kind as u16), "")
+                .tags(tags)
+                .sign_with_keys(signer)
+                .expect("sign")
+        };
+        let as_app: &[&[&str]] = &[&["role", "app"]];
+
+        for (case, event, reason) in [
+            (
+                "a member adds an app",
+                command(RELAY_ADMIN_ADD_MEMBER, &person, &app, as_app),
+                "actor not authorized",
+            ),
+            (
+                "an app adds an app",
+                command(RELAY_ADMIN_ADD_MEMBER, &service, &app, as_app),
+                "actor not authorized",
+            ),
+            (
+                "a person as an app",
+                command(RELAY_ADMIN_ADD_MEMBER, &admin, &person, as_app),
+                "not-a-service",
+            ),
+            (
+                "the owner as an app",
+                command(RELAY_ADMIN_ADD_MEMBER, &admin, &owner, as_app),
+                "not-a-service",
+            ),
+            (
+                "a person's own agent as an app",
+                command(RELAY_ADMIN_ADD_MEMBER, &admin, &agent, as_app),
+                "agent-not-member",
+            ),
+            (
+                "a role change to app",
+                command(RELAY_ADMIN_CHANGE_ROLE, &owner, &service, as_app),
+                "invalid role",
+            ),
+        ] {
+            let err = handle_relay_admin_event(&tenant, &state, &event)
+                .await
+                .expect_err(case);
+            assert!(
+                matches!(&err, RelayAdminError::Rejected(why) if why.contains(reason)),
+                "{case}: {err:?}"
+            );
+        }
+        assert_eq!(role_of(&app).await, None);
+        assert_eq!(role_of(&agent).await, None);
+        assert_eq!(role_of(&person).await.as_deref(), Some("member"));
+        assert_eq!(role_of(&service).await.as_deref(), Some("member"));
+
+        // A new key, a service member, and both again: an admin adds each.
+        for target in [&app, &service, &app, &service] {
+            handle_relay_admin_event(
+                &tenant,
+                &state,
+                &command(RELAY_ADMIN_ADD_MEMBER, &admin, target, as_app),
+            )
+            .await
+            .expect("an admin adds an app");
+            assert_eq!(role_of(target).await.as_deref(), Some("app"));
+        }
+        // Re-marking an app a service, or adding it as a member, changes nothing.
+        let again: [&[&[&str]]; 2] = [&[&["service"]], &[]];
+        for tags in again {
+            handle_relay_admin_event(
+                &tenant,
+                &state,
+                &command(RELAY_ADMIN_ADD_MEMBER, &admin, &app, tags),
+            )
+            .await
+            .expect("a plain add of an app is a no-op");
+            assert_eq!(role_of(&app).await.as_deref(), Some("app"));
+        }
+        for role in ["admin", "member"] {
+            let err = handle_relay_admin_event(
+                &tenant,
+                &state,
+                &command(RELAY_ADMIN_CHANGE_ROLE, &owner, &app, &[&["role", role]]),
+            )
+            .await
+            .expect_err("an app keeps its role");
+            assert!(
+                matches!(&err, RelayAdminError::Rejected(why) if why.contains("only by being removed")),
+                "{role}: {err:?}"
+            );
+        }
+
+        handle_relay_admin_event(
+            &tenant,
+            &state,
+            &command(RELAY_ADMIN_REMOVE_MEMBER, &admin, &app, &[]),
+        )
+        .await
+        .expect("an admin removes an app");
+        assert_eq!(role_of(&app).await, None);
+        assert_eq!(role_of(&service).await.as_deref(), Some("app"));
     }
 
     /// An admin's kind 9031 removal of a member also removes the member's

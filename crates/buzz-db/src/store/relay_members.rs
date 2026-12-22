@@ -21,7 +21,7 @@ use crate::{observability, replaceable, CommunityId, Db, RouteDecision, RoutePre
 pub struct RelayMember {
     /// 64-char lowercase hex pubkey.
     pub pubkey: String,
-    /// Role: `"owner"`, `"admin"`, or `"member"`.
+    /// Role: `"owner"`, `"admin"`, `"member"`, or `"app"`.
     pub role: String,
     /// Hex pubkey of who added this member, or `None` for bootstrap entries.
     pub added_by: Option<String>,
@@ -306,6 +306,61 @@ async fn add_relay_member_with_pending(
     commit_membership_write(tx, added, inserted.is_some(), relay_keypair).await
 }
 
+/// What adding a key as an app did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppAdmission {
+    /// A new key was let in as an app.
+    Added,
+    /// A member already marked a service became an app, in place.
+    Became,
+    /// The key was an app already; nothing changed.
+    Already,
+    /// The key is let in as a person, an admin or the owner; nothing changed.
+    NotAService,
+}
+
+/// Lets `pubkey` into `community` as an app, whose manifest counts there (SPEC
+/// §2.1). An app is always a service. Only a new key or a plain member already
+/// marked a service becomes one: anyone else is someone, whom a mistyped key
+/// would take out of the company. One statement decides and writes, so a
+/// concurrent role change cannot slip between.
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-app-counts-only-once-the-workspace-adds-it.md
+pub async fn admit_relay_app(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &str,
+    added_by: Option<&str>,
+    relay_keypair: &nostr::Keys,
+) -> Result<MembershipWrite<AppAdmission>> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let inserted: Option<bool> = sqlx::query_scalar(
+        "INSERT INTO relay_members (community_id, pubkey, role, added_by, service) \
+         VALUES ($1, $2, 'app', $3, TRUE) ON CONFLICT (community_id, pubkey) DO UPDATE \
+         SET role = 'app', updated_at = now() \
+         WHERE relay_members.role = 'member' AND relay_members.service \
+         RETURNING (xmax = 0)",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .bind(added_by)
+    .fetch_optional(tx.conn())
+    .await?;
+    let outcome = match inserted {
+        Some(true) => AppAdmission::Added,
+        Some(false) => AppAdmission::Became,
+        None => match lock_member_role(tx.conn(), community, pubkey).await? {
+            Some(role) if role == "app" => AppAdmission::Already,
+            _ => AppAdmission::NotAService,
+        },
+    };
+    commit_membership_write(tx, outcome, inserted.is_some(), relay_keypair).await
+}
+
 /// Marks existing members as services, all in one transaction, before the
 /// Company team's roster is kept (SPEC §3.4): the operator's one-time marking
 /// of keys let in before the mark (`BUZZ_SERVICE_KEYS`). Never clears a mark.
@@ -441,7 +496,7 @@ async fn begin_member_removal(pool: &PgPool, community: CommunityId) -> Result<c
 /// Deletes a membership and its join-policy acceptances inside the caller's
 /// admitted transaction.
 ///
-/// With `expected_role`, only a member holding exactly that role is removed;
+/// With `expected_roles`, only a member holding one of those roles is removed;
 /// without it, any non-owner is. The member row is locked under that predicate
 /// first, so a concurrent acceptance insert (which key-share locks the member
 /// row first, see `relay_invite::record_join_policy_acceptance`) either commits
@@ -452,17 +507,17 @@ async fn begin_member_removal(pool: &PgPool, community: CommunityId) -> Result<c
 async fn delete_member_with_acceptances(
     tx: &mut crate::CommunityTx,
     pubkey: &str,
-    expected_role: Option<&str>,
+    expected_roles: Option<&[&str]>,
 ) -> Result<bool> {
     let community = tx.community();
     let locked = sqlx::query(
         "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2 \
-         AND CASE WHEN $3::text IS NULL THEN role <> 'owner' ELSE role = $3 END \
+         AND CASE WHEN $3::text[] IS NULL THEN role <> 'owner' ELSE role = ANY($3) END \
          FOR UPDATE",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
-    .bind(expected_role)
+    .bind(expected_roles)
     .fetch_optional(tx.conn())
     .await?;
     if locked.is_none() {
@@ -527,7 +582,7 @@ pub async fn remove_relay_member(
     }))
 }
 
-/// Removes a relay member only if their current role matches `expected_role`.
+/// Removes a relay member only if their current role is one of `expected_roles`.
 ///
 /// The role check and the delete run in one transaction under a row lock, so
 /// there is no TOCTOU race between a prior read and this delete.
@@ -536,18 +591,18 @@ pub async fn remove_relay_member(
 /// - `Removed` — row was deleted.
 /// - `NotFound` — no member with that pubkey exists.
 /// - `IsOwner` — member exists with role `"owner"` (cannot be removed).
-/// - `RoleMismatch` — member exists but their role no longer matches
-///   `expected_role` (e.g., they were promoted between the caller's read and
+/// - `RoleMismatch` — member exists but their role is not one of
+///   `expected_roles` (e.g., they were promoted between the caller's read and
 ///   this delete).
 pub async fn remove_relay_member_if_role(
     pool: &PgPool,
     community: CommunityId,
     pubkey: &str,
-    expected_role: &str,
+    expected_roles: &[&str],
     relay_keypair: &nostr::Keys,
 ) -> Result<MembershipWrite<RemoveResult>> {
     let mut tx = begin_member_removal(pool, community).await?;
-    if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
+    if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_roles)).await? {
         return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
     }
 
@@ -578,7 +633,8 @@ pub async fn remove_relay_member_if_role(
 }
 
 /// Updates the role of an existing relay member in `community`. Returns `true`
-/// if updated.
+/// if updated. Never the owner's, and never an app's: an app leaves its role
+/// only by being removed (SPEC §2.1).
 pub async fn update_relay_member_role(
     pool: &PgPool,
     community: CommunityId,
@@ -595,7 +651,7 @@ pub async fn update_relay_member_role(
     crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let result = sqlx::query(
         "UPDATE relay_members SET role = $1, updated_at = now() \
-         WHERE community_id = $2 AND pubkey = $3 AND role <> 'owner'",
+         WHERE community_id = $2 AND pubkey = $3 AND role NOT IN ('owner', 'app')",
     )
     .bind(new_role)
     .bind(community.as_uuid())
@@ -705,6 +761,22 @@ async fn lock_owner_mutation_admission(
     .bind(community.as_uuid())
     .fetch_all(&mut **tx)
     .await?;
+
+    // An app stops being one only by being removed (SPEC §2.1), so its key is
+    // never made the owner in place. Locked as the owner's upsert locks it.
+    let proposed_role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM relay_members \
+         WHERE community_id = $1 AND pubkey = $2 FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(proposed_owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if proposed_role.as_deref() == Some("app") {
+        return Err(DbError::AccessDenied(format!(
+            "{proposed_owner} is an app; remove it before making it the owner"
+        )));
+    }
 
     let changes_existing_owner = match mode {
         OwnerMutationMode::Transfer => true,
@@ -1728,6 +1800,18 @@ impl Db {
         .await
     }
 
+    /// Lets a key in as an app, or makes one of a member already marked a
+    /// service. See [`admit_relay_app`].
+    pub async fn admit_relay_app(
+        &self,
+        community: CommunityId,
+        pubkey: &str,
+        added_by: Option<&str>,
+        relay_keypair: &nostr::Keys,
+    ) -> Result<MembershipWrite<AppAdmission>> {
+        admit_relay_app(&self.pool, community, pubkey, added_by, relay_keypair).await
+    }
+
     /// Adds a roster member and records default-channel work atomically.
     /// Unlike the roster-only `add_relay_member`, this opts into auto-join.
     ///
@@ -1838,7 +1922,7 @@ impl Db {
         remove_relay_member(&self.pool, community, pubkey, relay_keypair).await
     }
 
-    /// Removes a relay member from `community` only if their current role matches `expected_role`.
+    /// Removes a relay member from `community` only if their current role is one of `expected_roles`.
     ///
     /// Atomic conditional delete — eliminates the TOCTOU race between a
     /// prior role read and the delete. See [`remove_relay_member_if_role`].
@@ -1849,11 +1933,11 @@ impl Db {
         &self,
         scope: Scope,
         pubkey: &str,
-        expected_role: &str,
+        expected_roles: &[&str],
         relay_keypair: &nostr::Keys,
     ) -> Result<MembershipWrite<RemoveResult>> {
         let community = scope.home_key()?;
-        remove_relay_member_if_role(&self.pool, community, pubkey, expected_role, relay_keypair)
+        remove_relay_member_if_role(&self.pool, community, pubkey, expected_roles, relay_keypair)
             .await
     }
 
@@ -2259,7 +2343,7 @@ mod postgres_tests {
                 &pool,
                 community,
                 &admin,
-                "member",
+                &["member"],
                 &nostr::Keys::generate()
             )
             .await
@@ -2282,7 +2366,7 @@ mod postgres_tests {
                 &pool,
                 community,
                 &admin,
-                "admin",
+                &["admin"],
                 &nostr::Keys::generate()
             )
             .await
@@ -2424,6 +2508,140 @@ mod postgres_tests {
             .collect()
     }
 
+    /// Who can become an app (SPEC §2.1): a new key, and a member that is a
+    /// service. A person, an admin and the owner cannot, service or not, and
+    /// a refused or repeated add writes no roster.
+    /// Mutation: drop `AND relay_members.service` from the upsert → the person
+    /// becomes an app → RED; drop the `role = 'member'` clause → the service
+    /// admin does → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn only_a_new_key_or_a_service_member_becomes_an_app() {
+        let pool = setup_pool().await;
+        let relay = nostr::Keys::generate();
+        let (community, owner) = owned_community(&pool).await;
+        let (new, service, person, admin) =
+            (test_pubkey(), test_pubkey(), test_pubkey(), test_pubkey());
+        for (pubkey, role, is_service) in [
+            (&service, "member", true),
+            (&person, "member", false),
+            (&admin, "admin", true),
+        ] {
+            let _ = admit_relay_member(&pool, community, pubkey, role, is_service, None, &relay)
+                .await
+                .expect("seed member");
+        }
+        for (case, pubkey, outcome, role) in [
+            ("a new key", &new, AppAdmission::Added, "app"),
+            ("the same key again", &new, AppAdmission::Already, "app"),
+            ("a service member", &service, AppAdmission::Became, "app"),
+            ("a person", &person, AppAdmission::NotAService, "member"),
+            (
+                "a service admin",
+                &admin,
+                AppAdmission::NotAService,
+                "admin",
+            ),
+            ("the owner", &owner, AppAdmission::NotAService, "owner"),
+        ] {
+            let write = admit_relay_app(&pool, community, pubkey, Some(&owner), &relay)
+                .await
+                .expect(case);
+            assert_eq!(write.outcome, outcome, "{case}");
+            assert_eq!(
+                write.snapshot.is_some(),
+                matches!(outcome, AppAdmission::Added | AppAdmission::Became),
+                "{case}: a roster is written only when it changed"
+            );
+            assert_eq!(
+                role_of(&pool, community, pubkey).await.as_deref(),
+                Some(role),
+                "{case}"
+            );
+        }
+
+        // An app is on the roster as `app`, and always as a service too.
+        let write = remove_relay_member(&pool, community, &person, &relay)
+            .await
+            .expect("remove the person");
+        let entry = |pubkey: &str| {
+            let event = &write.snapshot.as_ref().expect("roster").event;
+            event
+                .tags
+                .iter()
+                .map(|tag| tag.as_slice().to_vec())
+                .find(|tag| tag.get(1).map(String::as_str) == Some(pubkey))
+        };
+        for app in [&new, &service] {
+            assert_eq!(
+                entry(app).expect("app on the roster"),
+                ["member", app.as_str(), "app", "service"]
+            );
+        }
+    }
+
+    /// An app keeps its role until it is removed: no role change moves it, and
+    /// nothing makes an app by a role change or without the service mark.
+    /// Mutation: drop `app` from `update_relay_member_role`'s `NOT IN` → the
+    /// app becomes an admin → RED; drop `relay_members_app_is_service` → the
+    /// raw write lands → RED; drop the `app` check from
+    /// `lock_owner_mutation_admission` → the app becomes the owner → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_app_changes_role_only_by_removal() {
+        let pool = setup_pool().await;
+        let relay = nostr::Keys::generate();
+        let (community, owner) = owned_community(&pool).await;
+        let app = test_pubkey();
+        let _ = admit_relay_app(&pool, community, &app, Some(&owner), &relay)
+            .await
+            .expect("admit app");
+        for role in ["admin", "member"] {
+            assert!(
+                !update_relay_member_role(&pool, community, &app, role, &relay)
+                    .await
+                    .expect("role change")
+                    .outcome,
+                "an app must not become {role}"
+            );
+        }
+        assert_role(&pool, community, &app, "app").await;
+        let unmarked = sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'app')",
+        )
+        .bind(community.as_uuid())
+        .bind(test_pubkey())
+        .execute(&pool)
+        .await;
+        assert!(unmarked.is_err(), "an app is always a service");
+        let transfer = transfer_ownership(&pool, community, &app, &owner, &relay).await;
+        let configured = bootstrap_owner(&pool, community, &app, &relay).await;
+        for (case, refusal) in [
+            ("ownership transfer", transfer.err()),
+            ("the configured owner", configured.err()),
+        ] {
+            let refusal = refusal.expect(case).to_string();
+            assert!(refusal.contains("is an app"), "{case}: {refusal}");
+            assert_role(&pool, community, &app, "app").await;
+            assert_role(&pool, community, &owner, "owner").await;
+        }
+        assert_eq!(
+            remove_relay_member_if_role(&pool, community, &app, &["member"], &relay)
+                .await
+                .expect("mismatched removal")
+                .outcome,
+            RemoveResult::RoleMismatch
+        );
+        assert_eq!(
+            remove_relay_member_if_role(&pool, community, &app, &["member", "app"], &relay)
+                .await
+                .expect("removal")
+                .outcome,
+            RemoveResult::Removed
+        );
+        assert_eq!(role_of(&pool, community, &app).await, None);
+    }
+
     /// Removing a key removes every agent it owns in the same commit,
     /// whatever the agent's role; others, and the agent elsewhere, stay.
     #[tokio::test]
@@ -2447,7 +2665,7 @@ mod postgres_tests {
             &pool,
             community,
             &human,
-            "member",
+            &["member"],
             &nostr::Keys::generate(),
         )
         .await
@@ -3194,13 +3412,13 @@ mod postgres_tests {
         assert!(write.outcome);
         assert_membership_list_matches(&pool, community, &keys, write.snapshot.as_ref()).await;
 
-        let write = remove_relay_member_if_role(&pool, community, &member, "member", &keys)
+        let write = remove_relay_member_if_role(&pool, community, &member, &["member"], &keys)
             .await
             .expect("role-mismatched removal");
         assert_eq!(write.outcome, RemoveResult::RoleMismatch);
         assert!(write.snapshot.is_none(), "no change writes no list");
 
-        let write = remove_relay_member_if_role(&pool, community, &member, "admin", &keys)
+        let write = remove_relay_member_if_role(&pool, community, &member, &["admin"], &keys)
             .await
             .expect("remove admin");
         assert_eq!(write.outcome, RemoveResult::Removed);

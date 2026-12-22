@@ -5,13 +5,14 @@
 CREATE TABLE relay_members (
     community_id UUID NOT NULL,
     pubkey      TEXT NOT NULL,
-    role        TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member')),
+    role        TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'app')),
     added_by    TEXT,
     auto_join_pending UUID,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     service     BOOLEAN NOT NULL DEFAULT FALSE,
-    PRIMARY KEY (community_id, pubkey)
+    PRIMARY KEY (community_id, pubkey),
+    CONSTRAINT relay_members_app_is_service CHECK (role <> 'app' OR service)
 );
 
 CREATE INDEX idx_relay_members_role ON relay_members (community_id, role);

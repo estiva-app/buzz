@@ -72,7 +72,9 @@ enum Command {
         #[arg(long)]
         pubkey: String,
 
-        /// Role: "admin" or "member" (default: member). Cannot be "owner" —
+        /// Role: "admin", "member" or "app" (default: member). An app is a key
+        /// whose app manifest counts here (SPEC §2.1); it is always a service,
+        /// and a key let in as a person cannot become one. Cannot be "owner" —
         /// use RELAY_OWNER_PUBKEY config to set the relay owner.
         #[arg(long, default_value = "member")]
         role: String,
@@ -586,6 +588,9 @@ async fn cmd_add_member(pubkey_arg: String, role: String, service: bool) -> Resu
     let (db, pubsub, relay_keypair) = connect_member_services().await?;
 
     let tenant = resolve_admin_tenant(&db).await?;
+    if role == "app" {
+        return add_app(&db, &pubsub, &relay_keypair, &tenant, &pubkey_hex).await;
+    }
     let write = match db
         .admit_relay_member(
             tenant.community(),
@@ -616,6 +621,39 @@ async fn cmd_add_member(pubkey_arg: String, role: String, service: bool) -> Resu
     Ok(0)
 }
 
+/// `add-member --role app`, under the rules a kind:9030 keeps (SPEC §2.1): a
+/// person, an admin, the owner or a person's own agent is refused.
+async fn add_app(
+    db: &Db,
+    pubsub: &Arc<PubSubManager>,
+    relay_keypair: &Keys,
+    tenant: &TenantContext,
+    pubkey_hex: &str,
+) -> Result<i32> {
+    use buzz_db::{channel_members::TeamStanding, relay_members::AppAdmission};
+    let standing = db
+        .agent_standing(tenant.community(), &hex::decode(pubkey_hex)?)
+        .await?;
+    if !matches!(standing, TeamStanding::Own) {
+        eprintln!("error: {pubkey_hex} is a person's own agent, never an app");
+        return Ok(1);
+    }
+    let write = db
+        .admit_relay_app(tenant.community(), pubkey_hex, None, relay_keypair)
+        .await?;
+    match write.outcome {
+        AppAdmission::Added => println!("added {pubkey_hex} as app"),
+        AppAdmission::Became => println!("{pubkey_hex} is now an app"),
+        AppAdmission::Already => println!("already an app: {pubkey_hex} (no change)"),
+        AppAdmission::NotAService => {
+            eprintln!("error: {pubkey_hex} is let in as a person or runs the workspace; an app is a key of its own");
+            return Ok(1);
+        }
+    }
+    fan_out_membership_list(pubsub, tenant, write.snapshot).await;
+    Ok(0)
+}
+
 async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> Result<i32> {
     if let Some(ref role) = role_filter {
         if let Err(msg) = validate_role(role) {
@@ -640,7 +678,7 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
         db.remove_relay_member_if_role(
             Scope::Home(tenant.community()),
             &pubkey_hex,
-            role,
+            &[role.as_str()],
             &relay_keypair,
         )
         .await
@@ -813,15 +851,15 @@ async fn cmd_list_members() -> Result<i32> {
     Ok(0)
 }
 
-/// Validate that `role` is `"member"` or `"admin"`. Rejects `"owner"`.
+/// Validate that `role` is `"member"`, `"admin"` or `"app"`. Rejects `"owner"`.
 fn validate_role(role: &str) -> std::result::Result<(), String> {
     match role {
-        "member" | "admin" => Ok(()),
+        "member" | "admin" | "app" => Ok(()),
         "owner" => {
             Err("role 'owner' cannot be set via CLI — use RELAY_OWNER_PUBKEY config".to_string())
         }
         other => Err(format!(
-            "invalid role '{other}': must be 'member' or 'admin'"
+            "invalid role '{other}': must be 'member', 'admin' or 'app'"
         )),
     }
 }

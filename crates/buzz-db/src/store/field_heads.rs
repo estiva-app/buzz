@@ -16,6 +16,13 @@
 //! the relay runs at every start; the relay reads the table only once that
 //! backfill finds it equal to the fold (docs/database.md: expand, deploy,
 //! backfill, switch). Until then every read folds the stored changes.
+//!
+//! Beside each change the row keeps its tags without any value
+//! (`light_tags`), all a list's fold reads of it: worked out from `events` on
+//! every read, they cost three quarters of a list's database time, because a
+//! change's tags carry a page's whole text (SAPOCW-10). `light_tags_of` names
+//! the change they were taken from, since a relay that predates them replaces
+//! `change_id` alone.
 // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-file-is-its-fields-each-kept-in-order-by-the-relay.md
 
 use buzz_core::fields::{self, FILE_KINDS};
@@ -23,7 +30,7 @@ use buzz_core::kind::KIND_LL_CHANGE;
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
-use crate::store::fields::{changes_cte, lock_file, CANDIDATES_CTE, HEAD_ORDER};
+use crate::store::fields::{changes_cte, lock_file, CANDIDATES_CTE, HEAD_ORDER, LIGHT_TAGS};
 use crate::{CommunityTx, Db, Result};
 
 /// What [`Db::backfill_field_heads`] did in one community.
@@ -34,8 +41,8 @@ pub struct HeadsBackfill {
     /// Rows after it ran.
     pub rows: i64,
     /// (file, Folder, field)s where the table and a fold of the stored changes
-    /// disagree, read in one snapshot after the rewrite. Zero means a list may
-    /// read the table.
+    /// disagree, on the change or on its light tags, read in one snapshot after
+    /// the rewrite. Zero means a list may read the table.
     pub differences: i64,
 }
 
@@ -48,12 +55,13 @@ fn file_address_regex() -> String {
 }
 
 /// Every (file, Folder, field)'s current change among the stored changes that
-/// `filter` keeps, as `ranked (file, folder, field, id, created_at, order_ms)`.
+/// `filter` keeps, as `ranked (file, folder, field, id, created_at, order_ms,
+/// tags)`. The caller takes [`LIGHT_TAGS`] of the winners alone.
 fn ranked_cte(filter: &str) -> String {
     format!(
         "{changes}, {CANDIDATES_CTE}, ranked AS ( \
            SELECT DISTINCT ON (c.a, c.folder, c.field) \
-             c.a AS file, c.folder, c.field, c.id, c.created_at, c.order_ms \
+             c.a AS file, c.folder, c.field, c.id, c.created_at, c.order_ms, c.tags \
            FROM candidates c WHERE c.a ~ $3 \
            ORDER BY c.a, c.folder, c.field, {HEAD_ORDER} \
          )",
@@ -71,12 +79,16 @@ pub(crate) async fn add_change(tx: &mut CommunityTx, event_id: &[u8]) -> Result<
         // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
         "WITH {ranked} \
          INSERT INTO file_field_heads \
-           (community_id, file, folder, field, change_id, change_created_at, order_ms) \
-         SELECT $1, file, folder, field, id, created_at, order_ms FROM ranked \
+           (community_id, file, folder, field, change_id, change_created_at, order_ms, \
+            light_tags, light_tags_of) \
+         SELECT $1, file, folder, field, id, created_at, order_ms, {LIGHT_TAGS}, id \
+         FROM ranked \
          ON CONFLICT (community_id, file, folder, field) DO UPDATE SET \
            change_id = EXCLUDED.change_id, \
            change_created_at = EXCLUDED.change_created_at, \
-           order_ms = EXCLUDED.order_ms \
+           order_ms = EXCLUDED.order_ms, \
+           light_tags = EXCLUDED.light_tags, \
+           light_tags_of = EXCLUDED.light_tags_of \
          WHERE (EXCLUDED.order_ms, EXCLUDED.change_id) \
            > (file_field_heads.order_ms, file_field_heads.change_id)",
         ranked = ranked_cte(
@@ -116,8 +128,10 @@ async fn refresh_files(tx: &mut CommunityTx, files: &[String]) -> Result<()> {
         // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
         "WITH {ranked} \
          INSERT INTO file_field_heads \
-           (community_id, file, folder, field, change_id, change_created_at, order_ms) \
-         SELECT $1, file, folder, field, id, created_at, order_ms FROM ranked \
+           (community_id, file, folder, field, change_id, change_created_at, order_ms, \
+            light_tags, light_tags_of) \
+         SELECT $1, file, folder, field, id, created_at, order_ms, {LIGHT_TAGS}, id \
+         FROM ranked \
          WHERE file = ANY($4)",
         ranked = ranked_cte(&crate::store::fields::changes_to_files("$2")),
     )))
@@ -218,11 +232,14 @@ impl Db {
         let (rows, differences): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             // scope-lint: manual: checked by hand: the ranked CTE binds e.community_id = $1
             "WITH {ranked}, kept AS ( \
-               SELECT file, folder, field, change_id FROM file_field_heads \
+               SELECT file, folder, field, change_id, light_tags, light_tags_of \
+               FROM file_field_heads \
                WHERE community_id = $1 \
              ) \
              SELECT (SELECT count(*) FROM kept), count(*) FILTER ( \
-               WHERE r.id IS DISTINCT FROM k.change_id) \
+               WHERE r.id IS DISTINCT FROM k.change_id \
+                 OR (k.light_tags_of = k.change_id \
+                     AND k.light_tags IS DISTINCT FROM ({LIGHT_TAGS}))) \
              FROM ranked r FULL JOIN kept k \
                ON k.file = r.file AND k.folder = r.folder AND k.field = r.field",
             ranked = ranked_cte("e.community_id = $1 AND e.kind = $2 AND e.deleted_at IS NULL"),

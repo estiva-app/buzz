@@ -1476,10 +1476,17 @@ fn any_of(terms: &[String]) -> String {
 ///   `created_at` index and filters `d_tag` row by row. Its `LIMIT` is never
 ///   reached when it asks for one row per value, so it reads every stored
 ///   version of the kind (relay-signed channel metadata, say) instead of
-///   probing `idx_events_parameterized` once per value.
+///   probing `idx_events_parameterized` once per value;
+/// - a `#p` read that also names `#a` or `#e` references cannot use
+///   `idx_events_conversation_tags` (its kinds are binds, so the partial index
+///   never matches), gathers every event naming those references, and
+///   compares each with every mention of the person: 480 ms against 46 ms for
+///   142 references and 783 mentions. The same reference read without `#p`
+///   stays cached: most are a few milliseconds, less than planning one costs.
 fn plans_with_bound_values(q: &EventQuery) -> bool {
     q.tag_values.iter().any(|(_, values)| !values.is_empty())
         || q.d_tags.as_ref().is_some_and(|ds| !ds.is_empty())
+        || (q.p_tag_hex.is_some() && reference_tag_fence(q))
 }
 
 // scope-lint: manual: pushes kind/pubkey/tag tests on the caller's row; reads no table
@@ -4576,7 +4583,8 @@ mod postgres_tests {
     /// label match scans every group-state row in the community instead of
     /// using the `tags` GIN index, and a `#d` read walks the author's
     /// `created_at` index and reads every stored version of the kind. The `#d`
-    /// read still returns and counts exactly the requested addresses.
+    /// read still returns and counts exactly the requested addresses. A `#p`
+    /// read that also names `#a` or `#e` references is planned the same way.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn value_matched_queries_are_not_cached_as_prepared_statements() {
@@ -4609,7 +4617,18 @@ mod postgres_tests {
         d_tags.kinds = Some(vec![30023]);
         d_tags.pubkey = Some(keys.public_key().to_bytes().to_vec());
         d_tags.d_tags = Some(vec!["a".to_owned(), "c".to_owned()]);
-        for (q, statement) in [(&label, "%tags @> ANY(%"), (&d_tags, "%d_tag = ANY(%")] {
+        let mut mention_a = EventQuery::for_community(community);
+        mention_a.kinds = Some(vec![1111]);
+        mention_a.p_tag_hex = Some("ab".repeat(32));
+        let mut mention_e = mention_a.clone();
+        mention_a.a_tags = Some(vec![format!("30840:{}:x", "cd".repeat(32))]);
+        mention_e.e_tags = Some(vec!["ef".repeat(32)]);
+        for (q, statement) in [
+            (&label, "%tags @> ANY(%"),
+            (&d_tags, "%d_tag = ANY(%"),
+            (&mention_a, "%JOIN event_mentions%"),
+            (&mention_e, "%JOIN event_mentions%"),
+        ] {
             for _ in 0..6 {
                 query_events_on(&mut conn, q, ReadDeadline::PerRead)
                     .await
@@ -4643,12 +4662,18 @@ mod postgres_tests {
         );
 
         // Control: the same query without a value match stays a cached
-        // statement, so the checks above can see one.
+        // statement, so the checks above can see one. So does the same `#p`
+        // read without references.
         label.tag_values.clear();
         query_events_on(&mut conn, &label, ReadDeadline::PerRead)
             .await
             .expect("plain query");
         assert!(prepared_like(&mut conn, "%FROM events%").await > 0);
+        mention_a.a_tags = None;
+        query_events_on(&mut conn, &mention_a, ReadDeadline::PerRead)
+            .await
+            .expect("plain mention read");
+        assert!(prepared_like(&mut conn, "%JOIN event_mentions%").await > 0);
     }
 
     /// Access-scoped `#p` reads for viewers with different channel counts

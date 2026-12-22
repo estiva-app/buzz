@@ -35,7 +35,7 @@ pub enum ChangeWriteStatus {
 }
 
 /// A change's tags without any `value`: what the fold and the check read.
-const LIGHT_TAGS: &str = "jsonb_path_query_array(tags, \
+pub(crate) const LIGHT_TAGS: &str = "jsonb_path_query_array(tags, \
      'strict $[*] ? (@.size() >= 2 && (@[0] == \"a\" || @[0] == \"h\" || @[0] == \"O\" \
      || @[0] == \"field\" || @[0] == \"ts\" || @[0] == \"prev\"))', '{}', true) \
      || COALESCE((SELECT jsonb_agg(CASE WHEN jsonb_array_length(t) >= 4 \
@@ -73,6 +73,7 @@ const CHANGE_FILE_KEY_CHARS: usize = 256;
 /// first `a` is every `a` it has. The literal kind lets the planner prove the
 /// index's predicate under a generic plan too; `deleted_at IS NULL` is every
 /// read's.
+// scope-lint: manual: only adds an AND; each caller binds community_id first
 pub(crate) fn push_change_file_key(
     qb: &mut sqlx::QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
@@ -198,7 +199,9 @@ async fn load_root(
 ///
 /// With `kept`, the relay's backfill has found `file_field_heads` equal to
 /// this fold, and the same changes are read from it instead: one row per
-/// field, however many changes the files have had (ALO-25).
+/// field, however many changes the files have had (ALO-25). The row keeps the
+/// change's light tags too, so a change's values are never unpacked, except
+/// where a relay that predates them wrote the row (SAPOCW-10).
 pub(crate) async fn load_changes(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
@@ -216,7 +219,9 @@ pub(crate) async fn load_changes(
         // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
         let rows: Vec<LightRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             // scope-lint: manual: checked by hand: binds community_id = $1 (the fold through changes_to_files)
-            "SELECT DISTINCT ON (e.id) e.id, e.created_at, {LIGHT_TAGS}, h.file \
+            "SELECT DISTINCT ON (e.id) e.id, e.created_at, \
+               CASE WHEN h.light_tags_of = h.change_id AND h.light_tags IS NOT NULL \
+                 THEN h.light_tags ELSE {LIGHT_TAGS} END, h.file \
              FROM file_field_heads h \
              JOIN events e ON e.community_id = h.community_id AND e.id = h.change_id \
                AND e.created_at = h.change_created_at \

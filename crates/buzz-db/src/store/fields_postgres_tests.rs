@@ -614,6 +614,153 @@ async fn each_fields_current_change_is_kept_as_it_is_written() {
     assert_eq!(f.newest(&root, &d).await.ids, expected);
 }
 
+/// A row keeps its change's tags without their values, and a list reads them
+/// from it instead of unpacking the change (SAPOCW-10). A relay that predates
+/// them replaces the change alone, or stores a row with none: the list then
+/// works them out from the change, and the startup backfill fills them.
+/// Mutations: drop `light_tags` from `add_change`'s update, or the
+/// `light_tags_of` condition from the kept read, or read them from `events`
+/// always → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_reads_each_current_changes_light_tags_from_its_row() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let text = "a page's whole text";
+    let set = |statement: &'static str| {
+        sqlx::query(statement)
+            .bind(f.community.as_uuid())
+            .execute(&f.db.pool)
+    };
+    // One change setting two fields (`set`, with a `prev` on one), then one
+    // setting a third by `field` and `value`, then a newer one of the first.
+    let two = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 1,
+        FOLDER,
+        &[("title", text, Some(&root)), ("status", text, None)],
+    );
+    f.written_before_the_close(&two).await;
+    let body = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 2,
+        FOLDER,
+        &[("priority", text, Some(&root))],
+    );
+    assert_eq!(f.write(&body).await, ChangeWriteStatus::Inserted);
+    let title = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 3,
+        FOLDER,
+        &[("title", text, Some(&two))],
+    );
+    assert_eq!(f.write(&title).await, ChangeWriteStatus::Inserted);
+    let mut current = vec![two.id.to_hex(), body.id.to_hex(), title.id.to_hex()];
+    current.sort();
+    assert_eq!(f.newest(&root, &d).await.ids, current);
+    let filled = "SELECT count(*) FROM file_field_heads WHERE community_id = $1 \
+         AND light_tags_of = change_id AND light_tags @> '[[\"a\"]]' \
+         AND light_tags::text NOT LIKE '%whole text%'";
+    let count = |statement: &'static str| {
+        sqlx::query_scalar::<_, i64>(statement)
+            .bind(f.community.as_uuid())
+            .fetch_one(&f.db.pool)
+    };
+    assert_eq!(count(filled).await.unwrap(), 3, "each write fills its rows");
+
+    // An older relay's newer title: the row names it beside the tags of the
+    // change before, which set another field too.
+    set(
+        "UPDATE file_field_heads h SET light_tags = o.light_tags, light_tags_of = o.change_id \
+         FROM file_field_heads o WHERE h.community_id = $1 AND o.community_id = $1 \
+         AND h.file = o.file AND h.field = 'title' AND o.field = 'status'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.newest(&root, &d).await.ids, current);
+    // An older relay's new row has no tags at all.
+    set(
+        "UPDATE file_field_heads SET light_tags = NULL, light_tags_of = NULL \
+         WHERE community_id = $1 AND field = 'priority'",
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.newest(&root, &d).await.ids, current);
+    assert_eq!(count(filled).await.unwrap(), 1);
+    assert_eq!(f.backfill().await, (0, 3));
+    assert_eq!(count(filled).await.unwrap(), 3, "the backfill fills them");
+
+    // The list takes them from the row: emptied there, the change is skipped.
+    set("UPDATE file_field_heads SET light_tags = '[]' \
+         WHERE community_id = $1 AND field = 'priority'")
+    .await
+    .unwrap();
+    let file = fields::FileAddress {
+        kind: 30850,
+        pubkey: root.pubkey.to_hex(),
+        d: d.clone(),
+    };
+    let listed = super::fields::ListedRoot {
+        file: file.clone(),
+        root: fields::Root {
+            id: root.id.to_hex(),
+            created_at: root.created_at.as_secs() as i64,
+            folder: Some(FOLDER.into()),
+        },
+    };
+    let read =
+        f.db.newest_changes(f.community, &[listed], true)
+            .await
+            .unwrap();
+    assert!(!read[&file].ids.contains(&body.id.to_hex()));
+}
+
+/// A change that sets very many fields keeps its light tags in none of its
+/// rows, so what it stores grows with its fields and not with their square; a
+/// list works them out from the change. Mutation: raise
+/// `MAX_KEPT_TAGS` to 1000 → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_change_of_many_fields_keeps_its_light_tags_in_no_row() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let names: Vec<String> = (0..200).map(|n| format!("field{n}")).collect();
+    let sets: Vec<(&str, &str, Option<&Event>)> =
+        names.iter().map(|n| (n.as_str(), "v", None)).collect();
+    let many = Fixture::change(&f.qa1, &root, &d, T0 + 1, FOLDER, &sets);
+    f.written_before_the_close(&many).await;
+    let few = Fixture::change(
+        &f.qa1,
+        &root,
+        &d,
+        T0 + 2,
+        FOLDER,
+        &[("field0", "v", Some(&many))],
+    );
+    f.written_before_the_close(&few).await;
+    let kept = "SELECT count(*), count(light_tags) FROM file_field_heads WHERE community_id = $1";
+    let mut current = vec![many.id.to_hex(), few.id.to_hex()];
+    current.sort();
+    for _ in 0..2 {
+        let counted: (i64, i64) = sqlx::query_as(kept)
+            .bind(f.community.as_uuid())
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(counted, (200, 1), "only the small change's row keeps them");
+        assert_eq!(f.newest(&root, &d).await.ids, current);
+        assert_eq!(f.backfill().await, (0, 200));
+    }
+}
+
 /// Every file is kept in order on every team, with no switch (SPEC §6.13,
 /// from the close): a change naming no `prev` is refused with the code on a
 /// project and an issue alike, one from another team gets an absent first

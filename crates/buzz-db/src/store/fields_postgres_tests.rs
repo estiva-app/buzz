@@ -1074,3 +1074,99 @@ async fn a_read_of_changes_by_file_walks_their_index() {
         "a read of changes by file walks idx_events_change_file:\n{plan}"
     );
 }
+
+/// The list and times reads take changes as rows ([`Db::change_events`],
+/// [`Db::change_teams`]); each is the event a read by id rebuilds, word for
+/// word, with the team it is scoped by. A row outside any team holds either
+/// NULL or the all-zero id, and both are no team. A deleted change is not
+/// read, nor one whose author was erased.
+/// Mutation: drop `channel_from_db` from `change_events` or `change_teams` →
+/// RED; drop the `pubkey` or the `deleted_at` condition from either → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_change_read_as_a_row_is_the_event_a_read_by_id_answers() {
+    let f = Fixture::new().await;
+    let d = Uuid::new_v4().to_string();
+    let root = f.project(&d).await;
+    let words = "Příliš \"žluťoučký\"\n\\ kůň \u{1F40E}";
+    let title = [("title", words, Some(&root))];
+    let several = [("title", "B", Some(&root)), ("status", "done", None)];
+    let sets: [&[(&str, &str, Option<&Event>)]; 5] = [&title, &several, &title, &title, &title];
+    let mut changes = Vec::new();
+    for (at, sets) in (T0 + 1..).zip(sets) {
+        let change = Fixture::change(&f.qa1, &root, &d, at, FOLDER, sets);
+        f.written_before_the_close(&change).await;
+        changes.push(change);
+    }
+    // The times read answers each change's fields by name, from the fold.
+    let names = f.newest(&root, &d).await.names;
+    assert_eq!(
+        names.get(&changes[1].id.to_hex()),
+        Some(&vec!["title".to_owned(), "status".to_owned()])
+    );
+    assert_eq!(names.len(), 2, "the newest title, and the newest status");
+
+    let ids: Vec<Vec<u8>> = changes.iter().map(|c| c.id.as_bytes().to_vec()).collect();
+    for (id, set) in ids.iter().zip([
+        "channel_id = 'a78e60b1-a41f-48c9-bcb0-6ceacdee8c69'",
+        "channel_id = '00000000-0000-0000-0000-000000000000'",
+        "channel_id = NULL",
+        "deleted_at = now()",
+        "pubkey = ''::bytea",
+    ]) {
+        let sql = format!("UPDATE events SET {set} WHERE community_id = $1 AND id = $2");
+        let done = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(f.community.as_uuid())
+            .bind(id)
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(done.rows_affected(), 1, "{set}");
+    }
+
+    let mut q = super::event::EventQuery::for_community(f.community);
+    q.kinds = Some(vec![1851]);
+    q.ids = Some(ids.clone());
+    let mut by_id: Vec<(String, Option<Uuid>, serde_json::Value)> =
+        super::event::query_events(&f.db.pool, &q)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                let json = serde_json::to_value(&s.event).unwrap();
+                (s.event.id.to_hex(), s.channel_id, json)
+            })
+            .collect();
+    by_id.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(by_id.len(), 3, "the deleted and the erased are not read");
+
+    let mut rows: Vec<_> = f
+        .db
+        .change_events(f.community, &ids)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            let id = r.event["id"].as_str().unwrap().to_owned();
+            (id, r.channel_id, r.event)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(rows, by_id);
+
+    let mut teams: Vec<_> = f
+        .db
+        .change_teams(f.community, &ids)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (hex::encode(r.id), r.channel_id, r.created_at))
+        .collect();
+    teams.sort();
+    let mut expected: Vec<_> = by_id
+        .iter()
+        .map(|(id, team, json)| (id.clone(), *team, json["created_at"].as_u64().unwrap()))
+        .collect();
+    expected.sort();
+    assert_eq!(teams, expected);
+}

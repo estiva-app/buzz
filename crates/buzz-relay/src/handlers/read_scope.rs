@@ -22,6 +22,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::future::Future;
 
 use buzz_core::filter::filters_match;
 use buzz_core::kind::KIND_LL_CHANGE;
@@ -384,6 +385,98 @@ impl ReadScope {
         community: CommunityId,
         ids: &[nostr::EventId],
     ) -> Result<Vec<ReadableChange>, ReadableError> {
+        let raw = raw_ids(ids);
+        let rows = async {
+            let rows = state.db.change_rows(community, &raw).await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    let id = nostr::EventId::from_slice(&row.id).ok()?;
+                    let tags = deleted_tags(row.deleted_tags.unwrap_or_default());
+                    Some((row.channel_id, ((row.created_at, id), tags)))
+                })
+                .collect())
+        };
+        self.admitted_changes(state, community, ids, rows, |stored| {
+            let tags: Vec<Vec<String>> = stored
+                .event
+                .tags
+                .iter()
+                .map(|t| t.as_slice().to_vec())
+                .collect();
+            (
+                (stored.event.created_at.as_secs(), stored.event.id),
+                deleted_tags(tags),
+            )
+        })
+        .await
+    }
+
+    /// The changes among `ids` this reader may read, each one's
+    /// `(created_at, id)` alone: what the times read answers of a change the
+    /// fold has already named the fields of. Admitted as
+    /// [`Self::readable_changes`] admits them.
+    pub(crate) async fn readable_change_times(
+        &self,
+        state: &AppState,
+        community: CommunityId,
+        ids: &[nostr::EventId],
+    ) -> Result<Vec<(u64, nostr::EventId)>, ReadableError> {
+        let raw = raw_ids(ids);
+        let rows = async {
+            let rows = state.db.change_teams(community, &raw).await?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    let id = nostr::EventId::from_slice(&row.id).ok()?;
+                    Some((row.channel_id, (row.created_at, id)))
+                })
+                .collect())
+        };
+        self.admitted_changes(state, community, ids, rows, |stored| {
+            (stored.event.created_at.as_secs(), stored.event.id)
+        })
+        .await
+    }
+
+    /// The changes among `ids` this reader may read, as the signed events
+    /// `/query` answers, put together from their rows. Admitted as
+    /// [`Self::readable_changes`] admits them.
+    pub(crate) async fn readable_change_events(
+        &self,
+        state: &AppState,
+        community: CommunityId,
+        ids: &[nostr::EventId],
+    ) -> Result<Vec<serde_json::Value>, ReadableError> {
+        let raw = raw_ids(ids);
+        let rows = async {
+            let rows = state.db.change_events(community, &raw).await?;
+            Ok(rows
+                .into_iter()
+                .map(|row| (row.channel_id, Some(row.event)))
+                .collect())
+        };
+        let events = self
+            .admitted_changes(state, community, ids, rows, |stored| {
+                serde_json::to_value(&stored.event).ok()
+            })
+            .await?;
+        Ok(events.into_iter().flatten().collect())
+    }
+
+    /// What a by-id read of the changes `ids` hands this reader. `rows` is
+    /// that read done as rows, each with its team; it runs, and its rows are
+    /// kept by their team, only where the team is the whole rule
+    /// ([`change_rows_settle`]). Otherwise the changes are read as events,
+    /// through `readable_as`, and `take` makes the same of each.
+    async fn admitted_changes<T>(
+        &self,
+        state: &AppState,
+        community: CommunityId,
+        ids: &[nostr::EventId],
+        rows: impl Future<Output = Result<Vec<(Option<Uuid>, T)>, buzz_db::DbError>>,
+        take: impl Fn(&StoredEvent) -> T,
+    ) -> Result<Vec<T>, ReadableError> {
         let by_id = Filter::new()
             .kind(nostr::Kind::from(KIND_LL_CHANGE as u16))
             .ids(ids.iter().copied());
@@ -396,36 +489,15 @@ impl ReadScope {
         };
         if !change_rows_settle(&by_id, &read) {
             return self
-                .readable_as(state, &by_id, community, ids.len(), |stored| {
-                    let tags: Vec<Vec<String>> = stored
-                        .event
-                        .tags
-                        .iter()
-                        .map(|t| t.as_slice().to_vec())
-                        .collect();
-                    (
-                        (stored.event.created_at.as_secs(), stored.event.id),
-                        deleted_tags(tags),
-                    )
-                })
+                .readable_as(state, &by_id, community, ids.len(), take)
                 .await;
         }
-        let raw: Vec<Vec<u8>> = ids.iter().map(|id| id.as_bytes().to_vec()).collect();
-        let rows = state
-            .db
-            .change_rows(community, &raw)
-            .await
-            .map_err(ReadableError::Db)?;
         Ok(rows
+            .await
+            .map_err(ReadableError::Db)?
             .into_iter()
-            .filter(|row| change_in_scope(&read, row.channel_id))
-            .filter_map(|row| {
-                let id = nostr::EventId::from_slice(&row.id).ok()?;
-                Some((
-                    (row.created_at, id),
-                    deleted_tags(row.deleted_tags.unwrap_or_default()),
-                ))
-            })
+            .filter(|(channel_id, _)| change_in_scope(&read, *channel_id))
+            .map(|(_, row)| row)
             .collect())
     }
 
@@ -484,6 +556,10 @@ impl ReadScope {
 /// One change a list's NIP-77 set holds: its `(created_at, id)`, and its tags
 /// when it sets `deleted` (empty otherwise), which is all `keep_listed` reads.
 pub(crate) type ReadableChange = ((u64, nostr::EventId), Vec<Vec<String>>);
+
+fn raw_ids(ids: &[nostr::EventId]) -> Vec<Vec<u8>> {
+    ids.iter().map(|id| id.as_bytes().to_vec()).collect()
+}
 
 /// Whether a by-id read of changes is settled by each row's team alone: no
 /// event-level gate can apply to its kind, and its scope is a team list in

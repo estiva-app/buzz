@@ -16,15 +16,18 @@ use std::sync::Arc;
 use axum::{http::StatusCode, Json};
 use buzz_core::fields::{self, FileAddress, Root};
 use buzz_core::file_search;
-use buzz_core::kind::KIND_NAMED_FILE;
+use buzz_core::kind::{KIND_LL_CHANGE, KIND_NAMED_FILE};
 use buzz_core::TenantContext;
 use buzz_db::fields::{ListedRoot, NewestChanges};
+use futures_util::stream::{self, StreamExt};
 
 use super::ProvenCaller;
 use buzz_db::file_search::{FileHit, FileSearchQuery};
 use serde_json::{json, Value};
 
 use crate::api::{api_error, db_read_error, internal_error};
+use crate::handlers::read_scope::{ReadScope, ReadableError};
+use crate::handlers::req::FILTER_QUERY_CONCURRENCY;
 use crate::state::AppState;
 
 type QueryError = (StatusCode, Json<Value>);
@@ -32,7 +35,7 @@ type QueryResult = Result<Json<Value>, QueryError>;
 /// A boxed re-entry into `/query`, which this read is itself called from.
 type Reentry<'a> = Pin<Box<dyn Future<Output = Result<Vec<Value>, QueryError>> + Send + 'a>>;
 
-/// Changes fetched per re-entered read, below `/query`'s page limit.
+/// Changes fetched per read by id, below `/query`'s page limit.
 const IDS_PER_READ: usize = 500;
 
 const FIELDS_KEY: &str = "fields";
@@ -382,7 +385,22 @@ async fn with_newest_changes(
     listed: Vec<(Value, ListedRoot)>,
     text_for: &HashSet<String>,
 ) -> Result<(Vec<Value>, Vec<FileAddress>), QueryError> {
-    let (newest, changes, _) = current_changes(state, tenant, caller, &listed, text_for).await?;
+    let (newest, _) = current_changes(state, tenant, caller, &listed, text_for).await?;
+    let ids = change_ids(&newest);
+    let scope = change_scope(state, tenant, caller).await?;
+    let mut changes: HashMap<String, Value> = HashMap::with_capacity(ids.len());
+    let reads: Vec<_> = ids
+        .chunks(IDS_PER_READ)
+        .map(|chunk| scope.readable_change_events(state, tenant.community(), chunk))
+        .collect();
+    let mut reads = stream::iter(reads).buffered(FILTER_QUERY_CONCURRENCY);
+    while let Some(events) = reads.next().await {
+        for event in events.map_err(change_read_error)? {
+            if let Some(id) = str_of(&event, "id") {
+                changes.insert(id.to_owned(), event);
+            }
+        }
+    }
     let (roots, out_changes) = keep_listed(listed, &newest, &changes, tags_of);
     let kept = roots.iter().map(|(_, file)| file.clone()).collect();
     let mut out: Vec<Value> = roots.into_iter().map(|(event, _)| event).collect();
@@ -429,24 +447,58 @@ pub(crate) fn keep_listed<'c, R, C>(
     (roots, out_changes)
 }
 
-/// Each listed file's current changes, by id: each field's current change
-/// once, never a `member:<P>` one, and the text's only when `text_for` names
-/// the file and the reader can read its home. The changes are read through
-/// `/query` itself, so one the reader may not read is not among them.
+/// Every change `newest` picks, once.
+fn change_ids(newest: &HashMap<FileAddress, NewestChanges>) -> Vec<nostr::EventId> {
+    let mut ids: Vec<nostr::EventId> = newest
+        .values()
+        .flat_map(|n| n.ids.iter())
+        .filter_map(|id| nostr::EventId::from_hex(id).ok())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// What the caller may read of changes, by the rule `/query` reads them by
+/// ([`ReadScope`]). The changes picked are read through it as rows: `/query`
+/// makes a typed event of each and JSON of it again, which was about 0.4 s of
+/// the 1 s Miky's 1,000 issues took, on one core (SAPOCW-9).
+async fn change_scope(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    caller: &ProvenCaller,
+) -> Result<ReadScope, QueryError> {
+    let changes = nostr::Filter::new().kind(nostr::Kind::from(KIND_LL_CHANGE as u16));
+    ReadScope::resolve(
+        state,
+        tenant.community(),
+        &caller.pubkey.to_bytes(),
+        None,
+        std::slice::from_ref(&changes),
+    )
+    .await
+    .map_err(|e| db_read_error("fields: read scope", &e.error))
+}
+
+fn change_read_error(e: ReadableError) -> QueryError {
+    match e {
+        ReadableError::Db(e) => db_read_error("fields: changes by id", &e),
+        e => internal_error(&format!("fields: changes by id: {e:?}")),
+    }
+}
+
+/// Each listed file's current changes, picked and not yet read: each field's
+/// current change once, never a `member:<P>` one, and the text's only when
+/// `text_for` names the file and the reader can read its home; and the files
+/// whose text that is. Which of them the reader may read is not decided here:
+/// both answers read them through [`change_scope`].
 async fn current_changes(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     caller: &ProvenCaller,
     listed: &[(Value, ListedRoot)],
     text_for: &HashSet<String>,
-) -> Result<
-    (
-        HashMap<FileAddress, NewestChanges>,
-        HashMap<String, Value>,
-        HashSet<FileAddress>,
-    ),
-    QueryError,
-> {
+) -> Result<(HashMap<FileAddress, NewestChanges>, HashSet<FileAddress>), QueryError> {
     let picked: Vec<ListedRoot> = listed.iter().map(|(_, l)| l.clone()).collect();
     let mut newest = state
         .db
@@ -465,35 +517,7 @@ async fn current_changes(
             newest.ids.push(text);
         }
     }
-
-    let mut wanted: Vec<String> = newest
-        .values()
-        .flat_map(|n| n.ids.iter().cloned())
-        .collect();
-    wanted.sort_unstable();
-    wanted.dedup();
-    // One re-entered read, a filter per chunk: `/query` runs its filters a few
-    // at a time (FILTER_QUERY_CONCURRENCY). One read per chunk in turn put
-    // seven 500-id reads end to end for Miky's 1,000 issues (SAPOCW-9).
-    let filters: Vec<Value> = wanted
-        .chunks(IDS_PER_READ)
-        .map(|chunk| {
-            json!({
-                "kinds": [buzz_core::kind::KIND_LL_CHANGE],
-                "ids": chunk,
-                "limit": chunk.len(),
-            })
-        })
-        .collect();
-    let mut changes: HashMap<String, Value> = HashMap::with_capacity(wanted.len());
-    if !filters.is_empty() {
-        for event in read(state, tenant, caller, filters).await? {
-            if let Some(id) = str_of(&event, "id") {
-                changes.insert(id.to_owned(), event);
-            }
-        }
-    }
-    Ok((newest, changes, with_text))
+    Ok((newest, with_text))
 }
 
 /// Answer a `"fields": "times"` read (SPEC §6.13): for each first record the
@@ -513,22 +537,32 @@ async fn times_answer(
     listed: Vec<(Value, ListedRoot)>,
 ) -> QueryResult {
     let every: HashSet<String> = listed.iter().map(|(_, l)| l.file.d.clone()).collect();
-    let (newest, changes, with_text) =
-        current_changes(state, tenant, caller, &listed, &every).await?;
+    let (newest, with_text) = current_changes(state, tenant, caller, &listed, &every).await?;
+    let ids = change_ids(&newest);
+    let scope = change_scope(state, tenant, caller).await?;
+    // When each change the caller may read was made, by id.
+    let mut times: HashMap<String, u64> = HashMap::with_capacity(ids.len());
+    let reads: Vec<_> = ids
+        .chunks(IDS_PER_READ)
+        .map(|chunk| scope.readable_change_times(state, tenant.community(), chunk))
+        .collect();
+    let mut reads = stream::iter(reads).buffered(FILTER_QUERY_CONCURRENCY);
+    while let Some(rows) = reads.next().await {
+        let rows = rows.map_err(change_read_error)?;
+        times.extend(rows.into_iter().map(|(at, id)| (id.to_hex(), at)));
+    }
     let mut files = Vec::with_capacity(listed.len());
     for (event, listed) in &listed {
         let text = with_text.contains(&listed.file);
-        let mut ids: Vec<&String> = newest
-            .get(&listed.file)
-            .map(|n| n.ids.iter().collect())
-            .unwrap_or_default();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut current: Vec<Value> = ids
-            .into_iter()
-            .filter_map(|id| changes.get(id))
-            .filter_map(|change| change_times(change, text))
-            .collect();
+        let mut current: Vec<Value> = Vec::new();
+        if let Some(newest) = newest.get(&listed.file) {
+            let mut ids: Vec<&String> = newest.ids.iter().collect();
+            ids.sort_unstable();
+            ids.dedup();
+            current.extend(ids.into_iter().filter_map(|id| {
+                change_times(id, *times.get(id)?, newest.names.get(id)?, text)
+            }));
+        }
         current.sort_by_key(|c| std::cmp::Reverse(c["created_at"].as_i64().unwrap_or_default()));
         let tags = tags_of(event);
         let under = tags
@@ -553,14 +587,9 @@ async fn times_answer(
 /// the names of the fields it sets, never a value. The text is named only
 /// when `text` says the reader can read the file's home; a change left
 /// naming nothing is not answered.
-fn change_times(change: &Value, text: bool) -> Option<Value> {
-    let id = str_of(change, "id")?;
-    let created_at = change.get("created_at")?.as_i64()?;
-    let parsed = fields::parse_change(id, created_at, &tags_of(change)).ok()??;
-    let names: Vec<&str> = parsed
-        .fields
+fn change_times(id: &str, created_at: u64, names: &[String], text: bool) -> Option<Value> {
+    let names: Vec<&String> = names
         .iter()
-        .map(|f| f.name.as_str())
         .filter(|name| text || *name != fields::TEXT_FIELD)
         .collect();
     if names.is_empty() {
@@ -894,29 +923,18 @@ mod tests {
 
     #[test]
     fn a_change_is_answered_as_the_names_it_sets_the_text_only_to_its_home() {
-        let several = json!({
-            "id": "c1", "created_at": 9, "kind": 1851, "content": "",
-            "tags": [["a", "30851:pk:d1"], ["O", "d1"], ["set", "status", "done"],
-                     ["set", "description", "a long text"]],
-        });
-        // A reader of the file's home: both names, no value.
-        let times = change_times(&several, true).unwrap();
-        assert_eq!(times["id"], "c1");
-        assert_eq!(times["created_at"], 9);
-        assert_eq!(times["fields"], json!(["status", "description"]));
-        assert!(!times.to_string().contains("done"), "{times}");
-        assert!(!times.to_string().contains("long text"), "{times}");
+        let several = ["status".to_owned(), "description".to_owned()];
+        // A reader of the file's home: both names.
+        assert_eq!(
+            change_times("c1", 9, &several, true),
+            Some(json!({"id": "c1", "created_at": 9, "fields": ["status", "description"]}))
+        );
         // Anyone else: the change's time for its status, never that the text changed.
-        let times = change_times(&several, false).unwrap();
-        assert_eq!(times["fields"], json!(["status"]));
-        let text = json!({
-            "id": "c2", "created_at": 3, "kind": 1851, "content": "",
-            "tags": [["a", "30851:pk:d1"], ["field", "description"], ["value", "words"]],
-        });
-        let times = change_times(&text, true).unwrap();
-        assert_eq!(times["fields"], json!(["description"]));
-        assert!(!times.to_string().contains("words"), "{times}");
-        assert!(change_times(&text, false).is_none());
+        assert_eq!(
+            change_times("c1", 9, &several, false),
+            Some(json!({"id": "c1", "created_at": 9, "fields": ["status"]}))
+        );
+        assert_eq!(change_times("c2", 3, &several[1..], false), None);
     }
 
     #[test]

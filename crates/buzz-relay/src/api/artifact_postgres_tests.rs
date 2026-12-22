@@ -1264,8 +1264,9 @@ async fn opening_a_file_reads_one_text_only_for_readers_of_its_home() {
 /// gets a time whose event they could not read: the peer outside the private
 /// Folder gets no issue, and of the workspace-wide project no change at all.
 /// Mutation: ask `current_changes` for no file's text → RED (the owner gets
-/// no text time); answer the changes without re-entering `/query` → RED (the
-/// peer gets the project's changes).
+/// no text time); answer the changes without the reader's `ReadScope` (in
+/// `admitted_changes`, keep every row) → RED (the peer gets the project's
+/// changes).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_times_read_answers_when_each_field_changed_to_its_readers_only() {

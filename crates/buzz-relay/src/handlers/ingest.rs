@@ -3274,6 +3274,30 @@ impl DeferredNipFi {
     }
 }
 
+/// Refuse an app manifest (`kind:31990`) unless its signer is on the
+/// workspace's list as `app`, judged as it is published: a manifest tells every
+/// other app how to name and open a type of file, so only an app an owner or
+/// admin added may speak for one. Whoever runs the workspace is no exception,
+/// and with no app added nobody publishes one (SPEC §2.1).
+// why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-app-counts-only-once-the-workspace-adds-it.md
+async fn check_manifest_signer_is_app(
+    state: &AppState,
+    tenant: &TenantContext,
+    signer: &nostr::PublicKey,
+) -> Result<(), IngestError> {
+    let listed = state
+        .db
+        .get_relay_member(buzz_db::Scope::Home(tenant.community()), &signer.to_hex())
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: reading the signer's role: {e}")))?;
+    if listed.is_some_and(|m| m.role == "app") {
+        return Ok(());
+    }
+    Err(IngestError::Rejected(Code::NotAnApp.refuse(
+        "only an app the workspace added can publish an app manifest; ask an admin to add this key as an app",
+    )))
+}
+
 /// Ingest a signed Nostr event through the full validation pipeline.
 ///
 /// Shared by WebSocket and HTTP transports. The caller constructs [`IngestAuth`]
@@ -3723,6 +3747,10 @@ async fn ingest_event_in_mode(
     // Ban / timeout write-block. Runs before every kind-specific branch below
     // (commands, feedback, reports, moderation) so no write returns ahead of it.
     enforce_write_restriction(state, tenant, kind_u32, auth.pubkey()).await?;
+
+    if kind_u32 == KIND_HANDLER_INFORMATION {
+        check_manifest_signer_is_app(state, tenant, &event.pubkey).await?;
+    }
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);

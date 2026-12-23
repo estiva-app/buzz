@@ -651,7 +651,10 @@ async fn add_app(
         }
     }
     fan_out_membership_list(pubsub, tenant, write.snapshot).await;
-    Ok(0)
+    // A session opened before the key was an app's must not keep what it could
+    // do then. Also when it is an app already, so a rerun retries the close.
+    let published = publish_member_disconnects(db, pubsub, tenant, pubkey_hex).await;
+    Ok(removed_exit_code(published))
 }
 
 async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> Result<i32> {
@@ -720,8 +723,9 @@ async fn cmd_remove_member(pubkey_arg: String, role_filter: Option<String>) -> R
     }
 }
 
-/// Exit code after a committed removal: 0 once every disconnect was
-/// published, 6 when it must be retried by rerunning the same command.
+/// Exit code after a committed removal, or after making a key an app: 0 once
+/// every disconnect was published, 6 when it must be retried by rerunning the
+/// same command.
 fn removed_exit_code(disconnect_published: bool) -> i32 {
     if disconnect_published {
         0

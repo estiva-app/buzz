@@ -33,25 +33,39 @@ pub struct RelayMember {
 
 /// Returns `true` if `pubkey` (64-char hex) is a member of `community`.
 pub async fn is_relay_member(pool: &PgPool, community: CommunityId, pubkey: &str) -> Result<bool> {
-    let mut conn =
-        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
-    is_relay_member_on(&mut conn, community, pubkey).await
+    Ok(relay_role(pool, community, pubkey).await?.is_some())
 }
 
-/// [`is_relay_member`] on a specific session — the replica-routing path runs
+/// `pubkey`'s role as its row has it, or `None` when it has no row. Unlike
+/// [`get_relay_member`], an agent's own row is not read as `member`: this says
+/// how the key was let in, never what it may administer.
+pub async fn relay_role(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &str,
+) -> Result<Option<String>> {
+    let mut conn =
+        observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
+    relay_role_on(&mut conn, community, pubkey).await
+}
+
+/// [`relay_role`] on a specific session — the replica-routing path runs
 /// the lookup on the exact reader connection whose heartbeat observation
 /// proved fence coverage.
-pub(crate) async fn is_relay_member_on(
+pub(crate) async fn relay_role_on(
     conn: &mut sqlx::PgConnection,
     community: CommunityId,
     pubkey: &str,
-) -> Result<bool> {
-    let row = sqlx::query("SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2")
+) -> Result<Option<String>> {
+    Ok(
+        sqlx::query_scalar(
+            "SELECT role FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+        )
         .bind(community.as_uuid())
         .bind(pubkey)
         .fetch_optional(conn)
-        .await?;
-    Ok(row.is_some())
+        .await?,
+    )
 }
 
 /// `pubkey`'s role in `community`, read `FOR SHARE` on `conn` so a
@@ -1642,6 +1656,15 @@ impl Db {
     /// Scope: [`Scope::Home`].
     #[datastore_span(name = "is_relay_member", system = "postgresql")]
     pub async fn is_relay_member(&self, scope: Scope, pubkey: &str) -> Result<bool> {
+        Ok(self.relay_role(scope, pubkey).await?.is_some())
+    }
+
+    /// `pubkey`'s role as its row in `community` has it, or `None` when it has
+    /// none, read and routed as [`Db::is_relay_member`] is.
+    ///
+    /// Scope: [`Scope::Home`].
+    #[datastore_span(name = "relay_role", system = "postgresql")]
+    pub async fn relay_role(&self, scope: Scope, pubkey: &str) -> Result<Option<String>> {
         let community = scope.home_key()?;
         let path = "relay_membership";
         match self
@@ -1653,10 +1676,10 @@ impl Db {
             .await?
         {
             RouteDecision::Replica(mut tx, _entry, reason) => {
-                match is_relay_member_on(&mut tx, community, pubkey).await {
-                    Ok(is_member) => {
+                match relay_role_on(&mut tx, community, pubkey).await {
+                    Ok(role) => {
                         Self::record_route(path, "replica", reason);
-                        Ok(is_member)
+                        Ok(role)
                     }
                     // Surface a cancel instead of re-running it on the writer; see
                     // `DbError::is_statement_cancelled` for the trade-off.
@@ -1667,32 +1690,32 @@ impl Db {
                     Err(e) => {
                         tracing::warn!(path, error_kind = %e.kind(), "replica read failed; re-running on writer");
                         Self::record_route(path, "writer", "replica_error");
-                        is_relay_member(&self.pool, community, pubkey).await
+                        relay_role(&self.pool, community, pubkey).await
                     }
                 }
             }
-            RouteDecision::Writer => is_relay_member(&self.pool, community, pubkey).await,
+            RouteDecision::Writer => relay_role(&self.pool, community, pubkey).await,
         }
     }
 
-    /// The subset of `pubkeys` (hex) with a roster row in `community`, read
-    /// from the writer in one query.
+    /// The role of each of `pubkeys` (hex) with a roster row in `community`,
+    /// read from the writer in one query.
     ///
     /// Scope: [`Scope::Home`].
-    #[datastore_span(name = "relay_members_among_writer", system = "postgresql")]
-    pub async fn relay_members_among_writer(
+    #[datastore_span(name = "relay_roles_among_writer", system = "postgresql")]
+    pub async fn relay_roles_among_writer(
         &self,
         scope: Scope,
         pubkeys: &[String],
-    ) -> Result<std::collections::HashSet<String>> {
+    ) -> Result<std::collections::HashMap<String, String>> {
         let community = scope.home_key()?;
         let mut conn = observability::acquire_writer(
             &self.pool,
             observability::WriterOperation::Authorization,
         )
         .await?;
-        Ok(sqlx::query_scalar(
-            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
+        Ok(sqlx::query_as(
+            "SELECT pubkey, role FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
         )
         .bind(community.as_uuid())
         .bind(pubkeys)
@@ -1702,15 +1725,15 @@ impl Db {
         .collect())
     }
 
-    /// Writer-authoritative [`Db::is_relay_member`]: never replica-routed.
+    /// Writer-authoritative [`Db::relay_role`]: never replica-routed.
     /// For admission fences that run after a removal's disconnect may already
     /// have passed, where a stale replica answer would grant lasting access.
     ///
     /// Scope: [`Scope::Home`].
-    #[datastore_span(name = "is_relay_member_writer", system = "postgresql")]
-    pub async fn is_relay_member_writer(&self, scope: Scope, pubkey: &str) -> Result<bool> {
+    #[datastore_span(name = "relay_role_writer", system = "postgresql")]
+    pub async fn relay_role_writer(&self, scope: Scope, pubkey: &str) -> Result<Option<String>> {
         let community = scope.home_key()?;
-        is_relay_member(&self.pool, community, pubkey).await
+        relay_role(&self.pool, community, pubkey).await
     }
 
     /// Returns the relay member record for `pubkey` in `community`, or `None` if not found.

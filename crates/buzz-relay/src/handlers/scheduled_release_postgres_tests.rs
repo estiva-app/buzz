@@ -743,6 +743,8 @@ async fn an_agents_schedule_ends_when_its_profile_stops_naming_its_owner() {
 /// NIP-SL §Release: removing a direct member or an agent's stored owner from
 /// `relay_members`, or removing an author from `pubkey_allowlist`, ends the
 /// pending send as `failed/not_permitted` at release time instead of posting.
+/// So does the author's key becoming an app's own.
+/// Mutation: let `App` through in `release_one` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() {
@@ -786,6 +788,28 @@ async fn release_denies_removed_relay_member_owner_and_non_allowlisted_author() 
         Some("failed:not_permitted".to_string())
     );
     assert!(stored(&b, &[&msg1]).await.is_empty());
+
+    // Case 1b: a key that scheduled a send and has become an app's own since.
+    let app_msg = note(&b, b.channel, due + 5, "scheduled before", &[]);
+    let app_addr = schedule(&b, &app_msg).await;
+    let _ =
+        b.f.state
+            .db
+            .admit_relay_app(community, &author_hex, None, &relay_keys)
+            .await
+            .expect("add app");
+    pass(&b.f.state, due + 5).await;
+    assert_eq!(
+        outcome(&b, &app_addr).await,
+        Some("failed:not_permitted".to_string())
+    );
+    assert!(stored(&b, &[&app_msg]).await.is_empty());
+    let _ =
+        b.f.state
+            .db
+            .remove_relay_member(buzz_db::Scope::Home(community), &author_hex, &relay_keys)
+            .await
+            .expect("remove app");
 
     // Case 2a: `allow_nip_oa_auth = false` — direct-member agent linked to
     // member owner `O`; once the agent is removed from `relay_members`,

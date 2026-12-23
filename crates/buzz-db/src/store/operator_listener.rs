@@ -293,7 +293,7 @@ pub async fn load_deliverable_event(
                  AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
            AND (NOT ($6 OR co.require_relay_membership) OR EXISTS ( \
                SELECT 1 FROM relay_members rm \
-               WHERE rm.community_id = $3 AND rm.pubkey IN ( \
+               WHERE rm.community_id = $3 AND rm.role <> 'app' AND rm.pubkey IN ( \
                    SELECT encode(p.pubkey, 'hex') FROM principals p \
                    WHERE $7 OR p.pubkey = $2))) \
            AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid OR EXISTS ( \
@@ -1416,6 +1416,23 @@ mod postgres_tests {
         .await
         .expect("add target membership");
         assert!(load_with(open_delivery.clone(), closed).await.is_some());
+
+        // An app's own row delivers nothing to its key.
+        // Mutation: drop `rm.role <> 'app'` from the admission query → RED.
+        for (role, delivered) in [("app", false), ("member", true)] {
+            sqlx::query(
+                "UPDATE relay_members SET role = $3, service = ($3 = 'app') \
+                 WHERE community_id = $1 AND pubkey = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(target.public_key().to_hex())
+            .bind(role)
+            .execute(&pool)
+            .await
+            .expect("change the target's role");
+            let loaded = load_with(open_delivery.clone(), closed).await;
+            assert_eq!(loaded.is_some(), delivered, "{role}");
+        }
 
         // A ban on the target's owner cascades to the target.
         sqlx::query(

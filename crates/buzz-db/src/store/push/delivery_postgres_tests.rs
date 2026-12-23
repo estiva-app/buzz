@@ -298,7 +298,8 @@ async fn concurrent_discovery_preserves_exclusive_claims_and_recovery_fencing() 
 
 /// Mirrors the operator listener's admission tests: a ban on the author or
 /// their recorded owner blocks, and membership and the allowlist apply only
-/// when configured.
+/// when configured. An app's own row admits neither its key nor its agent.
+/// Mutation: drop `rm.role <> 'app'` from `author_admitted` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn author_admission_matches_the_connection_gate() {
@@ -392,8 +393,37 @@ async fn author_admission_matches_the_connection_gate() {
     run(JOIN, owner).await;
     assert!(!admitted(agent, closed).await);
     assert!(admitted(agent, closed_with_owner).await);
+    run(
+        "UPDATE relay_members SET role = 'app', service = true \
+         WHERE community_id = $1 AND pubkey = encode($2, 'hex')",
+        owner,
+    )
+    .await;
+    assert!(
+        !admitted(agent, closed_with_owner).await,
+        "an app brings no agent in"
+    );
+    run(
+        "UPDATE relay_members SET role = 'member' \
+         WHERE community_id = $1 AND pubkey = encode($2, 'hex')",
+        owner,
+    )
+    .await;
     run(JOIN, agent).await;
     assert!(admitted(agent, closed).await, "a member is admitted");
+    const APP: &str = "UPDATE relay_members SET role = 'app', service = true \
+                       WHERE community_id = $1 AND pubkey = encode($2, 'hex')";
+    const MEMBER: &str = "UPDATE relay_members SET role = 'member' \
+                          WHERE community_id = $1 AND pubkey = encode($2, 'hex')";
+    run(APP, agent).await;
+    assert!(!admitted(agent, closed).await, "an app's own key is not");
+    run(MEMBER, agent).await;
+    run(APP, owner).await;
+    assert!(
+        !admitted(owner, closed_with_owner).await,
+        "an app's own key is not, as an owner"
+    );
+    run(MEMBER, owner).await;
     run(
         "DELETE FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex')",
         agent,

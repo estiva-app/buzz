@@ -96,6 +96,12 @@ async fn authorize_member_read(
         .await
         .map_err(|e| refuse(internal_error(&format!("member read role lookup: {e}"))))?;
     let role = member.map(|m| m.role).unwrap_or_default();
+    if role == "app" {
+        return Err(refuse(api_error(
+            StatusCode::FORBIDDEN,
+            crate::app_key::REFUSAL,
+        )));
+    }
     if role != "owner" && role != "admin" {
         return Err(refuse(api_error(
             StatusCode::FORBIDDEN,

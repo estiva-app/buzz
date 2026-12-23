@@ -2848,7 +2848,8 @@ fn owner_is_relay_member_sql(users_alias: &str) -> String {
     format!(
         "EXISTS (SELECT 1 FROM relay_members rm \
           WHERE rm.community_id = {users_alias}.community_id \
-            AND rm.pubkey = encode({users_alias}.agent_owner_pubkey, 'hex'))"
+            AND rm.pubkey = encode({users_alias}.agent_owner_pubkey, 'hex') \
+            AND rm.role <> 'app')"
     )
 }
 
@@ -4660,6 +4661,30 @@ mod postgres_tests {
             None,
             "and the write grant with it"
         );
+
+        // An owner whose key is an app's own lends nothing either.
+        // Mutation: drop `rm.role <> 'app'` from `owner_is_relay_member_sql` →
+        // the agent keeps both → RED.
+        for (role, inherits) in [("app", false), ("member", true)] {
+            sqlx::query(
+                "UPDATE relay_members SET role = $3, service = ($3 = 'app') \
+                 WHERE community_id = $1 AND pubkey = $2",
+            )
+            .bind(community_id)
+            .bind(hex::encode(&owner_pk))
+            .bind(role)
+            .execute(&pool)
+            .await
+            .expect("change the owner's role");
+            let ids = get_accessible_channel_ids(&pool, community, &agent_pk)
+                .await
+                .expect("after the role change");
+            assert_eq!(ids.contains(&second.id), inherits, "reads as {role}");
+            let lent = inheriting_owner(&pool, community, second.id, &agent_pk)
+                .await
+                .expect("write check");
+            assert_eq!(lent.is_some(), inherits, "writes as {role}");
+        }
 
         // Leaving the workspace: every inherited channel goes at once, and an
         // old row of the agent's own in a team keeps nothing (SPEC §3.3: it

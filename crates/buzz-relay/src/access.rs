@@ -641,6 +641,7 @@ impl AuthMethod {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AuthReason {
     NotRelayMember,
+    AppKey,
     MembershipUnavailable,
     Banned,
     BanCheckUnavailable,
@@ -678,6 +679,7 @@ impl AuthReason {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::NotRelayMember => "not_relay_member",
+            Self::AppKey => "app_key",
             Self::MembershipUnavailable => "membership_unavailable",
             Self::Banned => "banned",
             Self::BanCheckUnavailable => "ban_check_unavailable",

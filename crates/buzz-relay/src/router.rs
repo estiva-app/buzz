@@ -3187,6 +3187,9 @@ mod tests {
     #[path = "members_only_postgres_tests.rs"]
     mod members_only;
 
+    #[path = "app_key_postgres_tests.rs"]
+    mod app_key;
+
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
     // A no-`Accept` plain GET / to a successfully mapped host must bypass the

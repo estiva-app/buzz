@@ -49,9 +49,11 @@ fn classify_relay_membership(
     use crate::api::relay_members::MembershipDecision;
 
     match result {
-        Ok(MembershipDecision::OpenRelay | MembershipDecision::Member) => {
-            PolicyCheck::Allowed(None)
-        }
+        // An app's socket opens; the final check marks it, and each frame is
+        // then judged by `app_key`.
+        Ok(
+            MembershipDecision::OpenRelay | MembershipDecision::Member | MembershipDecision::App,
+        ) => PolicyCheck::Allowed(None),
         Ok(MembershipDecision::ViaOwner(owner)) => PolicyCheck::Allowed(Some(owner)),
         Ok(MembershipDecision::Denied) => PolicyCheck::Denied,
         Err(_) => PolicyCheck::DependencyError,
@@ -302,6 +304,24 @@ pub(crate) fn ban_admission_denial(ban: BanOutcome) -> Option<AdmissionDenial> {
     })
 }
 
+/// The denial of an app's own key where nothing it may do is on offer.
+pub(crate) const APP_KEY_DENIAL: AdmissionDenial = AdmissionDenial {
+    metric: "app_key",
+    reason: crate::app_key::REFUSAL,
+    outcome: AuthOutcome::NotRelayMember,
+    class: buzz_auth::DenialClass::AuthorizationDenied,
+    owner_reason: None,
+};
+
+/// How [`final_admission`] let a socket in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    /// As a member, through its owner, or on an open relay.
+    Fully,
+    /// As an app's own key, for what [`crate::app_key`] allows.
+    AsApp,
+}
+
 /// Final ban and relay-membership verdict for an authenticating socket.
 ///
 /// Callers bind the socket to `pubkey` first (the registry a ban's or
@@ -310,14 +330,18 @@ pub(crate) fn ban_admission_denial(ban: BanOutcome) -> Option<AdmissionDenial> {
 /// committed ban or removal is visible to these fresh reads. Checking before
 /// binding leaves a gap where both are missed. Callers must also refuse a
 /// socket whose cancellation token fired. Both reads fail closed.
-pub(crate) async fn final_admission_denial(
+///
+/// `Ok` says whether the key is an app's own, which only a caller that judges
+/// each frame by [`crate::app_key`] may admit.
+pub(crate) async fn final_admission(
     state: &AppState,
     community: buzz_core::CommunityId,
     pubkey: nostr::PublicKey,
     auth_tag_json: Option<&str>,
     signed_auth_created_at: Option<u64>,
     token_owner: Option<nostr::PublicKey>,
-) -> Option<AdmissionDenial> {
+) -> Result<Admitted, AdmissionDenial> {
+    use crate::api::relay_members::MembershipDecision;
     let ban = community_ban_verdict(
         state,
         community,
@@ -329,7 +353,7 @@ pub(crate) async fn final_admission_denial(
     )
     .await;
     if let Some(denial) = ban_verdict_denial(ban) {
-        return Some(denial);
+        return Err(denial);
     }
     match crate::api::relay_members::check_relay_membership_authoritative(
         state,
@@ -341,17 +365,22 @@ pub(crate) async fn final_admission_denial(
     )
     .await
     {
-        Ok(crate::api::relay_members::MembershipDecision::Denied) => Some(AdmissionDenial {
+        Ok(
+            MembershipDecision::OpenRelay
+            | MembershipDecision::Member
+            | MembershipDecision::ViaOwner(_),
+        ) => Ok(Admitted::Fully),
+        Ok(MembershipDecision::App) => Ok(Admitted::AsApp),
+        Ok(MembershipDecision::Denied) => Err(AdmissionDenial {
             metric: "not_relay_member",
             reason: "restricted: not a relay member",
             outcome: AuthOutcome::NotRelayMember,
             class: buzz_auth::DenialClass::AuthorizationDenied,
             owner_reason: None,
         }),
-        Ok(_) => None,
         Err(e) => {
             warn!(pubkey = %pubkey.to_hex(), error = %e, "relay membership recheck failed, denying (fail-closed)");
-            Some(AdmissionDenial {
+            Err(AdmissionDenial {
                 metric: "relay_membership_check_error",
                 reason: "error: internal error checking relay membership",
                 outcome: AuthOutcome::RelayMembershipCheckError,
@@ -897,7 +926,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             }
 
             // Bind, then take the final ban/membership decision (see
-            // `final_admission_denial`), then refuse if a disconnect already
+            // `final_admission`), then refuse if a disconnect already
             // cancelled this socket. No await separates the last check from
             // `authenticate`.
             // A proven owner is recorded before the pubkey, so this socket's
@@ -938,7 +967,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                         return;
                     }
                 };
-            let denial = match final_admission_denial(
+            let admission = match final_admission(
                 &state,
                 conn.tenant.community(),
                 pubkey,
@@ -948,18 +977,22 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             )
             .await
             {
-                None if conn.cancel.is_cancelled() => Some(AdmissionDenial {
+                Ok(_) if conn.cancel.is_cancelled() => Err(AdmissionDenial {
                     metric: "revoked_during_auth",
                     reason: "blocked: access revoked",
                     outcome: AuthOutcome::Banned,
                     class: buzz_auth::DenialClass::AuthorizationDenied,
                     owner_reason: None,
                 }),
-                denial => denial,
+                admission => admission,
             };
-            if let Some(denial) = denial {
-                deny_admission(&conn, &attempt, &event_id_hex, denial);
-                return;
+            match admission {
+                Ok(Admitted::Fully) => {}
+                Ok(Admitted::AsApp) => state.conn_manager.set_admitted_app(conn_id),
+                Err(denial) => {
+                    deny_admission(&conn, &attempt, &event_id_hex, denial);
+                    return;
+                }
             }
 
             if !conn.authenticate(auth_ctx) {
@@ -2639,7 +2672,7 @@ mod tests {
         /// check refuses the agent's sign-in, and the owner its profile names
         /// stays recorded: the accepted late-refusal rule. Paused at the AUTH
         /// commit hook, so no timing sleeps.
-        /// Mutation: drop `final_admission_denial` → admitted → RED.
+        /// Mutation: drop `final_admission` → admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn late_refused_auth_keeps_the_recorded_owner() {
@@ -2714,7 +2747,7 @@ mod tests {
         /// after the bind. A user in another community, paused at the same
         /// point, is still admitted.
         ///
-        /// Mutation: remove the `final_admission_denial` call from
+        /// Mutation: remove the `final_admission` call from
         /// `handle_auth` → the banned socket is admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
@@ -2811,7 +2844,7 @@ mod tests {
         /// member: the final check reads membership from the writer. A user
         /// in another community, paused at the same point, is still admitted.
         ///
-        /// Mutation: make `final_admission_denial` call the replica-routed
+        /// Mutation: make `final_admission` call the replica-routed
         /// `check_relay_membership` → the removed socket is admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]

@@ -54,7 +54,8 @@ pub(crate) fn request_rejection_message(target: RejectionTarget<'_>, reason: &st
     }
 }
 
-/// Applies the WebSocket admission quotas to `msg`. A rejection is addressed
+/// Applies the WebSocket admission quotas to `msg`, and on the socket of an
+/// app's own key what it may ask ([`crate::app_key`]). A rejection is addressed
 /// to the frame's own acknowledgement channel, and its fixed access-log reason
 /// is returned.
 pub(crate) async fn enforce_ws_admission(
@@ -120,6 +121,22 @@ pub(crate) async fn enforce_ws_admission(
         send_admission_result(conn, state, message_result, msg, "messages").await?;
     }
 
+    if state.conn_manager.admitted_app(conn.conn_id) {
+        match crate::app_key::may_send(state, conn.tenant.community(), &pubkey, msg).await {
+            Ok(true) => {}
+            Ok(false) => {
+                send_refusal(conn, state, crate::app_key::REFUSAL, msg, "app_key").await;
+                return Err("app_key");
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "app key check failed, refusing (fail-closed)");
+                let reason = "error: internal error checking what this key may do";
+                send_refusal(conn, state, reason, msg, "app_key_unavailable").await;
+                return Err("app_key_unavailable");
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -151,22 +168,30 @@ async fn send_admission_result(
         ),
     };
     metrics::counter!("buzz_admission_rejections_total", "transport" => "websocket", "reason" => label, "bucket" => bucket).increment(1);
+    send_refusal(conn, state, &reason, msg, logged).await;
+    Err(logged)
+}
+
+/// Sends `reason` on the channel the refused frame's client waits on.
+async fn send_refusal(
+    conn: &ConnectionState,
+    state: &AppState,
+    reason: &str,
+    msg: &ClientMessage,
+    logged: &'static str,
+) {
     match msg {
         // A refused REQ or sync retires whatever held its ID before `CLOSED`.
         ClientMessage::Req { sub_id, .. } | ClientMessage::ArtifactSync { sub_id, .. } => {
-            crate::handlers::close::refuse(sub_id, &reason, conn, state).await;
+            crate::handlers::close::refuse(sub_id, reason, conn, state).await;
         }
         _ => {
-            let queued = conn.send(request_rejection_message(
-                rejection_target_for(msg),
-                &reason,
-            ));
+            let queued = conn.send(request_rejection_message(rejection_target_for(msg), reason));
             if let ClientMessage::Event(event) = msg {
                 crate::access::WriteLog::refused(conn, event, logged, queued);
             }
         }
     }
-    Err(logged)
 }
 
 #[cfg(test)]

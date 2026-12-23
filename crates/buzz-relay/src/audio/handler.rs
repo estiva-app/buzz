@@ -979,6 +979,7 @@ async fn run_active_audio_connection(
         return;
     }
     let mut nip_oa_owner = None;
+    let mut app_key = false;
     let relay_refusal = match crate::api::relay_members::check_relay_membership(
         &state,
         &tenant,
@@ -993,7 +994,16 @@ async fn run_active_audio_connection(
             warn!(channel_id = %channel_id, pubkey = %pubkey_hex, "audio: relay membership denied");
             Some(buzz_auth::DenialClass::AuthorizationDenied)
         }
-        Ok(decision) => {
+        Ok(crate::api::relay_members::MembershipDecision::App) => {
+            warn!(channel_id = %channel_id, pubkey = %pubkey_hex, "audio: an app's own key denied");
+            app_key = true;
+            Some(buzz_auth::DenialClass::AuthorizationDenied)
+        }
+        Ok(
+            decision @ (crate::api::relay_members::MembershipDecision::OpenRelay
+            | crate::api::relay_members::MembershipDecision::Member
+            | crate::api::relay_members::MembershipDecision::ViaOwner(_)),
+        ) => {
             nip_oa_owner = match decision {
                 crate::api::relay_members::MembershipDecision::ViaOwner(owner) => Some(owner),
                 _ => token_owner.or_else(|| {
@@ -1017,19 +1027,25 @@ async fn run_active_audio_connection(
             buzz_auth::DenialClass::AuthorizationUnavailable => {
                 crate::access::AuthReason::MembershipUnavailable
             }
+            _ if app_key => crate::access::AuthReason::AppKey,
             _ => crate::access::AuthReason::NotRelayMember,
         }));
         shadow_attempt.refused();
         #[cfg(test)]
         crate::nip_fi_test_hooks::before_audio_refusal_frames(tenant.community()).await;
-        // Off mode keeps one legacy frame for both outcomes.
+        let message = if app_key {
+            crate::app_key::REFUSAL
+        } else {
+            "restricted: not a relay member"
+        };
+        // Off mode keeps one legacy frame for the other outcomes.
         exit_authorization_refusal(
             &mut ws_send,
             &control,
             &mut terminal_ctrl_rx,
             nip_fi_assertion.is_some(),
             class,
-            serde_json::json!({"type": "error", "message": "restricted: not a relay member"}),
+            serde_json::json!({"type": "error", "message": message}),
         )
         .await;
         return;
@@ -1128,7 +1144,7 @@ async fn run_active_audio_connection(
     }
 
     // Bind, then take the final ban/membership decision the root socket
-    // applies (see `final_admission_denial`), before any huddle lease. A ban
+    // applies (see `final_admission`), before any huddle lease. A ban
     // or removal whose disconnect ran before the bind is seen by these fresh
     // reads; one that runs after it cancels this socket (`check_cancel!`).
     // Same order as root AUTH: a proven owner before the pubkey; otherwise
@@ -1150,7 +1166,7 @@ async fn run_active_audio_connection(
     let denial = match owner {
         Err(denial) => Some(denial),
         Ok(_) => {
-            crate::handlers::auth::final_admission_denial(
+            match crate::handlers::auth::final_admission(
                 &state,
                 tenant.community(),
                 pubkey,
@@ -1159,6 +1175,14 @@ async fn run_active_audio_connection(
                 token_owner,
             )
             .await
+            {
+                Ok(crate::handlers::auth::Admitted::Fully) => None,
+                // It became an app's own key since the check above.
+                Ok(crate::handlers::auth::Admitted::AsApp) => {
+                    Some(crate::handlers::auth::APP_KEY_DENIAL)
+                }
+                Err(denial) => Some(denial),
+            }
         }
     };
     if let Some(denial) = denial {

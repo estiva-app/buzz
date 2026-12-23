@@ -37,7 +37,8 @@ pub(crate) const AGENT_DOES_NOT_RUN_THE_WORKSPACE: &str =
     "running the workspace stays the person's own; ask the person this agent works for";
 /// The refusal sentence for adding a person's own agent to the company.
 pub(crate) const AGENT_NEVER_ON_THE_COMPANY_LIST: &str =
-    "a person's own agent is in the company because its person is; it is never added on its own";
+    "a person's own agent is in the company because its person is; it is never added on its own. \
+     An app's own key names no owner on its profile";
 /// The refusal sentence for giving a person's own agent a workspace role.
 const AGENT_HOLDS_NO_WORKSPACE_ROLE: &str = "a person's own agent holds no workspace role";
 
@@ -281,13 +282,19 @@ pub(crate) async fn add_member(
 
 /// Let `target_hex` in as an app, the effect of a kind:9030 with
 /// `["role","app"]` (SPEC §2.1). Announces kind:8000 only for a new key, and
-/// republishes the kind:13534 roster when it changed.
+/// republishes the kind:13534 roster when it changed. The key's and its
+/// agents' live sessions close, so a session opened before the key was an
+/// app's keeps nothing it could do then; also when it is an app already, so
+/// sending the command again finishes a close that failed. A server the close
+/// did not reach closes the session at its next sweep
+/// ([`AppState::disconnect_non_members`]).
 async fn add_app(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     target_hex: &str,
     actor_hex: &str,
-) -> Result<AppAdmission, buzz_db::DbError> {
+    cause_id: &str,
+) -> Result<AppAdmission, MemberWriteError> {
     let write = state
         .db
         .admit_relay_app(
@@ -296,15 +303,23 @@ async fn add_app(
             Some(actor_hex),
             &state.relay_keypair,
         )
-        .await?;
+        .await
+        .map_err(MemberWriteError::Database)?;
     info!(sender = %actor_hex, target_pubkey = %target_hex, outcome = ?write.outcome, "relay app add attempted");
     if write.outcome == AppAdmission::Added {
         if let Err(e) = publish_nip43_member_added(tenant, state, target_hex).await {
             warn!(error = %e, "failed to publish NIP-43 member added event");
         }
     }
+    let revoked = match write.outcome {
+        AppAdmission::NotAService => Ok(()),
+        AppAdmission::Added | AppAdmission::Became | AppAdmission::Already => {
+            let reason = crate::app_key::BECAME_AN_APP;
+            close_live_access(tenant, state, target_hex, cause_id, reason, false).await
+        }
+    };
     fan_out_nip43_membership_list(tenant, state, write.snapshot, write.company).await;
-    Ok(write.outcome)
+    revoked.map(|()| write.outcome)
 }
 
 /// Remove `target_hex`, the effect of a kind:9031 remove. Only a `Removed`
@@ -369,9 +384,8 @@ pub(crate) async fn remove_member(
     revoked.map(|()| RemoveResult::Removed)
 }
 
-/// Close `target_hex`'s and their agents' live sessions in this community.
-/// With `await_publish`, a failed cross-pod publish is an error too, so the
-/// caller learns that another pod may still hold a session.
+/// Close a removed `target_hex`'s and their agents' live sessions in this
+/// community. `await_publish` is [`close_live_access`]'s.
 pub(crate) async fn revoke_member_access(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -379,9 +393,23 @@ pub(crate) async fn revoke_member_access(
     cause_id: &str,
     await_publish: bool,
 ) -> Result<(), MemberWriteError> {
+    let reason = "restricted: you were removed from this relay";
+    close_live_access(tenant, state, target_hex, cause_id, reason, await_publish).await
+}
+
+/// Close `target_hex`'s and their agents' live sessions in this community,
+/// saying `reason`. With `await_publish`, a failed cross-pod publish is an
+/// error too, so the caller learns that another pod may still hold a session.
+async fn close_live_access(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    cause_id: &str,
+    reason: &str,
+    await_publish: bool,
+) -> Result<(), MemberWriteError> {
     let target = hex::decode(target_hex)
         .map_err(|e| MemberWriteError::RevokeIncomplete(format!("invalid target pubkey: {e}")))?;
-    let reason = "restricted: you were removed from this relay";
     if await_publish {
         state
             .revoke_live_access_awaited(tenant, &target, cause_id, reason)
@@ -571,10 +599,16 @@ async fn execute_relay_admin_command(
             // service, so a ["service"] beside the role adds nothing.
             // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-app-counts-only-once-the-workspace-adds-it.md
             if role == "app" {
-                return match add_app(tenant, state, &target_hex, &sender_hex)
+                return match add_app(tenant, state, &target_hex, &sender_hex, &event.id.to_hex())
                     .await
-                    .map_err(|e| format!("database error: {e}"))?
-                {
+                    .map_err(|e| match e {
+                        MemberWriteError::Database(e) => format!("database error: {e}"),
+                        MemberWriteError::RevokeIncomplete(e) => {
+                            format!(
+                                "error: app added but its open sessions may not have closed: {e}"
+                            )
+                        }
+                    })? {
                     AppAdmission::NotAService => {
                         Err(Code::NotAService.refuse(APP_IS_A_KEY_OF_ITS_OWN))
                     }
@@ -2017,14 +2051,15 @@ mod postgres_tests {
         assert_eq!(ack[1], leave.id.to_hex());
         assert_eq!(ack[2], true, "the leave is accepted: {ack}");
         assert!(
-            !f.state
+            f.state
                 .db
-                .is_relay_member_writer(
+                .relay_role_writer(
                     Scope::Home(f.tenant.community()),
                     &f.member.public_key().to_hex()
                 )
                 .await
-                .expect("membership read"),
+                .expect("membership read")
+                .is_none(),
             "the membership row is gone"
         );
         assert!(

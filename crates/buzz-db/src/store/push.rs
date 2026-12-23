@@ -1281,7 +1281,7 @@ pub async fn author_admitted(
                     SELECT require_relay_membership FROM communities WHERE id = $1), true)) \
                  OR EXISTS ( \
                     SELECT 1 FROM relay_members rm \
-                    WHERE rm.community_id = $1 AND rm.pubkey IN ( \
+                    WHERE rm.community_id = $1 AND rm.role <> 'app' AND rm.pubkey IN ( \
                         SELECT encode(p.pubkey, 'hex') FROM principals p \
                         WHERE $4 OR p.pubkey = $2)))",
     )

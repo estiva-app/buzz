@@ -180,7 +180,8 @@ pub async fn revoke_relay_invite(
     // admission lock. These unlocked reads only refuse; the locked path
     // below re-reads everything it authorizes a write on.
     if !invite_exists(tx.conn(), community, selector).await? {
-        if !crate::relay_members::is_relay_member_on(tx.conn(), community, actor).await? {
+        let role = crate::relay_members::relay_role_on(tx.conn(), community, actor).await?;
+        if role.is_none() {
             return Err(crate::DbError::InviteRevokeForbidden);
         }
         if principal_restricted(tx.conn(), community, actor).await? {

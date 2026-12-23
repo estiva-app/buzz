@@ -28,7 +28,8 @@ use buzz_media::{
     BlobDescriptor, BlossomDenialKind, MediaError, UploadAttribution, UploadNetworkInfo,
 };
 
-use crate::access::{AccessSlot, AuthMethod, AuthResult};
+use crate::access::{AccessSlot, AuthMethod, AuthReason, AuthResult};
+use crate::api::relay_members::MembershipRefusal;
 use crate::state::AppState;
 
 /// Lightweight pre-auth upload context: tenant + route mode only.
@@ -139,13 +140,13 @@ fn media_denial(error: MediaError, strictness: BlossomStrictness) -> MediaDenial
 }
 
 /// Map a shared membership-step refusal to media's response shape: a failed
-/// lookup stays 503, a real refusal (non-member or banned) is a policy denial.
-fn membership_denial(
-    refusal: crate::api::relay_members::MembershipRefusal,
-    strictness: BlossomStrictness,
-) -> MediaDenial {
+/// lookup stays 503, a real refusal (non-member, banned, or an app's own key,
+/// which is told so) is a policy denial.
+fn membership_denial(refusal: MembershipRefusal, strictness: BlossomStrictness) -> MediaDenial {
     let error = if refusal.status().is_server_error() {
         MediaError::AuthorizationUnavailable
+    } else if matches!(refusal, MembershipRefusal::Api(AuthReason::AppKey, _)) {
+        MediaError::AppKey(crate::app_key::REFUSAL)
     } else {
         MediaError::RelayMembershipRequired
     };

@@ -466,6 +466,9 @@ struct ConnEntry {
     nip_fi: std::sync::RwLock<Option<NipFiSession>>,
     /// Owner of an admitted agent; revoking the owner closes this socket.
     admitted_owner: std::sync::OnceLock<[u8; 32]>,
+    /// Set before AUTH succeeds when the key is an app's own: each frame is
+    /// then judged by [`crate::app_key`].
+    admitted_app: AtomicBool,
     /// Set once AUTH succeeds. The pubkey is bound earlier so revocation can
     /// find a socket mid-admission; online counts and presence read this.
     admitted: AtomicBool,
@@ -634,6 +637,7 @@ impl CommunityConnectionRegistry {
                     pubkey: pubkey.to_vec(),
                     nip_oa_owner: control.nip_oa_owner.get().copied(),
                     token_owner,
+                    admitted_app: false,
                 })
             })
             .collect()
@@ -896,6 +900,8 @@ struct LivePrincipal {
     pubkey: Vec<u8>,
     nip_oa_owner: Option<[u8; 32]>,
     token_owner: Option<[u8; 32]>,
+    /// Whether the socket was let in as an app's own key.
+    admitted_app: bool,
 }
 
 /// A serialized fan-out frame as a WebSocket text message.
@@ -967,6 +973,7 @@ impl ConnectionManager {
                 subscription_channel_scope: std::sync::RwLock::new(None),
                 nip_fi: std::sync::RwLock::new(None),
                 admitted_owner: std::sync::OnceLock::new(),
+                admitted_app: AtomicBool::new(false),
                 admitted: AtomicBool::new(false),
                 grace_limit,
                 community_control,
@@ -1053,6 +1060,21 @@ impl ConnectionManager {
         if let Some(entry) = self.connections.get(&conn_id) {
             let _ = entry.admitted_owner.set(owner);
         }
+    }
+
+    /// Mark `conn_id` as the socket of an app's own key.
+    pub(crate) fn set_admitted_app(&self, conn_id: Uuid) {
+        if let Some(entry) = self.connections.get(&conn_id) {
+            entry.admitted_app.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether `conn_id` is the socket of an app's own key. A socket that has
+    /// left the registry is closed or closing, and says `false`.
+    pub(crate) fn admitted_app(&self, conn_id: Uuid) -> bool {
+        self.connections
+            .get(&conn_id)
+            .is_some_and(|entry| entry.admitted_app.load(Ordering::Acquire))
     }
 
     /// Whether `conn_id` is an agent's socket (it was admitted with an owner);
@@ -1184,6 +1206,7 @@ impl ConnectionManager {
                     pubkey,
                     nip_oa_owner: entry.community_control.nip_oa_owner.get().copied(),
                     token_owner,
+                    admitted_app: entry.admitted_app.load(Ordering::Acquire),
                 })
             })
             .collect()
@@ -3233,18 +3256,24 @@ impl AppState {
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        let members = self
+        let roles = self
             .db
-            .relay_members_among_writer(buzz_db::Scope::Home(community_id), &keys)
+            .relay_roles_among_writer(buzz_db::Scope::Home(community_id), &keys)
             .await?;
-        let is_member = |key: &[u8]| members.contains(&hex::encode(key));
+        let role = |key: &[u8]| roles.get(&hex::encode(key)).map(String::as_str);
+        let is_member = |key: &[u8]| role(key).is_some_and(|role| role != "app");
         // Each socket keeps access only as a fresh AUTH would grant it
-        // (`check_membership`): as a member, through its NIP-FI token's
+        // (`check_membership`): as a member, as an app's own key on a socket
+        // held to what an app may do, through its NIP-FI token's
         // owner, or, with NIP-OA auth on, through the owner its tag proved.
         let allow_nip_oa = self.config.allow_nip_oa_auth;
         let denied = |live: &Vec<LivePrincipal>| -> Vec<Uuid> {
             live.iter()
                 .filter(|live| {
+                    // An app's own key is only ever an app, whoever its owner is.
+                    if role(&live.pubkey) == Some("app") {
+                        return !live.admitted_app;
+                    }
                     let via_owner = match live.token_owner {
                         Some(token_owner) => is_member(&token_owner),
                         None => {

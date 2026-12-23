@@ -1,16 +1,16 @@
 //! Per-community members-only admission over real sockets, with the NIP-FI
 //! mode Off: one relay serves a closed community beside an open one.
-mod postgres_tests {
+pub(super) mod postgres_tests {
     use super::super::postgres_tests::real_db_state;
     use super::super::*;
     use buzz_db::Scope;
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
-    type Client = tokio_tungstenite::WebSocketStream<
+    pub(in super::super) type Client = tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >;
 
-    async fn frame(client: &mut Client) -> Option<Message> {
+    pub(in super::super) async fn frame(client: &mut Client) -> Option<Message> {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 match client.next().await {
@@ -26,7 +26,7 @@ mod postgres_tests {
 
     /// AUTH as `key` on `host`, optionally carrying a NIP-OA `auth` tag.
     /// Returns the socket and the relay's `OK` reply.
-    async fn auth(
+    pub(in super::super) async fn auth(
         addr: std::net::SocketAddr,
         host: &str,
         key: &nostr::Keys,
@@ -68,7 +68,7 @@ mod postgres_tests {
     const POLICY_PATH: &str = "/operator/communities/membership-policy";
 
     /// Set a community's members-only flag through the operator route.
-    async fn set_policy(
+    pub(in super::super) async fn set_policy(
         state: &Arc<AppState>,
         operator: &nostr::Keys,
         community: buzz_core::CommunityId,
@@ -108,7 +108,7 @@ mod postgres_tests {
         assert_eq!(status, StatusCode::OK, "{host} -> {closed}: {body:?}");
     }
 
-    async fn admitted(
+    pub(in super::super) async fn admitted(
         addr: std::net::SocketAddr,
         host: &str,
         key: &nostr::Keys,
@@ -142,7 +142,7 @@ mod postgres_tests {
         }
     }
 
-    async fn dropped(client: &mut Client) {
+    pub(in super::super) async fn dropped(client: &mut Client) {
         while let Some(message) = frame(client).await {
             if matches!(message, Message::Close(_)) {
                 return;
@@ -150,12 +150,14 @@ mod postgres_tests {
         }
     }
 
-    fn nip_oa(owner: &nostr::Keys, agent: &nostr::Keys) -> String {
+    pub(in super::super) fn nip_oa(owner: &nostr::Keys, agent: &nostr::Keys) -> String {
         buzz_sdk::nip_oa::compute_auth_tag(owner, &agent.public_key(), "").unwrap()
     }
 
     /// A relay with the operator route on, returning its operator key.
-    async fn relay_state(allow_nip_oa_auth: bool) -> (Arc<AppState>, nostr::Keys) {
+    pub(in super::super) async fn relay_state(
+        allow_nip_oa_auth: bool,
+    ) -> (Arc<AppState>, nostr::Keys) {
         let base = real_db_state().await.unwrap();
         let mut configured = (*base).clone();
         let config = Arc::make_mut(&mut configured.config);
@@ -172,7 +174,9 @@ mod postgres_tests {
         (Arc::new(configured), operator)
     }
 
-    async fn serve(state: &Arc<AppState>) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    pub(in super::super) async fn serve(
+        state: &Arc<AppState>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = build_router(state.clone())

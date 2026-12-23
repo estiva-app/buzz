@@ -1451,9 +1451,17 @@ async fn release_with_clock(
         membership_owner,
     )
     .await?;
-    if decision == crate::api::relay_members::MembershipDecision::Denied {
-        end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?;
-        return Ok(false);
+    use crate::api::relay_members::MembershipDecision;
+    match decision {
+        MembershipDecision::OpenRelay
+        | MembershipDecision::Member
+        | MembershipDecision::ViaOwner(_) => {}
+        // An app's own key sends nothing, also not what it scheduled before it
+        // became one.
+        MembershipDecision::App | MembershipDecision::Denied => {
+            end_unsent(state, &tenant, &schedule, Some("not_permitted"), now).await?;
+            return Ok(false);
+        }
     }
 
     // Re-check the community's current NIP-FI policy at release time so a send

@@ -581,6 +581,16 @@ async fn claim_invite_authed(
         ));
     }
 
+    // An app's own key is on the list already, and joins nothing.
+    let let_in_as = state
+        .db
+        .relay_role_writer(Scope::Home(tenant.community()), &pubkey.to_hex())
+        .await
+        .map_err(|e| internal_error(&format!("invite claim role lookup: {e}")))?;
+    if let_in_as.as_deref() == Some("app") {
+        return Err(api_error(StatusCode::FORBIDDEN, crate::app_key::REFUSAL));
+    }
+
     // A person's own agent is in the company through its person and never
     // holds an entry of its own, so it cannot join by an invite either.
     // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-persons-agent-is-in-the-company-through-its-person-and-holds-no-workspace-role.md

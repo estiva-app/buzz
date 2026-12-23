@@ -143,6 +143,7 @@ pub mod relay_members {
     use tracing::{debug, info};
 
     use crate::access::AuthReason;
+    use crate::app_key::Asked;
     use crate::state::AppState;
 
     /// Transport-neutral outcome of a relay-membership check.
@@ -152,6 +153,10 @@ pub mod relay_members {
         OpenRelay,
         /// Caller is directly present in `relay_members`.
         Member,
+        /// Caller is an app's own key (the `app` role): let in only for what
+        /// [`crate::app_key`] allows, so every way in that does not ask it
+        /// refuses.
+        App,
         /// Caller is admitted through a NIP-OA owner that is a relay member.
         ViaOwner(nostr::PublicKey),
         /// Caller is not admitted.
@@ -273,23 +278,30 @@ pub mod relay_members {
         .await
     }
 
-    async fn read_membership(
+    async fn read_role(
         state: &AppState,
         community: CommunityId,
         pubkey_hex: &str,
         writer: bool,
-    ) -> buzz_db::Result<bool> {
+    ) -> buzz_db::Result<Option<String>> {
+        let home = Scope::Home(community);
         if writer {
-            state
-                .db
-                .is_relay_member_writer(Scope::Home(community), pubkey_hex)
-                .await
+            state.db.relay_role_writer(home, pubkey_hex).await
         } else {
-            state
-                .db
-                .is_relay_member(Scope::Home(community), pubkey_hex)
-                .await
+            state.db.relay_role(home, pubkey_hex).await
         }
+    }
+
+    /// Whether `owner_hex` admits the agents it owns: a member does, and an
+    /// app's key brings nobody in (SPEC §2.1).
+    async fn owner_admits(
+        state: &AppState,
+        community: CommunityId,
+        owner_hex: &str,
+        writer: bool,
+    ) -> buzz_db::Result<bool> {
+        let role = read_role(state, community, owner_hex, writer).await?;
+        Ok(role.is_some_and(|role| role != "app"))
     }
 
     async fn check_membership(
@@ -302,18 +314,20 @@ pub mod relay_members {
         writer: bool,
     ) -> Result<MembershipDecision, String> {
         let pubkey_hex = hex::encode(pubkey_bytes);
-        let is_member = read_membership(state, community, &pubkey_hex, writer)
+        let role = read_role(state, community, &pubkey_hex, writer)
             .await
             .map_err(|e| format!("relay membership check failed: {e}"))?;
-        if is_member {
-            return Ok(MembershipDecision::Member);
+        match role.as_deref() {
+            Some("app") => return Ok(MembershipDecision::App),
+            Some(_) => return Ok(MembershipDecision::Member),
+            None => {}
         }
 
         // A verified agent assertion's issuer already passed this community's
         // NIP-FI binding check, so its owner's membership admits the agent
         // without NIP-OA.
         if let Some(owner) = token_owner {
-            let owner_is_member = read_membership(state, community, &owner.to_hex(), writer)
+            let owner_is_member = owner_admits(state, community, &owner.to_hex(), writer)
                 .await
                 .map_err(|e| format!("relay membership check (token owner) failed: {e}"))?;
             return Ok(if owner_is_member {
@@ -339,7 +353,7 @@ pub mod relay_members {
                 ) {
                     Ok(owner_pubkey) => {
                         let owner_hex = owner_pubkey.to_hex();
-                        let owner_is_member = read_membership(state, community, &owner_hex, writer)
+                        let owner_is_member = owner_admits(state, community, &owner_hex, writer)
                             .await
                             .map_err(|e| format!("relay membership check (owner) failed: {e}"))?;
                         if owner_is_member {
@@ -367,6 +381,9 @@ pub mod relay_members {
     /// On open relays (`require_relay_membership = false`) no membership check
     /// is performed; the ban check and owner recording still run.
     ///
+    /// An app's own key is refused; a route that reads or publishes events
+    /// says so with [`enforce_relay_membership_for`].
+    ///
     /// Returns `Ok(Some(owner))` when the request proved an agent owner: a
     /// verified NIP-FI agent token, membership through the owner, or a valid
     /// NIP-OA tag on a direct member. That owner is recorded before return.
@@ -379,51 +396,33 @@ pub mod relay_members {
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
-        enforce_membership(
+        enforce_relay_membership_for(
             state,
             tenant,
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
-            None,
+            Asked::Other,
         )
         .await
     }
 
-    /// [`enforce_relay_membership`] for a request that publishes `event`. An
-    /// agent's own newer profile naming the owner the request shows admits it
-    /// even before the relay holds that profile ([`carried_profile_names`]).
-    pub(crate) async fn enforce_relay_membership_for_event(
-        state: &AppState,
-        tenant: &TenantContext,
-        pubkey_bytes: &[u8],
-        auth_tag_header: Option<&str>,
-        signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
-        event: &nostr::Event,
-    ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
-        enforce_membership(
-            state,
-            tenant,
-            pubkey_bytes,
-            auth_tag_header,
-            signed_auth_created_at,
-            token_owner,
-            Some(event),
-        )
-        .await
-    }
-
+    /// [`enforce_relay_membership`] for a request whose ask an app's own key
+    /// may have ([`crate::app_key::may_ask`]). For one that publishes an
+    /// event, an agent's own newer profile naming the owner the request shows
+    /// admits it even before the relay holds that profile
+    /// ([`carried_profile_names`]).
+    ///
     /// With a verified agent token, every refusal is NIP-FI's fixed denial.
-    async fn enforce_membership(
+    pub(crate) async fn enforce_relay_membership_for(
         state: &AppState,
         tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-        carried: Option<&nostr::Event>,
+        asked: Asked<'_>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
         let result = admit_member(
             state,
@@ -432,7 +431,7 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
-            carried,
+            asked,
         )
         .await;
         // An agent token's owner-decided refusal is its request's NIP-FI
@@ -461,9 +460,13 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-        carried: Option<&nostr::Event>,
+        asked: Asked<'_>,
     ) -> Result<Option<nostr::PublicKey>, Refused> {
         let community = tenant.community();
+        let carried = match asked {
+            Asked::Publish(event) => Some(event),
+            Asked::Read(_) | Asked::Other => None,
+        };
         let owner = match check_relay_membership(
             state,
             tenant,
@@ -476,6 +479,31 @@ pub mod relay_members {
         {
             Ok(MembershipDecision::OpenRelay) | Ok(MembershipDecision::Member) => None,
             Ok(MembershipDecision::ViaOwner(owner)) => Some(owner),
+            Ok(MembershipDecision::App) => {
+                let app = nostr::PublicKey::from_slice(pubkey_bytes)
+                    .map_err(|e| format!("invalid app pubkey: {e}"));
+                let allowed = match app {
+                    Ok(app) => crate::app_key::may_ask(state, community, &app, asked).await,
+                    Err(e) => Err(e),
+                };
+                match allowed {
+                    Ok(true) => None,
+                    Ok(false) => {
+                        return Err((
+                            AuthReason::AppKey,
+                            super::api_error(StatusCode::FORBIDDEN, crate::app_key::REFUSAL),
+                            None,
+                        ))
+                    }
+                    Err(e) => {
+                        return Err((
+                            AuthReason::MembershipUnavailable,
+                            super::internal_error(&e),
+                            None,
+                        ))
+                    }
+                }
+            }
             Ok(MembershipDecision::Denied) => {
                 return Err((
                     AuthReason::NotRelayMember,

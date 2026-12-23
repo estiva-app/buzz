@@ -83,6 +83,9 @@ pub enum MediaError {
     InsufficientScope,
     #[error("relay membership required")]
     RelayMembershipRequired,
+    /// An app's own key asked for media; carries the relay's refusal sentence.
+    #[error("{0}")]
+    AppKey(&'static str),
     #[error("community writes are fenced")]
     CommunityWriteFenced,
     #[error("media service temporarily unavailable")]
@@ -181,7 +184,7 @@ impl MediaError {
             | Self::MissingTag(_) => Some(BlossomDenialKind::EvidenceRejected),
             // Local-policy denials: identity proved, but access refused by relay policy.
             // Maps to AuthorizationDenied per NIP-FI.md:764-775.
-            Self::RelayMembershipRequired | Self::CommunityWriteFenced => {
+            Self::RelayMembershipRequired | Self::AppKey(_) | Self::CommunityWriteFenced => {
                 Some(BlossomDenialKind::AuthorizationDenied)
             }
             Self::AuthorizationUnavailable => Some(BlossomDenialKind::AuthorizationUnavailable),
@@ -241,7 +244,7 @@ impl IntoResponse for MediaError {
                 )
             }
             Self::InsufficientScope => (StatusCode::FORBIDDEN, self.to_string()),
-            Self::RelayMembershipRequired | Self::CommunityWriteFenced => {
+            Self::RelayMembershipRequired | Self::AppKey(_) | Self::CommunityWriteFenced => {
                 (StatusCode::FORBIDDEN, self.to_string())
             }
             Self::ServiceUnavailable | Self::AuthorizationUnavailable => {
@@ -346,6 +349,7 @@ mod tests {
     fn local_policy_denials_are_authorization_denied() {
         for error in [
             MediaError::RelayMembershipRequired,
+            MediaError::AppKey("restricted: app-key: x"),
             MediaError::CommunityWriteFenced,
         ] {
             assert_eq!(

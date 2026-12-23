@@ -41,6 +41,10 @@ pub enum Code {
     /// The signer of an app manifest (`kind:31990`) is not on the workspace's
     /// list as `app` (SPEC §2.1).
     NotAnApp,
+    /// The signed-in key is an app's own, on the workspace's list as `app`: it
+    /// may only publish the app's description, take it back, and read
+    /// descriptions and its own events (SPEC §2.1). Sent before any other code.
+    AppKey,
     /// The change puts a person's own agent on a team: it stands where its
     /// person stands and is never a member beside them.
     AgentNotMember,
@@ -112,6 +116,7 @@ impl Code {
             Self::ServiceKey => "service-key",
             Self::NotAService => "not-a-service",
             Self::NotAnApp => "not-an-app",
+            Self::AppKey => "app-key",
             Self::AgentNotMember => "agent-not-member",
             Self::AgentNotAdmin => "agent-not-admin",
             Self::PersonNotNamed => "person-not-named",
@@ -137,6 +142,7 @@ impl Code {
             Self::NotMember
             | Self::MembersOnly
             | Self::NotAnApp
+            | Self::AppKey
             | Self::AgentNotAdmin
             | Self::SourceReaders => "restricted",
             _ => "invalid",
@@ -164,6 +170,7 @@ impl Code {
             Self::ServiceKey,
             Self::NotAService,
             Self::NotAnApp,
+            Self::AppKey,
             Self::AgentNotMember,
             Self::AgentNotAdmin,
             Self::PersonNotNamed,

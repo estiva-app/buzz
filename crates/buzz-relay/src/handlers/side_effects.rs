@@ -1067,6 +1067,18 @@ pub async fn validate_admin_event(
         let actor_bytes = creator_of(tenant, state, event)
             .await?
             .ok_or_else(|| anyhow::anyhow!(Code::NotInCompany.refuse(AGENTS_PERSON_LEFT)))?;
+        // Creating one puts its creator and first members on it, and a service
+        // is on none, whatever its type, as for an add or a join (SPEC §3.4).
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/a-service-key-is-let-in-but-is-not-in-the-company.md
+        for key in members.iter().chain([&actor_bytes]) {
+            if state
+                .db
+                .is_service(tenant.community(), &hex::encode(key))
+                .await?
+            {
+                anyhow::bail!(Code::ServiceKey.refuse(SERVICE_ON_NO_TEAM));
+            }
+        }
         if group {
             // The creator becomes the group's owner, so they must be a
             // person too.

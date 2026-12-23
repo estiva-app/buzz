@@ -274,7 +274,18 @@ impl GitAuth {
                     (StatusCode::FORBIDDEN, "restricted: not a relay member").into_response(),
                 ));
             }
-            Ok(_) => {}
+            Ok(crate::api::relay_members::MembershipDecision::App) => {
+                warn!(pubkey = %pubkey.to_hex(), "git: an app's own key denied");
+                slot.finish(AuthResult::Denied(crate::access::AuthReason::AppKey));
+                return Err(denied(
+                    (StatusCode::FORBIDDEN, crate::app_key::REFUSAL).into_response(),
+                ));
+            }
+            Ok(
+                crate::api::relay_members::MembershipDecision::OpenRelay
+                | crate::api::relay_members::MembershipDecision::Member
+                | crate::api::relay_members::MembershipDecision::ViaOwner(_),
+            ) => {}
             Err(e) => {
                 warn!(pubkey = %pubkey.to_hex(), error = %e, "git: relay membership lookup failed");
                 slot.finish(AuthResult::Denied(

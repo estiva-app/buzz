@@ -191,6 +191,8 @@ impl WorkflowEngine {
     /// - if the definition contains an exfiltration-capable action
     ///   (`call_webhook` or `send_dm`), the owner must currently hold the `owner` or
     ///   `admin` role;
+    /// - the owner must not be an app's own key, which may only publish the
+    ///   app's description, whatever it set up before it became one;
     /// - the owner, or the human owner of an agent owner, must not be banned
     ///   from the community. Bans leave channel membership in place, so the
     ///   role check alone would keep a banned owner's workflows running.
@@ -227,6 +229,17 @@ impl WorkflowEngine {
                 ));
             }
         };
+        // why: https://github.com/estiva-app/estiva-docs/blob/main/decisions/an-apps-own-key-may-only-publish-its-description.md
+        let let_in_as = self
+            .db
+            .relay_role_writer(Scope::Home(community_id), &hex::encode(&standing_key))
+            .await
+            .map_err(lookup_failed)?;
+        if let_in_as.as_deref() == Some("app") {
+            return Err(WorkflowError::Unauthorized(
+                "workflow owner is an app's own key".into(),
+            ));
+        }
         let role = self
             .db
             .get_member_role(Scope::Channel(community_id, channel_id), &standing_key)
@@ -2422,6 +2435,25 @@ steps:
                 .await
                 .is_err(),
             "the agent's own owner row grants nothing"
+        );
+
+        // What a key set up stops when the key becomes an app's own.
+        // Mutation: drop the role check in `check_owner_authority` → RED.
+        sqlx::query(
+            "UPDATE relay_members SET role = 'app', service = true \
+             WHERE community_id = $1 AND pubkey = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(hex::encode(&person))
+        .execute(engine.db.pool())
+        .await
+        .expect("the person's key becomes an app's");
+        assert!(
+            engine
+                .check_owner_authority(community, theirs, &agent, &hook)
+                .await
+                .is_err(),
+            "an app's own key runs no workflow"
         );
     }
 

@@ -1557,14 +1557,14 @@ async fn submit_event_authed(
 
     // Enforce relay membership (with plain NIP-OA fallback via x-auth-tag header).
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership_for_event(
+    let membership = super::relay_members::enforce_relay_membership_for(
         state,
         tenant,
         &pubkey_bytes,
         auth_tag,
         signed_auth_created_at,
         token_owner,
-        &event,
+        crate::app_key::Asked::Publish(&event),
     )
     .await;
     if let Err(e) = caller.admit_member(membership) {
@@ -1868,13 +1868,14 @@ async fn query_events_authed(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership(
+    let membership = super::relay_members::enforce_relay_membership_for(
         state,
         tenant,
         &pubkey_bytes,
         auth_tag,
         caller.signed_at,
         caller.token_owner,
+        crate::app_key::Asked::Read(body),
     )
     .await;
     caller
@@ -2653,13 +2654,14 @@ async fn count_events_authed(
     let pubkey_bytes = pubkey.to_bytes().to_vec();
 
     let auth_tag = super::relay_members::extract_auth_tag_header(headers);
-    let membership = super::relay_members::enforce_relay_membership(
+    let membership = super::relay_members::enforce_relay_membership_for(
         state,
         tenant,
         &pubkey_bytes,
         auth_tag,
         caller.signed_at,
         caller.token_owner,
+        crate::app_key::Asked::Read(body),
     )
     .await;
     caller
